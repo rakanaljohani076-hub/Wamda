@@ -1,0 +1,111 @@
+# Alternative build path while GitHub's xcode-27 hosted runners are
+# capacity-starved (jobs cancelled after ~15 min with no runner).
+# Same unsigned tvOS build as .github/workflows/build-ipa.yml.
+# Manual triggering only (no `triggering:` block), so pushes do not
+# spend Codemagic minutes unexpectedly.
+workflows:
+  wamda-tvos-unsigned:
+    name: Wamda tvOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: Check Xcode version
+        script: |
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | head -n 1 | sed -E 's/Xcode ([0-9]+).*/\1/')"
+          if [ "$MAJOR" -lt 27 ]; then
+            echo "Xcode 27+ required for AetherEngine, found major version $MAJOR" >&2
+            exit 1
+          fi
+      - name: Resolve Swift packages
+        script: xcodebuild -resolvePackageDependencies -project Wamda.xcodeproj -scheme Wamda
+      - name: Build (unsigned)
+        script: |
+          xcodebuild \
+            -project Wamda.xcodeproj \
+            -scheme Wamda \
+            -configuration Release \
+            -sdk appletvos \
+            -destination 'generic/platform=tvOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build SYMROOT="$PWD/build"
+      - name: Verify app icon in Assets.car (fail if @2x missing)
+        script: |
+          APP_PATH="$(find build -name 'Wamda.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ] || [ ! -f "$APP_PATH/Assets.car" ]; then
+            echo "Assets.car not found in Wamda.app" >&2
+            exit 1
+          fi
+          xcrun assetutil --info "$APP_PATH/Assets.car" > /tmp/assets-car.json
+          python3 - <<'PYEOF'
+          import json, sys
+          renditions = json.load(open('/tmp/assets-car.json'))
+          sizes = set()
+          for r in renditions:
+              w, h = r.get('PixelWidth'), r.get('PixelHeight')
+              if w and h:
+                  sizes.add((int(w), int(h)))
+          required = {(400, 240), (800, 480), (1280, 768),
+                      (1920, 720), (3840, 1440), (2320, 720), (4640, 1440)}
+          missing = sorted(required - sizes)
+          if missing:
+              print(f"Assets.car is missing icon renditions {missing}; found {sorted(sizes)}")
+              sys.exit(1)
+          print('App icon renditions OK:', sorted(required))
+          PYEOF
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH="$(find build -name 'Wamda.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Wamda.app not found under build/" >&2
+            exit 1
+          fi
+          ls -lh "$APP_PATH/Frameworks" || echo "no Frameworks directory"
+          # Top Shelf extension must be embedded, with the
+          # SAME version/build as the app. Packaging used to
+          # warn-and-continue without PlugIns, silently
+          # shipping an IPA with no Top Shelf (and the
+          # extension Info.plist carried stale 1.0/1 while
+          # the app moved on).
+          APPEX="$APP_PATH/PlugIns/WamdaTopShelf.appex"
+          if [ ! -d "$APPEX" ] || [ ! -f "$APPEX/Info.plist" ]; then
+            echo "WamdaTopShelf.appex missing from Wamda.app/PlugIns" >&2
+            ls -lhR "$APP_PATH/PlugIns" || true
+            exit 1
+          fi
+          ls -lh "$APP_PATH/PlugIns"
+          # Anchor to real build-setting lines: an unanchored grep
+          # matches the Top Shelf shellScript comment in project.pbxproj
+          # (which mentions both names) and yields the whole script.
+          EXPECTED_VERSION="$(grep -m1 -E '^[[:space:]]*MARKETING_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          EXPECTED_BUILD="$(grep -m1 -E '^[[:space:]]*CURRENT_PROJECT_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          for PLIST in "$APP_PATH/Info.plist" "$APPEX/Info.plist"; do
+            PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+            PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+            if [ "$PLIST_VERSION" != "$EXPECTED_VERSION" ] || [ "$PLIST_BUILD" != "$EXPECTED_BUILD" ]; then
+              echo "Version mismatch in $PLIST: $PLIST_VERSION ($PLIST_BUILD), expected $EXPECTED_VERSION ($EXPECTED_BUILD)" >&2
+              exit 1
+            fi
+            echo "Version OK: $PLIST $PLIST_VERSION ($PLIST_BUILD)"
+          done
+          # Swift package must stay exact-version pinned (no
+          # Package.resolved is committed; a floating
+          # requirement would resolve differently per build).
+          if ! grep -q 'kind = exactVersion' Wamda.xcodeproj/project.pbxproj; then
+            echo "AetherEngine is not exactVersion-pinned in project.pbxproj" >&2
+            exit 1
+          fi
+          VERSION="$(grep -m1 -E '^[[:space:]]*MARKETING_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          BUILD="$(grep -m1 -E '^[[:space:]]*CURRENT_PROJECT_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr "Wamda-${VERSION}-${BUILD}.ipa" Payload
+          ls -lh "Wamda-${VERSION}-${BUILD}.ipa"
+    artifacts:
+      - Wamda-*.ipa
+      - /tmp/xcodebuild_logs/*.log

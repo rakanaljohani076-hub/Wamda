@@ -1,0 +1,28 @@
+{
+  "images": [
+    {
+      "filename": "image.png",
+      "idiom": "tv",
+      "scale": "1x"
+    },
+    {
+      "filename": "image@2x.png",
+      "idiom": "tv",
+      "scale": "2x"
+    },
+    {
+      "filename": "image.png",
+      "idiom": "tv-marketing",
+      "scale": "1x"
+    },
+    {
+      "filename": "image@2x.png",
+      "idiom": "tv-marketing",
+      "scale": "2x"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}
