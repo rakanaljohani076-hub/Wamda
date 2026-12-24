@@ -314,10 +314,21 @@ enum WamdaMetrics {
     /// list instead of a grid.
     static func posterGridColumns(
         _ settings: CustomizationSettings) -> [GridItem] {
+        // Round 11: explicit fixed column count for the
+        // 1920pt screen minus page padding (90 x2). The
+        // single adaptive item could collapse to one
+        // column when the grid's proposed width was
+        // ambiguous inside a leading-aligned VStack,
+        // stacking platform-page posters vertically
+        // instead of side by side.
         let width = posterWidth(settings)
-        return [GridItem(.adaptive(minimum: width,
-                                   maximum: width),
-                         spacing: itemSpacing)]
+        let usable: CGFloat = 1920 - 180
+        let count = max(2, Int(
+            (usable + itemSpacing)
+                / (width + itemSpacing)))
+        return Array(repeating: GridItem(
+            .fixed(width), spacing: itemSpacing),
+            count: count)
     }
 
     /// Cast/person card: one size everywhere (detail cast row,

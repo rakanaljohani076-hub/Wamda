@@ -186,6 +186,13 @@ struct HomeView: View {
     /// (discover by watch provider), keyed by platform id.
     /// Empty without a token / on failure — the add-on
     /// detection and honest fallback tiles then apply.
+    /// Round 11: platform page pushed via item binding
+    /// registered on homeRootContent (outside the lazy
+    /// rows). Value links + a destination inside the
+    /// lazy platform row did not reliably register on
+    /// device, so tiles looked unpressable.
+    @State private var selectedPlatform:
+        PlatformCollection?
     @State private var tmdbPlatforms:
         [String: PlatformCollection] = [:]
     /// Round 9 (item 12): TMDB trending/popular titles
@@ -952,6 +959,12 @@ struct HomeView: View {
         /// Exact TMDB provider names (normalized compare)
         /// for the name-lookup fallback/supplement.
         var tmdbProviderNames: [String] = []
+        /// TMDB network ids (discover/tv with_networks):
+        /// fallback when the watch-provider catalog is
+        /// empty — Showtime merged into Paramount+, so
+        /// its provider catalog returns nothing while
+        /// its network catalog is full of originals.
+        var tmdbNetworkIDs: [Int] = []
     }
 
     /// Exactly the 13 platforms Rakan approved, in his
@@ -975,6 +988,7 @@ struct HomeView: View {
                                   "Apple TV Plus"]),
         .init(id: "osn", name: "OSN+",
               aliases: ["osn", "أو إس إن"],
+              tmdbProviderIDs: [629],
               tmdbProviderNames: ["OSN+", "OSN Plus", "OSN"]),
         .init(id: "prime", name: "Prime Video",
               aliases: ["prime video", "amazon prime",
@@ -993,6 +1007,7 @@ struct HomeView: View {
                                   "Paramount+"]),
         .init(id: "shahid", name: "شاهد",
               aliases: ["shahid", "شاهد"],
+              tmdbProviderIDs: [1715],
               tmdbProviderNames: ["Shahid VIP", "Shahid",
                                   "شاهد VIP", "شاهد"]),
         .init(id: "hulu", name: "Hulu",
@@ -1016,7 +1031,8 @@ struct HomeView: View {
         .init(id: "showtime", name: "Showtime",
               aliases: ["showtime"],
               tmdbProviderIDs: [37],
-              tmdbProviderNames: ["Showtime", "SHOWTIME"]),
+              tmdbProviderNames: ["Showtime", "SHOWTIME"],
+              tmdbNetworkIDs: [67]),
     ]
 
     /// Platforms named in a catalog title/id or an extra
@@ -1705,6 +1721,15 @@ struct HomeView: View {
                 }
             }
         }
+        // Round 11: registered HERE, outside every lazy
+        // container, so the push always resolves. Titles
+        // inside push DetailView via RootView's
+        // MetaPreview destination; Menu pops back and
+        // Home focus state still points at the tile.
+        .navigationDestination(
+            item: $selectedPlatform) { platform in
+            PlatformPageView(platform: platform)
+        }
     }
 
     var body: some View {
@@ -2184,8 +2209,14 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 32) {
                     ForEach(platformCollections) { platform in
-                        NavigationLink(value: platform) {
-                            PlatformTile(platform: platform)
+                        Button {
+                            selectedPlatform = platform
+                        } label: {
+                            PlatformTile(
+                                platform: platform,
+                                isTileFocused:
+                                    focus == .platform(
+                                        id: platform.id))
                         }
                         .buttonStyle(
                             WamdaScaleFocusButtonStyle(
@@ -2213,13 +2244,6 @@ struct HomeView: View {
             .focusSection()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // Platform pages push full-screen on RootView's
-        // stack, exactly like a poster-row detail page;
-        // titles inside push DetailView the same way.
-        .navigationDestination(
-            for: PlatformCollection.self) { platform in
-            PlatformPageView(platform: platform)
-        }
     }
 
     /// «وش أشوف الليلة؟» — centered frosted-glass pill, same
@@ -4067,7 +4091,6 @@ struct HomeView: View {
         def: PlatformDef, providerIDs: [Int],
         token: String, language: String, arabic: Bool)
         async -> PlatformCollection? {
-        guard !providerIDs.isEmpty else { return nil }
         async let saSeries = discoverItems(
             kind: "tv", providerIDs: providerIDs,
             region: "SA", token: token,
@@ -4090,6 +4113,33 @@ struct HomeView: View {
                 region: "US", token: token,
                 language: language, arabic: arabic)
         }
+        // Round 11 fallbacks (Showtime empty on device):
+        // 1) network catalog for series (Showtime merged
+        //    into Paramount+; provider 37 returns nothing
+        //    while network 67 holds its originals).
+        // 2) provider retry WITHOUT the monetization
+        //    filter, in case the catalog is rent/buy-only
+        //    in both regions.
+        if series.isEmpty, !def.tmdbNetworkIDs.isEmpty {
+            series = await discoverNetworkItems(
+                networkIDs: def.tmdbNetworkIDs,
+                token: token, language: language,
+                arabic: arabic)
+        }
+        if series.isEmpty, !providerIDs.isEmpty {
+            series = await discoverItems(
+                kind: "tv", providerIDs: providerIDs,
+                region: "US", token: token,
+                language: language, arabic: arabic,
+                monetizationFilter: false)
+        }
+        if movies.isEmpty, !providerIDs.isEmpty {
+            movies = await discoverItems(
+                kind: "movie", providerIDs: providerIDs,
+                region: "US", token: token,
+                language: language, arabic: arabic,
+                monetizationFilter: false)
+        }
         guard !series.isEmpty || !movies.isEmpty
         else { return nil }
         return PlatformCollection(
@@ -4101,10 +4151,35 @@ struct HomeView: View {
             detected: true, fromTMDB: true)
     }
 
+    /// Series by TMDB network (round 11 Showtime fix):
+    /// region-independent, so no watch_region needed.
+    private static func discoverNetworkItems(
+        networkIDs: [Int], token: String,
+        language: String, arabic: Bool)
+        async -> [MetaPreview] {
+        let networks = networkIDs
+            .map(String.init).joined(separator: "%7C")
+        let path = "/discover/tv"
+            + "?sort_by=popularity.desc"
+            + "&with_networks=\(networks)"
+            + "&include_adult=false&page=1"
+        guard let json = await DiscoveryService.tmdbGET(
+                path: path, token: token,
+                language: language),
+              let results = json["results"]
+                as? [[String: Any]] else { return [] }
+        return results.compactMap {
+            tmdbPreview($0, type: "series",
+                        arabic: arabic)
+        }
+    }
+
     private static func discoverItems(
         kind: String, providerIDs: [Int], region: String,
-        token: String, language: String, arabic: Bool)
+        token: String, language: String, arabic: Bool,
+        monetizationFilter: Bool = true)
         async -> [MetaPreview] {
+        guard !providerIDs.isEmpty else { return [] }
         // Pipe = OR on TMDB; percent-encoded for the URL.
         let providers = providerIDs
             .map(String.init).joined(separator: "%7C")
@@ -4112,8 +4187,10 @@ struct HomeView: View {
             + "?sort_by=popularity.desc"
             + "&watch_region=\(region)"
             + "&with_watch_providers=\(providers)"
-            + "&with_watch_monetization_types="
-            + "flatrate%7Cads%7Cfree"
+            + (monetizationFilter
+               ? "&with_watch_monetization_types="
+                   + "flatrate%7Cads%7Cfree"
+               : "")
             + "&include_adult=false&page=1"
         guard let json = await DiscoveryService.tmdbGET(
                 path: path, token: token,
@@ -4789,12 +4866,20 @@ private struct HomeScrollOffsetKey: PreferenceKey {
 /// itself never moves, so focus geometry is untouched.
 private struct PlatformTile: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.isFocused) private var isFocused
     @Environment(\.accessibilityReduceMotion)
     private var reduceMotion
     let platform: HomeView.PlatformCollection
-    @State private var wallPhase = false
-    @State private var isOnScreen = false
+    /// Explicit focus from Home's FocusState (round 11).
+    /// The wall used to run a repeatForever animation
+    /// gated on the isFocused environment; losing focus
+    /// set the phase back but never cancelled the
+    /// repeating animation, so every tile the cursor had
+    /// passed kept sliding on device. Now the offset is
+    /// computed from a TimelineView that exists ONLY
+    /// while this tile is focused — unfocused tiles have
+    /// no timer, no animation, one static poster set.
+    let isTileFocused: Bool
+    private var isFocused: Bool { isTileFocused }
     /// Wall posters, computed once per platform data
     /// change — the filter/dedup used to re-run on every
     /// body pass of every tile (every focus move).
@@ -4840,7 +4925,7 @@ private struct PlatformTile: View {
 
     /// The wall animates only for the focused tile.
     private var wallActive: Bool {
-        isFocused && !reduceMotion
+        isTileFocused && !reduceMotion
     }
 
     private var tint: Color {
@@ -4962,43 +5047,9 @@ private struct PlatformTile: View {
                 : Color.black.opacity(0.35),
                 radius: isFocused ? 20 : 12, y: 5)
         .animation(.easeOut(duration: 0.2), value: isFocused)
-        .onAppear {
-            isOnScreen = true
-            refreshWallPosters()
-            // Static until focused (round 10); startWall
-            // itself also guards on focus.
-            if isFocused { startWall() }
-        }
-        .onDisappear {
-            // Stop offscreen: lazy rows destroy far tiles,
-            // and a covered Home must not keep a wall
-            // animating behind a pushed page.
-            isOnScreen = false
-            wallPhase = false
-        }
-        .onChange(of: isFocused) { _, focused in
-            // Item 7: movement ONLY on the focused tile.
-            // Losing focus stops the loop immediately and
-            // the wall returns to its static single set.
-            if focused {
-                startWall()
-            } else {
-                wallPhase = false
-            }
-        }
-        .onChange(of: reduceMotion) { _, reduced in
-            if reduced {
-                wallPhase = false
-            } else if isOnScreen, isFocused {
-                startWall()
-            }
-        }
-        // Posters arriving (TMDB load landing while the
-        // row is visible) refresh the cached wall; the
-        // loop restarts only if this tile is focused.
+        .onAppear { refreshWallPosters() }
         .onChange(of: wallSignature) { _, _ in
             refreshWallPosters()
-            if isOnScreen, isFocused { startWall() }
         }
     }
 
@@ -5049,16 +5100,39 @@ private struct PlatformTile: View {
         }
     }
 
+    @ViewBuilder
     private func wallRow(posters: [MetaPreview],
                          reversed: Bool) -> some View {
+        if wallActive {
+            // Exists only while focused: removing it on
+            // focus loss stops all motion immediately.
+            // ~30pt/s, offset loops over one set width.
+            TimelineView(.animation(
+                minimumInterval: 1.0 / 30.0)) { context in
+                let duration = Double(wallRowWidth) / 30.0
+                let progress = context.date
+                    .timeIntervalSinceReferenceDate
+                    .truncatingRemainder(
+                        dividingBy: duration) / duration
+                wallRowContent(
+                    posters: posters, copies: 2,
+                    offset: reversed
+                        ? CGFloat(progress - 1)
+                            * wallRowWidth
+                        : -CGFloat(progress)
+                            * wallRowWidth)
+            }
+        } else {
+            wallRowContent(posters: posters, copies: 1,
+                           offset: 0)
+        }
+    }
+
+    private func wallRowContent(
+        posters: [MetaPreview], copies: Int,
+        offset: CGFloat) -> some View {
         HStack(spacing: wallSpacing) {
-            // Focused: duplicated set [A B C … A B C …],
-            // offsetting by one set width lands on
-            // identical art (seamless loop). Unfocused:
-            // ONE static set — half the image views, no
-            // animation (round 10 perf).
-            ForEach(0..<(wallActive ? 2 : 1),
-                    id: \.self) { copy in
+            ForEach(0..<copies, id: \.self) { copy in
                 ForEach(Array(posters.enumerated()),
                         id: \.offset) { offset, meta in
                     PosterImage(
@@ -5066,8 +5140,6 @@ private struct PlatformTile: View {
                         title: meta.name,
                         kind: .poster,
                         fallbackURLString: meta.background,
-                        // Wall posters are small: never
-                        // download originals for them.
                         qualityOverride: .normal,
                         maxPixelSize: 200,
                         contentMode: .fill)
@@ -5081,42 +5153,10 @@ private struct PlatformTile: View {
                 }
             }
         }
-        .frame(width: wallRowWidth
-                   * (wallActive ? 2 : 1),
+        .frame(width: wallRowWidth * CGFloat(copies),
                height: wallPosterHeight,
                alignment: .leading)
-        .offset(x: wallOffset(reversed: reversed))
-    }
-
-    private func wallOffset(reversed: Bool) -> CGFloat {
-        // Static single set (unfocused): no offset, or
-        // the reversed row would sit a full set width
-        // off the tile. The -set-width start position
-        // only exists for the focused duplicated loop.
-        guard wallActive else { return 0 }
-        guard wallPhase else {
-            return reversed ? -wallRowWidth : 0
-        }
-        return reversed ? 0 : -wallRowWidth
-    }
-
-    private func startWall() {
-        guard isFocused, !reduceMotion,
-              wallPosters.count >= 4
-        else { return }
-        // Restart cleanly from phase 0, then loop:
-        // ~30pt/s — movement is clearly visible across a
-        // poster width in under 3 s, still smooth.
-        wallPhase = false
-        let duration = Double(wallRowWidth) / 30.0
-        DispatchQueue.main.async {
-            guard isOnScreen, isFocused,
-                  !reduceMotion else { return }
-            withAnimation(.linear(duration: duration)
-                .repeatForever(autoreverses: false)) {
-                wallPhase = true
-            }
-        }
+        .offset(x: offset)
     }
 }
 
