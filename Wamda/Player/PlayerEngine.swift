@@ -53,7 +53,7 @@ struct PlaybackRequest: Identifiable, Hashable {
     var backdrop: String? = nil
     /// Resume position in seconds (from local/Trakt progress × runtime),
     /// seeded into the engine on first load.
-    var book.resumeSeconds: Double = 0
+    var resumeSeconds: Double = 0
     var subtitles: [AddonSubtitle] = []
     /// Genres for viewing statistics.
     var genres: [String] = []
@@ -1730,23 +1730,23 @@ enum BestSubtitlePipeline {
 /// held in @State mutates without invalidating anything; only
 /// values the body actually draws stay @State.
 final class PlayerBookkeeping {
-    var book.resumeSeconds: Double = 0
-    var book.watchedSeconds: Double = 0
-    var book.lastProgressTime: Double? = nil
-    var book.lastScrobbleCheckpoint: Date = .distantPast
-    var book.lastFraction: Double = 0
-    var book.lastProgressAt = Date()
-    var book.controlsHideTask: Task<Void, Never>? = nil
-    var book.menuOpenSince = Date.distantPast
-    var book.lastMenuActivityAt = Date.distantPast
-    var book.menuExpiryTask: Task<Void, Never>? = nil
-    var book.lastMenuClosedAt = Date.distantPast
-    var book.lastRemotePressType: UIPress.PressType? = nil
-    var book.lastRemotePressAt = Date.distantPast
-    var book.lastProgressWriteAt = Date.distantPast
-    var book.lastWrittenFraction: Double = -1
-    var book.pendingSeekTarget: Double? = nil
-    var book.pendingSeekAt = Date.distantPast
+    var resumeSeconds: Double = 0
+    var watchedSeconds: Double = 0
+    var lastProgressTime: Double? = nil
+    var lastScrobbleCheckpoint: Date = .distantPast
+    var lastFraction: Double = 0
+    var lastProgressAt = Date()
+    var controlsHideTask: Task<Void, Never>? = nil
+    var menuOpenSince = Date.distantPast
+    var lastMenuActivityAt = Date.distantPast
+    var menuExpiryTask: Task<Void, Never>? = nil
+    var lastMenuClosedAt = Date.distantPast
+    var lastRemotePressType: UIPress.PressType? = nil
+    var lastRemotePressAt = Date.distantPast
+    var lastProgressWriteAt = Date.distantPast
+    var lastWrittenFraction: Double = -1
+    var pendingSeekTarget: Double? = nil
+    var pendingSeekAt = Date.distantPast
     /// Skip kind that appeared while tools/menu blocked its
     /// auto-focus; focused when the blocker closes (item 8).
     var pendingSkipFocusKind: SkipSegmentKind? = nil
@@ -3702,8 +3702,8 @@ struct PlayerView: View {
             book.lastFraction = currentTime / duration
             return
         }
-        if let book.lastProgressTime {
-            let delta = currentTime - book.lastProgressTime
+        if let lastProgressTime = book.lastProgressTime {
+            let delta = currentTime - lastProgressTime
             if delta > 0, delta < 5 { book.watchedSeconds += delta }
         }
         book.lastProgressTime = currentTime
