@@ -1761,7 +1761,7 @@ enum TrailerService {
                   let host = parsed.host?.lowercased(),
                   host.hasSuffix(".itunes.apple.com")
                     || host.hasSuffix(".mzstatic.com")
-                    || host.hasSuffix(".apple.com"),
+                    || host.hasSuffix(".apple.com")
             else { continue }
             // Movies match on trackName; TV episodes carry
             // the show in collectionName (trackName is the
