@@ -1751,20 +1751,8 @@ struct HomeView: View {
             homeBodyHandler5()
         }
         )
-        .onChange(of: rowItems) { oldItems, newItems in
-            // Local-row writes (Continue/My List) do not
-            // change the catalog pool; only catalog arrivals
-            // schedule the (debounced) recompute.
-            let catalogIDs = Set(visibleRows
-                .filter { $0.kind == .catalog }.map(\.id))
-            let catalogChanged = catalogIDs.contains {
-                oldItems[$0] != newItems[$0]
-            }
-            if catalogChanged {
-                scheduleCuratedRefresh()
-            } else {
-                refreshContinueCache()
-            }
+        .onChange(of: rowItems) {
+            homeRowItemsChanged(oldItems: oldItems, newItems: newItems)
         }
         .onChange(of: recommendations) { _, _ in
             scheduleCuratedRefresh()
@@ -1784,23 +1772,8 @@ struct HomeView: View {
         .onChange(of: store.settings.language) { _, _ in
             homeBodyHandler6()
         }
-        .onChange(of: store.enabledAddons.isEmpty) { _, empty in
-            refreshVisibleRows()
-            if empty {
-                // Last add-on disabled/removed: onboarding is
-                // the only focusable stop; claim it instead
-                // of leaving focus on a vanished poster.
-                curatedRefreshTask?.cancel()
-                cachedDisplayRows = []
-                cachedPlatforms = []
-                cachedHeroCandidates = []
-                tmdbHeroItems = []
-                refreshContinueCache()
-                if homeVisible, !focusBlocked,
-                   !chromeOwnsFocus {
-                    focus = .onboarding
-                }
-            }
+        .onChange(of: store.enabledAddons.isEmpty) {
+            homeEnabledAddonsChanged(empty: empty)
         }
         )
         .onChange(of: store.activeProfileID) { _, _ in
@@ -1814,32 +1787,11 @@ struct HomeView: View {
             refreshRowsNow()
         }
         .onDisappear {
-            homeBodyHandler9()
+            homeDisappeared()
         }
         )
-        .onChange(of: focus) { _, newFocus in
-            if let newFocus {
-                let wasChromeOwned = chromeOwnsFocus
-                chromeOwnsFocus = false
-                lastHomeFocus = newFocus
-                // Only resign chrome on the handoff, not every
-                // arrow: repeated posts could eat a left press.
-                if wasChromeOwned {
-                    NotificationCenter.default.post(
-                        name: .wamdaHomeClaimedFocus, object: nil)
-                }
-                updateChromeFaded(for: newFocus)
-            } else {
-                scheduleFocusWatchdog()
-            }
-            if newFocus == .banner {
-                // Resting on the banner previews its trailer.
-                if let hero = displayedHero {
-                    schedulePreview(for: hero)
-                }
-            } else {
-                stopPreview()
-            }
+        .onChange(of: focus) {
+            homeFocusChanged(newFocus: newFocus)
         }
         .onChange(of: displayedHero?.typeScopedID) { _, _ in
             homeBodyHandler10()
@@ -1862,15 +1814,8 @@ struct HomeView: View {
                 focus = nil
             }
         }
-        .onChange(of: focusBlocked) { _, blocked in
-            if !blocked {
-                claimInitialFocusIfNeeded()
-                if focus == .banner, let hero = displayedHero {
-                    schedulePreview(for: hero)
-                }
-            } else {
-                stopPreview()
-            }
+        .onChange(of: focusBlocked) {
+            homeFocusBlockedChanged(blocked: blocked)
         }
         )
         .onReceive(NotificationCenter.default.publisher(
@@ -1884,8 +1829,95 @@ struct HomeView: View {
             TonightView().environmentObject(store)
         }
         )
-        .onChange(of: showTonight) { _, shown in
-            // Sheet dismissal can drop focus to nil; land
+        .onChange(of: showTonight) {
+            homeShowTonightChanged(shown: shown)
+        }
+        .sheet(item: $selectedPlatform) { platform in
+            PlatformSeriesSheet(platform: platform)
+                .environmentObject(store)
+        }
+        )
+        .onChange(of: selectedPlatform?.id) {
+            homeSelectedPlatformChanged(platformID: platformID)
+        }
+    }
+
+    // Opaque wrappers splitting body's modifier chain so the
+    // type-checker can finish (round 9 chain outgrew it).
+
+
+    private func homeRowItemsChanged(oldItems: [String: [MetaPreview]], newItems: [String: [MetaPreview]]) {            // Local-row writes (Continue/My List) do not
+            // change the catalog pool; only catalog arrivals
+            // schedule the (debounced) recompute.
+            let catalogIDs = Set(visibleRows
+                .filter { $0.kind == .catalog }.map(\.id))
+            let catalogChanged = catalogIDs.contains {
+                oldItems[$0] != newItems[$0]
+            }
+            if catalogChanged {
+                scheduleCuratedRefresh()
+            } else {
+                refreshContinueCache()
+            }
+            }
+
+    private func homeEnabledAddonsChanged(empty: Bool) {            refreshVisibleRows()
+            if empty {
+                // Last add-on disabled/removed: onboarding is
+                // the only focusable stop; claim it instead
+                // of leaving focus on a vanished poster.
+                curatedRefreshTask?.cancel()
+                cachedDisplayRows = []
+                cachedPlatforms = []
+                cachedHeroCandidates = []
+                tmdbHeroItems = []
+                refreshContinueCache()
+                if homeVisible, !focusBlocked,
+                   !chromeOwnsFocus {
+                    focus = .onboarding
+                }
+            }
+            }
+
+    private func homeDisappeared() {
+            homeBodyHandler9()
+            }
+
+    private func homeFocusChanged(newFocus: HomeFocus?) {            if let newFocus {
+                let wasChromeOwned = chromeOwnsFocus
+                chromeOwnsFocus = false
+                lastHomeFocus = newFocus
+                // Only resign chrome on the handoff, not every
+                // arrow: repeated posts could eat a left press.
+                if wasChromeOwned {
+                    NotificationCenter.default.post(
+                        name: .wamdaHomeClaimedFocus, object: nil)
+                }
+                updateChromeFaded(for: newFocus)
+            } else {
+                scheduleFocusWatchdog()
+            }
+            if newFocus == .banner {
+                // Resting on the banner previews its trailer.
+                if let hero = displayedHero {
+                    schedulePreview(for: hero)
+                }
+            } else {
+                stopPreview()
+            }
+            }
+
+    private func homeFocusBlockedChanged(blocked: Bool) {            if !blocked {
+                claimInitialFocusIfNeeded()
+                if focus == .banner, let hero = displayedHero {
+                    schedulePreview(for: hero)
+                }
+            } else {
+                stopPreview()
+            }
+            }
+
+    private func homeShowTonightChanged(shown: Bool) {            // Sheet dismissal can drop focus to nil; land
             // back on Tonight instead of stranding arrows.
             if !shown, focus == nil, homeVisible,
                !chromeOwnsFocus {
@@ -1897,14 +1929,9 @@ struct HomeView: View {
                     }
                 }
             }
-        }
-        .sheet(item: $selectedPlatform) { platform in
-            PlatformSeriesSheet(platform: platform)
-                .environmentObject(store)
-        }
-        )
-        .onChange(of: selectedPlatform?.id) { _, platformID in
-            if platformID == nil, focus == nil, homeVisible,
+            }
+
+    private func homeSelectedPlatformChanged(platformID: String?) {            if platformID == nil, focus == nil, homeVisible,
                !chromeOwnsFocus,
                let lastHomeFocus,
                case .platform = lastHomeFocus {
@@ -1918,11 +1945,7 @@ struct HomeView: View {
                     }
                 }
             }
-        }
-    }
-
-    // Opaque wrappers splitting body's modifier chain so the
-    // type-checker can finish (round 9 chain outgrew it).
+            }
 
     private func homeBodyHandler1() async {
             refreshVisibleRows()
