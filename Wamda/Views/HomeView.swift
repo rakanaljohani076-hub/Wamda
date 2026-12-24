@@ -1716,7 +1716,7 @@ struct HomeView: View {
 
     var body: some View {
         // Resolve once per body pass from caches; body runs
-        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(homeRootContent
+        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(homeRootContent
         .task(id: catalogLoadSignature) {
             await homeBodyHandler1()
         }
@@ -1804,27 +1804,18 @@ struct HomeView: View {
             claimInitialFocusIfNeeded()
         }
         )
-        .onReceive(NotificationCenter.default.publisher(
-            for: .wamdaResignHomeFocus)) { _ in
-            // Chrome / launch picker took focus. Marking
-            // chrome as the owner keeps the focus-loss
-            // watchdog from yanking focus back into Home.
-            chromeOwnsFocus = true
-            if focus != nil {
-                focus = nil
-            }
+        .onReceive(resignHomeFocusPublisher) { _ in
+            homeResignFocus()
         }
+        )
         .onChange(of: focusBlocked) { _, blocked in
             homeFocusBlockedChanged(blocked: blocked)
         }
         )
-        .onReceive(NotificationCenter.default.publisher(
-            for: .wamdaFocusHomeBanner)) { _ in
-            // Splash finished on Home: banner focus now, or
-            // as soon as a banner/row target loads.
-            pendingForcedFocus = true
-            claimInitialFocusIfNeeded()
+        .onReceive(focusHomeBannerPublisher) { _ in
+            homeFocusBanner()
         }
+        )
         .sheet(isPresented: $showTonight) {
             TonightView().environmentObject(store)
         }
@@ -1832,6 +1823,7 @@ struct HomeView: View {
         .onChange(of: showTonight) { _, shown in
             homeShowTonightChanged(shown: shown)
         }
+        )
         .sheet(item: $selectedPlatform) { platform in
             PlatformSeriesSheet(platform: platform)
                 .environmentObject(store)
@@ -1846,6 +1838,24 @@ struct HomeView: View {
     // type-checker can finish (round 9 chain outgrew it).
 
 
+    private var resignHomeFocusPublisher:
+        NotificationCenter.Publisher {
+        NotificationCenter.default.publisher(
+            for: .wamdaResignHomeFocus)
+    }
+    private var focusHomeBannerPublisher:
+        NotificationCenter.Publisher {
+        NotificationCenter.default.publisher(
+            for: .wamdaFocusHomeBanner)
+    }
+    private func homeResignFocus() {
+        chromeOwnsFocus = true
+        if focus != nil { focus = nil }
+    }
+    private func homeFocusBanner() {
+        pendingForcedFocus = true
+        claimInitialFocusIfNeeded()
+    }
     private func homeRowItemsChanged(oldItems: [String: [MetaPreview]], newItems: [String: [MetaPreview]]) {            // Local-row writes (Continue/My List) do not
             // change the catalog pool; only catalog arrivals
             // schedule the (debounced) recompute.
