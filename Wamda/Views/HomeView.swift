@@ -1547,14 +1547,13 @@ struct HomeView: View {
         return String(hasher.finalize())
     }
 
-    var body: some View {
-        // Resolve once per body pass from caches; body runs
+    private var homeRootContent: some View {
         // on every focus move, so nothing here may scan.
         let continueRow = self.continueRow
         let displayRows = self.displayRows
         let platformCollections = self.platformCollections
         let hero = displayedHero
-        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(Group {
+        return Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
                     .padding(.leading, leadingChromeInset)
@@ -1713,6 +1712,11 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    var body: some View {
+        // Resolve once per body pass from caches; body runs
+        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(homeRootContent
         .task(id: catalogLoadSignature) {
             refreshVisibleRows()
             loadLocalRows()
