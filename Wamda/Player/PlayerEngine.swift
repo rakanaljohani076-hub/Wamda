@@ -1863,6 +1863,7 @@ struct PlayerView: View {
     /// validates menu-open inference (Select just before focus
     /// left the anchor = menu opened; arrows = focus moved).
     @FocusState private var subtitleFileMenuFocused: Bool
+    @FocusState private var subtitleVerifyFocused: Bool
     /// Background best-subtitle verification (item 2); separate
     /// from subtitleSyncTask so the provisional pick + toast
     /// never wait on downloads.
@@ -2639,7 +2640,11 @@ struct PlayerView: View {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(180))
             if showSubtitlePanel {
-                subtitlePanelFocused = true
+                // Land on the subtitle-file row itself
+                // (round 11): focus used to go to the close
+                // X and the file/verify rows were
+                // unreachable with the remote.
+                subtitleFileMenuFocused = true
             }
         }
     }
@@ -3505,8 +3510,7 @@ struct PlayerView: View {
             VStack {
                 Label(
                     subtitleToast
-                        ? store.tr("تم اختيار الترجمة والتحقق منها",
-                                   "Subtitle selected and verified")
+                        ? store.tr("تم التزامن", "Subtitles synced")
                         : store.tr("تعذّر التحقق من الترجمة المختارة",
                                    "Could not verify the selected subtitle"),
                     systemImage: subtitleToast
@@ -3532,10 +3536,9 @@ struct PlayerView: View {
     /// + embedded tracks) and manual إعادة مزامنة الترجمة.
     private var subtitleMenuRows: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 18) {
-                Text(store.tr("اختيار ملف الترجمة",
-                              "Choose Subtitle File"))
-                    .frame(width: 260, alignment: .leading)
+            Text(store.tr("اختيار ملف الترجمة",
+                          "Choose Subtitle File"))
+            VStack(alignment: .leading, spacing: 14) {
                 Menu {
                     Button {
                         setMenuOpen(false)
@@ -3584,8 +3587,11 @@ struct PlayerView: View {
                     Label(chosenSubtitleMenuLabel,
                           systemImage: "captions.bubble.fill")
                         .foregroundColor(.white)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 12)
                 }
                 .buttonStyle(SnowyGlassFocusButtonStyle(
                     cornerRadius: 12, scale: 1.05))
@@ -3606,12 +3612,22 @@ struct PlayerView: View {
                 Button {
                     startSubtitleSync()
                 } label: {
-                    Label(store.tr("إعادة اختيار الترجمة والتحقق",
-                                   "Re-select & Verify Subtitles"),
-                          systemImage: "arrow.triangle.2.circlepath")
+                    Label(store.tr(
+                        "تأكيد خيار الترجمة وفحصها للمطابقة",
+                        "Confirm Subtitle & Verify Sync"),
+                          systemImage:
+                            "checkmark.seal.fill")
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                 }
+                .buttonStyle(SnowyGlassFocusButtonStyle(
+                    cornerRadius: 12, scale: 1.05))
+                .focused($subtitleVerifyFocused)
                 .foregroundColor(Color.white)
             }
+            .focusSection()
             Text(store.tr(
                 "المزامنة تختار أفضل ترجمة: المدمجة أولاً، ثم ملف خارجي مطابق لإصدار الرابط، وتتحقق من توقيته مقابل ملف إنجليزي إن وجد وتضبط الإزاحة تلقائياً — وتتعلم من اختيارك اليدوي.",
                 "Sync picks the best subtitle: embedded first, then the external file matching this release, verifies its timing against an English file when available, auto-applies the offset, and learns from your manual picks."))
@@ -3945,6 +3961,13 @@ struct PlayerView: View {
                 .foregroundColor(.white)
                 .padding(28)
                 .frostedGlass(cornerRadius: 22)
+                // Dark backing so panel text stays readable
+                // over the playing subtitle line behind it.
+                .background(
+                    Color.black.opacity(0.55),
+                    in: RoundedRectangle(
+                        cornerRadius: 22,
+                        style: .continuous))
                 .buttonStyle(SnowyGlassFocusButtonStyle(
                     cornerRadius: 12, scale: 1.06))
                 .frame(maxWidth: 1080)
