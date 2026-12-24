@@ -3281,6 +3281,10 @@ final class AppStore: ObservableObject {
         return nil
     }
 
+    /// Source family (add-on bingeGroup) last played per title, so
+    /// the next episode stays on the same release. Session only.
+    var lastBingeGroups: [String: String] = [:]
+
     func serverMemory(metaID: String) -> ServerMemory? {
         activeProfile.serverMemory[metaID]
     }

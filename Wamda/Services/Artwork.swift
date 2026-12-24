@@ -190,7 +190,7 @@ final class ArtworkImageCache: @unchecked Sendable {
     private static let diskTTL: TimeInterval = 30 * 24 * 3600
     /// Bounded fetch concurrency across ALL hosts (the
     /// per-host connection cap does not bound total tasks).
-    private static let maxConcurrentFetches = 12
+    private static let maxConcurrentFetches = 6
     private var activeFetches = 0
     private var fetchWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -434,11 +434,9 @@ final class ArtworkImageCache: @unchecked Sendable {
         async throws -> (Data, URLResponse) {
         let delegate = ArtworkDownloadDelegate(
             maxBytes: Self.maxDownloadBytes)
-        let downloadSession = URLSession(
-            configuration: session.configuration,
-            delegate: delegate, delegateQueue: nil)
-        let task = downloadSession.dataTask(with: url)
-        defer { downloadSession.finishTasksAndInvalidate() }
+        // Shared session: reuse connections and TLS handshakes.
+        let task = session.dataTask(with: url)
+        task.delegate = delegate
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.continuation = continuation

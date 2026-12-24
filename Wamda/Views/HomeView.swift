@@ -1138,6 +1138,7 @@ struct HomeView: View {
                     LazyVStack(alignment: .leading, spacing: 36) {
                         if let hero {
                             heroBanner(hero)
+                                .id("wamdaHero")
                                 .zIndex(0)
                         }
                         if displayRows.isEmpty
@@ -1257,6 +1258,17 @@ struct HomeView: View {
                 // Banner artwork runs edge-to-edge under the
                 // chrome; rows/text carry their own insets.
                 .ignoresSafeArea()
+                // tvOS only scrolls far enough to show the focused
+                // frame, which left the title above the screen.
+                .onChange(of: focus) { _, value in
+                    guard value == .banner else { return }
+                    DispatchQueue.main.async {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            scrollProxy.scrollTo("wamdaHero",
+                                                 anchor: .top)
+                        }
+                    }
+                }
                 .onChange(of: scrollToRowToken) { _, _ in
                     // Banner-down retry: materialize the
                     // first row before re-assigning focus.
@@ -1840,7 +1852,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text(meta.name)
                 .font(WamdaTypography.displayFont(
-                    store.settings, size: 76, weight: .bold))
+                    store.settings, size: 60, weight: .bold))
                 .foregroundColor(.white)
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
@@ -3315,7 +3327,16 @@ private struct PlatformTile: View {
                 : Color.black.opacity(0.35),
                 radius: isFocused ? 20 : 12, y: 5)
         .animation(.easeOut(duration: 0.2), value: isFocused)
-        .onAppear { startDrift() }
+        // Animate only the focused tile.
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                startDrift()
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    drifting = false
+                }
+            }
+        }
         .onDisappear {
             // Stop the repeat-forever drift when the tile
             // leaves the hierarchy (row scrolled away / Home
@@ -3325,7 +3346,7 @@ private struct PlatformTile: View {
         .onChange(of: reduceMotion) { _, reduced in
             if reduced {
                 drifting = false
-            } else {
+            } else if isFocused {
                 startDrift()
             }
         }

@@ -158,6 +158,18 @@ struct AddonClient {
         }.prefix(1000))
     }
 
+    /// Stremio's public Cinemeta, used only when no installed
+    /// add-on could describe an IMDb title.
+    func cinemetaMeta(type: String, id: String) async -> MetaDetail? {
+        let url = "https://v3-cinemeta.strem.io/meta/\(type)/\(id).json"
+        let response: MetaResponse? = try? await get(
+            url, timeout: 12, maxBytes: 8_000_000)
+        guard let meta = response?.meta, !meta.id.isEmpty else {
+            return nil
+        }
+        return meta
+    }
+
     func meta(addon: InstalledAddon, type: String, id: String) async throws -> MetaDetail {
         // Collect every answer this add-on gives (declared-
         // language, plain, extra-arg retry, query retry) and

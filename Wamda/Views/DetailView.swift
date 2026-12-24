@@ -10,6 +10,7 @@ struct DetailView: View {
     @Environment(\.dismiss) private var dismiss
     let preview: MetaPreview
 
+    @State private var autoPlayGraceGeneration = -1
     @State private var detail: MetaDetail?
     @State private var streamGroups: [(addon: InstalledAddon, streams: [AddonStream])] = []
     @State private var subtitles: [AddonSubtitle] = []
@@ -266,6 +267,14 @@ struct DetailView: View {
     private var bestStream: RankedStream? { cachedBest }
 
     private func computeBestStream() -> RankedStream? {
+        // Same release as the previous episode beats everything.
+        if let group = store.lastBingeGroups[preview.id],
+           let same = rankedStreams.first(where: {
+               $0.stream.behaviorHints?.bingeGroup == group
+                   && passesChipFilters($0)
+           }) {
+            return same
+        }
         // Server memory: if last chosen signature is available again
         // and passes auto + chip filters, prefer it (auto-restore).
         if let memory = store.serverMemory(metaID: preview.id),
@@ -1455,6 +1464,9 @@ struct DetailView: View {
                 // علّم كمشاهَد — eye icon.
                 Button {
                     if let activeVideo {
+                        // Otherwise the default jumps to the next
+                        // episode and the eye looks un-toggled.
+                        selectedVideoID = activeVideo.id
                         toggleEpisodeWatched(activeVideo)
                     } else if activeWatched {
                         for key in movieKeys
@@ -1472,7 +1484,7 @@ struct DetailView: View {
                 } label: {
                     DetailIconLabel(
                         symbol: activeWatched
-                            ? "eye.fill" : "eye.slash",
+                            ? "eye.fill" : "eye",
                         palette: store.palette,
                         isPrimary: false,
                         isActive: activeWatched)
@@ -2944,6 +2956,12 @@ struct DetailView: View {
             // shared one memory and restored each other's
             // server. Legacy name-keyed memories still match
             // in computeBestStream.
+            if let group = stream.behaviorHints?.bingeGroup,
+               !group.isEmpty {
+                store.lastBingeGroups[preview.id] = group
+            } else {
+                store.lastBingeGroups[preview.id] = nil
+            }
             guard let identity = addonID ?? addonName
             else { return }
             store.rememberServer(
@@ -3001,7 +3019,17 @@ struct DetailView: View {
                     playInFlight = false
                 }
             } else {
-                await store.trakt.pullSync(force: true)
+                // A full Trakt sync took seconds before every
+                // internal playback: give it 0.7 s, then start
+                // while it finishes in the background.
+                let sync = SyncFlag()
+                Task { @MainActor in
+                    await store.trakt.pullSync(force: true)
+                    sync.done = true
+                }
+                for _ in 0..<7 where !sync.done {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
                 guard stillCurrent(),
                       videoID == activeVideoID else {
                     if generation == playGeneration {
@@ -3488,8 +3516,13 @@ struct DetailView: View {
                     refreshDefaultEpisode()
                 }
             })
+        var resolved = loaded
+        if resolved == nil, let imdb = preview.resolvedIMDbID {
+            resolved = await client.cinemetaMeta(
+                type: canonicalStreamType, id: imdb)
+        }
         guard stillCurrent() else { return }
-        guard var loaded else {
+        guard var loaded = resolved else {
             // Failure is visible and retryable, not a silent
             // preview-only page.
             detailFailed = detail == nil
@@ -3645,6 +3678,22 @@ struct DetailView: View {
                 guard stillCurrent(requestedID) else { return }
                 streamGroups = groups
                 refreshRankedCache(force: true)
+                // Auto-play: give other add-ons 2 s after the
+                // first answer, not the slowest one's timeout.
+                if pendingAutoPlayNext, !groups.isEmpty,
+                   autoPlayGraceGeneration != generation {
+                    autoPlayGraceGeneration = generation
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        guard stillCurrent(requestedID),
+                              pendingAutoPlayNext,
+                              let best = bestStream else { return }
+                        pendingAutoPlayNext = false
+                        playStream(best.stream,
+                                   addonName: best.addonName,
+                                   addonID: best.addonID)
+                    }
+                }
             })
         guard stillCurrent(requestedID) else { return }
         streamGroups = result.groups
@@ -3911,4 +3960,9 @@ final class TrailerPreviewUIView: UIView {
         currentURL = nil
         currentHeaders = [:]
     }
+}
+
+@MainActor
+private final class SyncFlag {
+    var done = false
 }

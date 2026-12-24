@@ -693,10 +693,10 @@ private enum TorBox {
 
         var torrent: [String: Any] = [:]
         var ready = false
-        for _ in 0..<15 {
+        for attempt in 0..<18 {
             try Task.checkCancellation()
             let list = try await DebridService.request(
-                "\(base)/torrents/mylist?id=\(torrentID)",
+                "\(base)/torrents/mylist?id=\(torrentID)&bypass_cache=true",
                 bearer: key, provider: .torBox)
             let data = try unwrap(list)
             if let dict = data as? [String: Any] {
@@ -708,7 +708,8 @@ private enum TorBox {
             let present = (torrent["download_present"] as? Bool) ?? false
             let finished = (torrent["download_finished"] as? Bool) ?? false
             if present || finished { ready = true; break }
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(
+                for: .milliseconds(attempt < 4 ? 400 : 2000))
         }
         guard ready else {
             throw DebridError.timedOut("التورنت لسا يتحمّل عند TorBox")

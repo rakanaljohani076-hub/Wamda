@@ -916,7 +916,7 @@ struct PlayerView: View {
                 .disabled(!controlsVisible)
                 .allowsHitTesting(controlsVisible)
             if showStats, controlsVisible,
-               !store.cinemaModeActive { statsOverlay }
+               !showTools, !store.cinemaModeActive { statsOverlay }
             // Remux shows remaining / ends-at in the row under
             // its glass bar; the badge remains for the native
             // (AVKit) path, which has no custom bar.
@@ -1007,7 +1007,10 @@ struct PlayerView: View {
         .onChange(of: activeSkipSegment?.kind) { kind in
             // Platform behaviour: focus lands on تخطي when it
             // appears while chrome is hidden, so Select just works.
-            if kind != nil, !controlsVisible {
+            // Take focus whenever it appears, so one click skips.
+            guard kind != nil, !showTools else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
                 skipButtonFocused = true
             }
         }
@@ -1418,7 +1421,7 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var skipSegmentOverlay: some View {
-        if let segment = activeSkipSegment {
+        if !showTools, let segment = activeSkipSegment {
             let automatic = skipMode(segment.kind) == .automatic
                 && !segment.isDefault
                 // Credits never advance on their own.
@@ -1811,7 +1814,7 @@ struct PlayerView: View {
         subtitleToastTask?.cancel()
         withAnimation { subtitleToast = success }
         subtitleToastTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation { subtitleToast = nil }
         }
@@ -1837,7 +1840,10 @@ struct PlayerView: View {
                     .frostedGlass(cornerRadius: 16)
                 Spacer()
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.horizontal, 80)
             .padding(.top, 60)
+            .environment(\.layoutDirection, .leftToRight)
             .allowsHitTesting(false)
             .transition(.opacity)
         }
@@ -2304,6 +2310,12 @@ struct PlayerView: View {
                 }
                 .foregroundColor(Color.white)
             }
+            if showStats {
+                Text(compactStats)
+                    .font(.system(size: 23, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .environment(\.layoutDirection, .leftToRight)
+            }
             if engine == .native {
                 Text(store.tr(
                     "ملاحظة: ملفات الترجمة الخارجية وإزاحة الصوت/الترجمة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس، وهنا تُختار الترجمة المدمجة. السرعة ومؤقت النوم يشتغلان في الاثنين.",
@@ -2353,6 +2365,16 @@ struct PlayerView: View {
         store.setOffsets(videoID: request.videoID,
                          subtitleMs: subtitleOffsetMs,
                          audioMs: audioOffsetMs)
+    }
+
+    private var compactStats: String {
+        var parts = [stats.resolutionLabel, stats.hdrLabel,
+                     stats.dvDetailLabel, stats.codecLabel]
+            .filter { !$0.isEmpty }
+        if let rate = stats.bitrateMbps, rate.isFinite, rate > 0 {
+            parts.append(String(format: "%.1f Mbps", rate))
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " • ")
     }
 
     private var statsOverlay: some View {
@@ -4053,6 +4075,8 @@ struct RemuxPlayerView: View {
             .foregroundColor(.white)
             .buttonStyle(SnowyGlassFocusButtonStyle(
                 cornerRadius: 14, scale: 1.08))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusSection()
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
@@ -4091,6 +4115,7 @@ struct RemuxPlayerView: View {
         .buttonStyle(SnowyGlassFocusButtonStyle(
             cornerRadius: 999, scale: 1.06))
         .environment(\.layoutDirection, .leftToRight)
+        .focusSection()
     }
 
     private static func clockText(_ date: Date) -> String {
