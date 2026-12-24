@@ -5178,6 +5178,11 @@ private struct PlatformPageView: View {
     let platform: HomeView.PlatformCollection
     @FocusState private var focusedItemID: String?
     @FocusState private var closeFocused: Bool
+    /// Round 11: title tap pushes the full DetailView
+    /// via an item binding registered on this page's
+    /// root (outside the lazy grid) — same full-screen
+    /// detail as opening from Home rows.
+    @State private var selectedTitle: MetaPreview?
     @State private var lastFocusedItemID: String?
 
     private var columns: [GridItem] {
@@ -5214,6 +5219,10 @@ private struct PlatformPageView: View {
         }
         .background(store.palette.background
             .ignoresSafeArea())
+        .navigationDestination(
+            item: $selectedTitle) { meta in
+            DetailView(preview: meta)
+        }
         .onChange(of: focusedItemID) { _, newValue in
             if let newValue {
                 lastFocusedItemID = newValue
@@ -5320,7 +5329,9 @@ private struct PlatformPageView: View {
         LazyVGrid(columns: columns, alignment: .leading,
                   spacing: 36) {
             ForEach(items, id: \.typeScopedID) { meta in
-                NavigationLink(value: meta) {
+                Button {
+                    selectedTitle = meta
+                } label: {
                     PosterCard(meta: meta,
                                showsTitleBelow: false)
                 }
