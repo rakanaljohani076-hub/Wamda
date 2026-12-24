@@ -305,14 +305,19 @@ enum WamdaMetrics {
     }
 
     /// THE poster grid columns for every screen (Search,
-    /// My List, person works, platform sheet): fixed at the
-    /// row card width. Adaptive columns stretched cells wider
-    /// than the fixed card inside them, so grids read as a
-    /// different card size/spacing than Home rows.
+    /// My List, person works, platform pages): adaptive at
+    /// exactly the row card width, so titles sit side by
+    /// side in rows at the same card size/spacing as Home
+    /// rows. Round 10 root fix: this used to return ONE
+    /// fixed column, so every LazyVGrid using it (the
+    /// platform pages) stacked posters in a single vertical
+    /// list instead of a grid.
     static func posterGridColumns(
         _ settings: CustomizationSettings) -> [GridItem] {
-        [GridItem(.fixed(posterWidth(settings)),
-                  spacing: itemSpacing)]
+        let width = posterWidth(settings)
+        return [GridItem(.adaptive(minimum: width,
+                                   maximum: width),
+                         spacing: itemSpacing)]
     }
 
     /// Cast/person card: one size everywhere (detail cast row,
@@ -754,6 +759,12 @@ struct PosterImage: View {
     /// .fit shows the WHOLE image uncropped (poster cards,
     /// item 3); .fill (default) covers full-bleed backdrops.
     var contentMode: ContentMode = .fill
+    /// Focal anchor for .fill overflow (round 10 banner):
+    /// .top keeps heads/faces in frame and crops the
+    /// bottom instead of centre-cropping both. Only
+    /// matters when the artwork aspect differs from the
+    /// frame; exact-aspect art is never cropped.
+    var imageAlignment: Alignment = .center
 
     @State private var image: UIImage?
     /// Task key the current `image` belongs to, so a recycled cell
@@ -788,7 +799,7 @@ struct PosterImage: View {
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: imageAlignment) {
             // Placeholder only until artwork lands: with
             // .fit posters it must not peek out around the
             // uncropped image, and dropping it saves overdraw.
@@ -929,10 +940,14 @@ struct PosterImage: View {
 
 /// One poster card honoring poster shape/size and badge settings.
 ///
-/// Clean posters by default: NO title under the poster and NO
-/// year/duration badges (`showPosterTitle` / `showYearBadge` /
-/// `showDurationBadge` all default false in Settings.swift; existing
-/// installs that saved them on can switch them off in Layout).
+/// Poster only (round 10, item 2): NO title under the poster
+/// anywhere — home rows, browse grids and platform pages all
+/// show the poster alone. The round-9 forced titles under
+/// Home posters (and the `showPosterTitle` setting path) are
+/// removed at the card itself so no call site can bring them
+/// back; `showsTitleBelow`/`titleBelowSubtitle` stay only for
+/// call-site compatibility and are ignored. Year/duration
+/// badges still follow their settings (default off).
 ///
 /// Focused poster (item 3): NO morph to landscape, NO crop.
 /// The card keeps its exact portrait geometry and the whole
@@ -947,17 +962,11 @@ struct PosterCard: View {
     let meta: MetaPreview
     /// True in poster rows: widen to landscape while focused.
     var morphsOnFocus: Bool = false
-    /// Title beneath the poster (round 9, item 8: home rows
-    /// show portrait posters WITH titles under them, Nuvio-
-    /// style). Nil (default) follows the user's
-    /// `showPosterTitle` setting — existing call sites are
-    /// unchanged. Home rows pass `true` to force the title
-    /// regardless of that setting; grids that must stay
-    /// clean pass `false`.
+    /// Kept for call-site compatibility; ignored since
+    /// round 10 (poster only, see the type doc above).
     var showsTitleBelow: Bool? = nil
-    /// Optional second line under the title (e.g. year •
-    /// rating), only rendered when the title shows. Nil
-    /// keeps the exact round-8 title block height.
+    /// Kept for call-site compatibility; ignored since
+    /// round 10 (poster only, see the type doc above).
     var titleBelowSubtitle: String? = nil
     /// Artwork shape override (item 8: home rows are
     /// portrait even when the global poster shape is
@@ -997,9 +1006,11 @@ struct PosterCard: View {
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
 
-    private var showPosterTitle: Bool {
-        showsTitleBelow ?? store.settings.showPosterTitle
-    }
+    /// Round 10 (item 2): never a title under the poster,
+    /// whatever the call site or the old setting says. The
+    /// title block below therefore never renders; it is
+    /// kept only so the card geometry code stays untouched.
+    private var showPosterTitle: Bool { false }
 
     private var effectiveShape: PosterShape {
         shapeOverride ?? store.settings.posterShape
@@ -1478,14 +1489,16 @@ struct PosterRow: View {
                                 == items.first?.typeScopedID,
                                let firstItemFocus {
                                 NavigationLink(value: meta) {
-                                    PosterCard(meta: meta)
+                                    PosterCard(meta: meta,
+                                           showsTitleBelow: false)
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
                                 .focused(firstItemFocus)
                             } else {
                                 NavigationLink(value: meta) {
-                                    PosterCard(meta: meta)
+                                    PosterCard(meta: meta,
+                                           showsTitleBelow: false)
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())

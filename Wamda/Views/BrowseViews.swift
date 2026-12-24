@@ -19,10 +19,10 @@ import SwiftUI
 
 /// Every catalog from every enabled add-on, as rows.
 
-/// Side-by-side poster columns for Search / My List.
-/// posterGridColumns returns ONE fixed column, so those
-/// grids stacked posters vertically; adaptive repeats the
-/// same card width across the available width.
+/// Side-by-side poster columns for Search / My List /
+/// person works: adaptive repeats the row card width
+/// across the available width (same geometry as
+/// WamdaMetrics.posterGridColumns since round 10).
 @MainActor
 private func sideBySidePosterColumns(
     _ store: AppStore) -> [GridItem] {
@@ -360,11 +360,15 @@ struct DiscoverView: View {
     private func discoverBanner(_ meta: MetaPreview) -> some View {
         NavigationLink(value: meta) {
             ZStack(alignment: .bottomLeading) {
+                // Capped at w1280/1920px decode (round 10
+                // perf): never the original 4K backdrop.
+                // Top-anchored fill keeps heads in frame.
                 PosterImage(urlString: meta.background ?? meta.poster,
                             title: meta.name, kind: .backdrop,
                             fallbackURLString: meta.poster,
-                            qualityOverride: .uhd4k,
-                            maxPixelSize: 2560)
+                            qualityOverride: .high,
+                            maxPixelSize: 1920,
+                            imageAlignment: .top)
                     .frame(maxWidth: .infinity)
                     .frame(height: 1080)
                     .id(meta.typeScopedID)
@@ -1678,7 +1682,8 @@ struct SearchView: View {
                         ForEach(cachedFiltered,
                                 id: \.typeScopedID) { meta in
                             NavigationLink(value: meta) {
-                                PosterCard(meta: meta)
+                                PosterCard(meta: meta,
+                                           showsTitleBelow: false)
                             }
                             .buttonStyle(
                                 WamdaPosterFocusButtonStyle())
@@ -2117,7 +2122,8 @@ struct MyListView: View {
                             ForEach(items,
                                     id: \.typeScopedID) { meta in
                                 NavigationLink(value: meta) {
-                                    PosterCard(meta: meta)
+                                    PosterCard(meta: meta,
+                                           showsTitleBelow: false)
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
@@ -2292,7 +2298,8 @@ struct PersonWorksView: View {
                         ForEach(works,
                                 id: \.typeScopedID) { meta in
                             NavigationLink(value: meta) {
-                                PosterCard(meta: meta)
+                                PosterCard(meta: meta,
+                                           showsTitleBelow: false)
                             }
                             .buttonStyle(
                                 WamdaPosterFocusButtonStyle())

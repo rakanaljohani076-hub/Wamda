@@ -15,6 +15,40 @@ import Security
 enum KeychainStore {
     private static let service = "com.rakan.wamda"
 
+    /// In-memory mirror of values this process has already
+    /// read or verified-written (round 10 perf): token/key
+    /// loads sat on hot paths (ratings signature, TMDB
+    /// identify, Trakt credential checks, the add-on refs
+    /// save on every persistence flush) and each one was a
+    /// SecItem round-trip. Only this process writes these
+    /// items, and save/delete below update the mirror only
+    /// after an uncached read-back verifies the Keychain
+    /// state, so the mirror can never claim a write the
+    /// Keychain rejected. A re-save of the identical value
+    /// is a no-op (it was verified when it entered the
+    /// mirror).
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache:
+        [String: String] = [:]
+
+    private static func cachedValue(_ key: String) -> String? {
+        cacheLock.withLock { cache[key] }
+    }
+
+    private static func storeInCache(_ value: String?,
+                                     for key: String) {
+        cacheLock.withLock {
+            if let value {
+                if cache.count >= 64, cache[key] == nil {
+                    cache.removeAll()
+                }
+                cache[key] = value
+            } else {
+                cache.removeValue(forKey: key)
+            }
+        }
+    }
+
     /// Returns false when the Keychain rejected the write (e.g.
     /// stripped entitlements) instead of failing silently.
     /// Updates in place first: the old delete-then-add order
@@ -33,6 +67,10 @@ enum KeychainStore {
         guard value.utf8.count <= maxValueBytes else {
             return false
         }
+        // Identical re-save (persistence flushes rewrite the
+        // add-on refs every time): the mirrored value was
+        // verified against the Keychain when it was stored.
+        if cachedValue(key) == value { return true }
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -62,10 +100,21 @@ enum KeychainStore {
             }
         }
         guard status == errSecSuccess else { return false }
-        return load(key) == value
+        // Verify with an UNCACHED read: the mirror must not
+        // be able to vouch for its own write.
+        let verified = loadUncached(key) == value
+        if verified { storeInCache(value, for: key) }
+        return verified
     }
 
     static func load(_ key: String) -> String? {
+        if let cached = cachedValue(key) { return cached }
+        let value = loadUncached(key)
+        if let value { storeInCache(value, for: key) }
+        return value
+    }
+
+    private static func loadUncached(_ key: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -96,7 +145,9 @@ enum KeychainStore {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess
                 || status == errSecItemNotFound else { return false }
-        return load(key) == nil
+        let gone = loadUncached(key) == nil
+        if gone { storeInCache(nil, for: key) }
+        return gone
     }
 
     enum Keys {
@@ -191,6 +242,171 @@ enum SecretRedactor {
     }
 }
 
+/// Priority for the shared network/artwork gates. Visible,
+/// user-waiting work (streams, meta, on-screen posters)
+/// jumps ahead of background work (subtitles, prefetch).
+enum GatePriority: Int, Sendable {
+    case low = 0
+    case normal = 1
+    case high = 2
+}
+
+enum ConcurrencyGateError: Error {
+    /// Queue was full and this request was not important
+    /// enough to evict a lower-priority waiter.
+    case dropped
+}
+
+/// Bounded-concurrency gate with priorities and real
+/// cancellation (round 10 perf): a waiter whose task is
+/// cancelled (page left, focus moved on) leaves the queue
+/// instead of holding a slot later for work nobody wants.
+/// Optionally bounds the queue: when full, a higher-
+/// priority arrival evicts the newest lowest-priority
+/// waiter (artwork prefetch), and a low-priority arrival
+/// is dropped outright instead of piling up unbounded.
+final class ConcurrencyGate: @unchecked Sendable {
+    private final class Waiter: @unchecked Sendable {
+        let priority: GatePriority
+        var continuation:
+            CheckedContinuation<Void, Error>?
+        var granted = false
+        var cancelled = false
+        var dropped = false
+        init(priority: GatePriority) {
+            self.priority = priority
+        }
+    }
+
+    private let limit: Int
+    private let lock = NSLock()
+    private var active = 0
+    private var waiters: [Waiter] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// True when the queue already holds `count` waiters
+    /// (artwork uses this to skip starting prefetch work
+    /// that would only be dropped).
+    var waiterCount: Int {
+        lock.withLock { waiters.count }
+    }
+
+    func acquire(priority: GatePriority = .normal,
+                 maxWaiters: Int? = nil,
+                 evictLowerPriority: Bool = false)
+        async throws {
+        if Task.isCancelled { throw CancellationError() }
+        let waiter = Waiter(priority: priority)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation:
+                    CheckedContinuation<Void, Error>) in
+                var resume: Result<Void, Error>?
+                var evicted: Waiter?
+                self.lock.withLock {
+                    if waiter.cancelled {
+                        resume = .failure(CancellationError())
+                    } else if self.active < self.limit {
+                        self.active += 1
+                        waiter.granted = true
+                        resume = .success(())
+                    } else if let maxWaiters,
+                              self.waiters.count >= maxWaiters {
+                        if evictLowerPriority,
+                           let index = self.waiters
+                               .lastIndex(where: {
+                                   $0.priority.rawValue
+                                       < priority.rawValue
+                               }) {
+                            evicted = self.waiters
+                                .remove(at: index)
+                            evicted?.dropped = true
+                            waiter.continuation = continuation
+                            self.insert(waiter)
+                        } else {
+                            waiter.dropped = true
+                            resume = .failure(
+                                ConcurrencyGateError.dropped)
+                        }
+                    } else {
+                        waiter.continuation = continuation
+                        self.insert(waiter)
+                    }
+                }
+                if let evicted {
+                    evicted.continuation?.resume(
+                        throwing:
+                            ConcurrencyGateError.dropped)
+                    evicted.continuation = nil
+                }
+                if let resume {
+                    continuation.resume(with: resume)
+                }
+            }
+        } onCancel: {
+            var pending:
+                CheckedContinuation<Void, Error>?
+            self.lock.withLock {
+                waiter.cancelled = true
+                if !waiter.granted, !waiter.dropped {
+                    self.waiters.removeAll { $0 === waiter }
+                    pending = waiter.continuation
+                    waiter.continuation = nil
+                }
+            }
+            pending?.resume(throwing: CancellationError())
+        }
+    }
+
+    /// Insert keeping higher priority first, FIFO within
+    /// one priority. Caller holds the lock.
+    private func insert(_ waiter: Waiter) {
+        let index = waiters.firstIndex {
+            $0.priority.rawValue < waiter.priority.rawValue
+        } ?? waiters.count
+        waiters.insert(waiter, at: index)
+    }
+
+    func release() {
+        var next: Waiter?
+        lock.withLock {
+            // Skip waiters cancelled/dropped while queued
+            // (their continuations were already resumed).
+            while let first = waiters.first {
+                waiters.removeFirst()
+                if first.cancelled || first.dropped {
+                    continue
+                }
+                next = first
+                break
+            }
+            if let next {
+                // Slot transfers; active is unchanged.
+                next.granted = true
+            } else {
+                active = max(0, active - 1)
+            }
+        }
+        if let next {
+            next.continuation?.resume()
+            next.continuation = nil
+        }
+    }
+}
+
+/// One gate for ordinary service HTTP (add-on JSON via
+/// AddonClient, BoundedHTTP callers): ~12 concurrent
+/// requests app-wide instead of every subsystem fanning
+/// out independently and starving the visible page.
+/// Artwork keeps its own smaller gate (6) so poster
+/// floods cannot crowd out streams/meta either.
+enum SharedNetworkGate {
+    static let gate = ConcurrencyGate(limit: 12)
+}
+
 /// Bounded response download: URLSession.data(for:) buffers
 /// the whole body with no cap, so a hostile/broken endpoint
 /// can exhaust memory with a multi-GB "JSON" response. This
@@ -203,25 +419,79 @@ enum BoundedHTTP {
         case insecureRedirect
     }
 
-    static func data(for request: URLRequest,
-                     limit: Int) async throws
-        -> (Data, URLResponse) {
-        let delegate = Delegate(limit: limit)
+    /// ONE shared ephemeral session (round 10 perf): the
+    /// old code built a fresh URLSession per request, so
+    /// every call paid a new connection + TLS handshake
+    /// and invalidateAndCancel threw the pool away.
+    /// Ephemeral + no URLCache keeps api_key/token URLs
+    /// out of any on-disk cache exactly as before; the
+    /// per-request delegate (task.delegate) keeps the
+    /// byte cap and redirect rules per call. Connection
+    /// reuse is the win, not response caching.
+    private static let sharedSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy =
             .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest =
-            request.timeoutInterval > 0
-                ? request.timeoutInterval : 30
-        configuration.timeoutIntervalForResource =
-            max(configuration.timeoutIntervalForRequest * 2, 30)
-        let session = URLSession(
-            configuration: configuration, delegate: delegate,
-            delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        return try await delegate.run(session: session,
-                                      request: request)
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForRequest = 30
+        // Total-resource ceiling; the per-call deadline
+        // below is the real bound (it also covers gate
+        // queue time).
+        configuration.timeoutIntervalForResource = 90
+        return URLSession(configuration: configuration)
+    }()
+
+    static func data(for request: URLRequest,
+                     limit: Int,
+                     priority: GatePriority = .normal)
+        async throws -> (Data, URLResponse) {
+        // Idle timeout the caller asked for; the TOTAL
+        // deadline is twice that (min 30 s), matching the
+        // old timeoutIntervalForResource — a slow-drip
+        // body can no longer hold the call past it, and
+        // time spent queued at the shared gate counts.
+        let idle = request.timeoutInterval > 0
+            ? request.timeoutInterval : 30
+        let total = max(idle * 2, 30)
+        return try await withDeadline(total) {
+            try await SharedNetworkGate.gate.acquire(
+                priority: priority)
+            do {
+                let delegate = Delegate(limit: limit)
+                let result = try await delegate.run(
+                    session: sharedSession,
+                    request: request)
+                SharedNetworkGate.gate.release()
+                return result
+            } catch {
+                SharedNetworkGate.gate.release()
+                throw error
+            }
+        }
+    }
+
+    /// Overall-deadline race: cancels the loser, so a
+    /// queued/slow-drip request actually stops instead
+    /// of merely being abandoned by its caller.
+    private static func withDeadline<T>(
+        _ seconds: Double,
+        _ operation: @escaping () async throws -> T)
+        async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(
+                    nanoseconds:
+                        UInt64(seconds * 1_000_000_000))
+                throw URLError(.timedOut)
+            }
+            guard let first = try await group.next() else {
+                throw URLError(.badServerResponse)
+            }
+            group.cancelAll()
+            return first
+        }
     }
 
     private final class Delegate: NSObject,
@@ -248,6 +518,10 @@ enum BoundedHTTP {
                     self.continuation = continuation
                     let dataTask = session.dataTask(
                         with: request)
+                    // Per-task delegate on the shared
+                    // session (tvOS 15+): byte cap and
+                    // redirect rules stay per call.
+                    dataTask.delegate = self
                     task = dataTask
                     lock.unlock()
                     dataTask.resume()

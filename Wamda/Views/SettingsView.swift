@@ -1550,11 +1550,6 @@ struct SettingsView: View {
             }
             }
             SettingsDeferred {
-            row("إظهار اسم المحتوى تحت البوستر", "Show Title Under Poster",
-                description: ("مغلق افتراضيًا لبوسترات نظيفة. فعّله إذا تبي اسم الفيلم أو المسلسل مكتوبًا تحت كل بوستر.",
-                              "Off by default for clean posters. Turn on to show each title under its poster.")) {
-                Toggle("", isOn: bind(\.showPosterTitle)).labelsHidden()
-            }
             Text(store.tr(
                 "البوسترات نظيفة بدون شارات افتراضيًا، والتقييمات تظهر في صفحة التفاصيل فوق القصة. جودة 4K تطلب أكبر نسخة متوفرة من المصدر — الدقة الفعلية تعتمد على ما توفره الإضافة.",
                 "Posters are clean with no badges by default; ratings appear on the detail page above the synopsis. 4K requests the largest variant the source offers — actual resolution depends on the add-on."))

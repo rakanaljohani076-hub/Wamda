@@ -545,6 +545,17 @@ enum DiscoveryService {
         return token
     }
 
+    /// TMDB identify cache (round 10 perf): cast, similar,
+    /// ratings, Arabic synopsis and trailer lookup each
+    /// resolved the same IMDb -> TMDB id on one title open
+    /// (a /find request apiece). Positive answers cache
+    /// 30 min, misses 5 min; the key carries a token
+    /// fingerprint so swapping the token cannot serve
+    /// answers fetched under the old one.
+    private static let tmdbIDCacheLock = NSLock()
+    nonisolated(unsafe) private static var tmdbIDCache:
+        [String: (value: Int?, at: Date)] = [:]
+
     static func resolveTMDBID(metaID: String, type: String,
                                       token: String) async -> Int? {
         if metaID.hasPrefix("tmdb:") {
@@ -561,15 +572,47 @@ enum DiscoveryService {
         let digits = imdbID.dropFirst(2)
         guard imdbID.hasPrefix("tt"),
               (7...10).contains(digits.count),
-              digits.allSatisfy({ $0.isNumber }),
-              let json = await tmdbGET(
-                path: "/find/\(imdbID)?external_source=imdb_id",
-                token: token) else { return nil }
-        let key = type == "series" ? "tv_results" : "movie_results"
-        let first = (json[key] as? [[String: Any]])?.first
-        guard let value = (first?["id"] as? NSNumber)?.intValue,
-              (1...999_999_999).contains(value) else { return nil }
-        return value
+              digits.allSatisfy({ $0.isNumber })
+        else { return nil }
+        let fingerprint = SHA256.hash(
+            data: Data(token.utf8)).prefix(4)
+            .map { String(format: "%02x", $0) }.joined()
+        let cacheKey = "\(type)|\(imdbID)|\(fingerprint)"
+        if let cached = tmdbIDCacheLock.withLock({
+            tmdbIDCache[cacheKey]
+        }) {
+            let ttl: TimeInterval = cached.value == nil
+                ? 300 : 1_800
+            if Date().timeIntervalSince(cached.at) < ttl {
+                return cached.value
+            }
+        }
+        var resolved: Int?
+        var answered = false
+        if let json = await tmdbGET(
+            path: "/find/\(imdbID)?external_source=imdb_id",
+            token: token) {
+            answered = true
+            let key = type == "series"
+                ? "tv_results" : "movie_results"
+            let first = (json[key] as? [[String: Any]])?.first
+            if let value = (first?["id"] as? NSNumber)?
+                .intValue,
+               (1...999_999_999).contains(value) {
+                resolved = value
+            }
+        }
+        // Only cache answers TMDB actually gave: a
+        // network failure must not stick as a miss.
+        if answered, !Task.isCancelled {
+            tmdbIDCacheLock.withLock {
+                if tmdbIDCache.count > 300 {
+                    tmdbIDCache.removeAll()
+                }
+                tmdbIDCache[cacheKey] = (resolved, Date())
+            }
+        }
+        return resolved
     }
 
     private static func tmdbPreview(_ object: [String: Any],

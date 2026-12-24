@@ -23,11 +23,17 @@ final class AppStore: ObservableObject {
         didSet { persist() }
     }
     @Published var activeProfileID: String {
-        didSet { persist() }
+        didSet {
+            if oldValue != activeProfileID { persist() }
+        }
     }
     /// Mirror of the active profile's settings; writes flow back into it.
     @Published var settings: CustomizationSettings {
         didSet {
+            // Same-value writes (bindings re-setting the
+            // current choice) must not republish profiles
+            // and schedule a save for nothing.
+            guard oldValue != settings else { return }
             // Rating-source toggles invalidate the ratings cache
             // immediately (item 33): a row cached while a source was
             // off must not hide it for days after switching it on.
@@ -50,6 +56,7 @@ final class AppStore: ObservableObject {
                 TrailerService.clearCache()
                 DiscoveryService.clearTrailerCache()
                 DiscoveryService.clearListMetaCache()
+                AddonResponseCache.shared.clear()
                 homeCatalogItems = []
             }
             // Cinema-mode setting seeds the session flag
@@ -100,7 +107,9 @@ final class AppStore: ObservableObject {
         }
     }
     @Published var addons: [InstalledAddon] {
-        didSet { persist() }
+        didSet {
+            if oldValue != addons { persist() }
+        }
     }
     /// Transient banner for external-player (Infuse) return callbacks.
     @Published var externalPlaybackMessage: String?
@@ -111,7 +120,16 @@ final class AppStore: ObservableObject {
     /// Session flag: settings unlocked from a kids profile via PIN.
     @Published var kidsSettingsUnlocked = false
     /// True while internal playback is on screen (screensaver gate).
-    @Published var isPlaybackActive = false
+    @Published var isPlaybackActive = false {
+        didSet {
+            // Playback ended: land the coalesced progress
+            // tick now so Detail/Home show the real resume
+            // point immediately (see setProgress).
+            if oldValue, !isPlaybackActive {
+                applyPendingProgress()
+            }
+        }
+    }
     /// Guest mode removed (2026-12-22); flag kept permanently
     /// false for RootView compatibility. Nothing sets it.
     @Published var isGuestMode = false
@@ -300,6 +318,12 @@ final class AppStore: ObservableObject {
     private var blockedPersistenceKeys: Set<String> = []
     private var lastRotationAt: [String: Date] = [:]
     private var lastWrittenPayloads: [String: Data] = [:]
+    /// Add-ons snapshot as of the last verified flush:
+    /// progress/settings flushes skip re-saving the whole
+    /// add-on graph (and its Keychain refs) when it has
+    /// not changed (round 10 perf).
+    private var lastFlushedAddons: [InstalledAddon]?
+    private var lastFlushedRefsData: Data?
 
     private static let addonRefsKeychainKey = "addons.refs"
 
@@ -1072,16 +1096,122 @@ final class AppStore: ObservableObject {
         saveManualWatchedOff(all)
     }
 
+    /// Coalesced playback progress (round 10 perf): the
+    /// player ticks every ~10 s, and each tick used to
+    /// mutate `profiles` — republishing the whole app —
+    /// then schedule a full persistence flush (encode,
+    /// file/defaults writes, Keychain refs, synchronize)
+    /// behind the playing video. Ticks during playback
+    /// now land in this non-published slot and are
+    /// applied to the profile at most every 30 s, and
+    /// immediately when playback ends, the app
+    /// backgrounds (flushPersistence), or a finished/
+    /// reset write arrives. Nothing is lost: the slot
+    /// holds the LATEST fraction, and applying it writes
+    /// progress + continue item exactly as before.
+    private struct PendingProgress {
+        var profileID: String
+        var videoID: String
+        var fraction: Double
+        var metaID: String?
+        var type: String
+        var name: String?
+        var poster: String?
+        var at: Double
+    }
+    private var pendingProgress: PendingProgress?
+    private var pendingProgressTask: Task<Void, Never>?
+
     func setProgress(videoID: String, fraction: Double,
                      metaID: String? = nil, type: String = "movie",
                      name: String? = nil, poster: String? = nil) {
         guard !isGuestMode, fraction.isFinite else { return }
         let clamped = min(max(fraction, 0), 1)
         let now = Date().timeIntervalSince1970
+        // Ordinary tick while playing: coalesce. Finished/
+        // reset and writes outside playback (exit flush,
+        // manual) apply immediately.
+        if clamped > 0, clamped < 0.95, isPlaybackActive {
+            if let pending = pendingProgress,
+               pending.videoID != videoID
+                   || pending.profileID != activeProfileID {
+                applyPendingProgress()
+            }
+            let firstTick = pendingProgress == nil
+            pendingProgress = PendingProgress(
+                profileID: activeProfileID,
+                videoID: videoID, fraction: clamped,
+                metaID: metaID, type: type, name: name,
+                poster: poster, at: now)
+            if firstTick {
+                // Fixed 30 s deadline from the first tick:
+                // later ticks refresh the value, they do
+                // not postpone the write forever.
+                pendingProgressTask?.cancel()
+                pendingProgressTask = Task { @MainActor
+                    [weak self] in
+                    try? await Task.sleep(
+                        nanoseconds: 30_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.applyPendingProgress()
+                }
+            }
+            return
+        }
+        // Immediate write supersedes any coalesced tick
+        // for the same title; a tick for another title
+        // lands first so it cannot be lost.
+        if let pending = pendingProgress {
+            if pending.videoID == videoID {
+                pendingProgress = nil
+                pendingProgressTask?.cancel()
+                pendingProgressTask = nil
+            } else {
+                applyPendingProgress()
+            }
+        }
+        applyProgress(
+            profileID: activeProfileID, videoID: videoID,
+            fraction: clamped, metaID: metaID, type: type,
+            name: name, poster: poster, at: now)
+    }
+
+    /// Land the coalesced tick (30 s timer, playback end,
+    /// background flush). Safe to call when empty.
+    func applyPendingProgress() {
+        pendingProgressTask?.cancel()
+        pendingProgressTask = nil
+        guard let pending = pendingProgress else { return }
+        pendingProgress = nil
+        applyProgress(
+            profileID: pending.profileID,
+            videoID: pending.videoID,
+            fraction: pending.fraction,
+            metaID: pending.metaID, type: pending.type,
+            name: pending.name, poster: pending.poster,
+            at: pending.at)
+    }
+
+    private func applyProgress(
+        profileID: String, videoID: String,
+        fraction clamped: Double, metaID: String?,
+        type: String, name: String?, poster: String?,
+        at now: Double) {
         let identity = TraktIdentity.parse(
             videoID: videoID, metaID: metaID, type: type)
         let aliases = identity?.allLocalVideoIDs ?? [videoID]
-        updateActiveProfile { profile in
+        // A newer writer (Trakt pull, exit flush) already
+        // landed past this tick: never regress progress.
+        if clamped > 0, clamped < 0.95,
+           let profile = profiles.first(
+               where: { $0.id == profileID }),
+           let existingAt = aliases.compactMap({
+               profile.progressUpdatedAt[$0]
+           }).max(),
+           existingAt > now {
+            return
+        }
+        updateProfile(id: profileID) { profile in
             if clamped <= 0 || clamped >= 0.95 {
                 // Finished/reset: progress and the continue row
                 // go together. The old code stored >=0.95
@@ -1933,6 +2063,9 @@ final class AppStore: ObservableObject {
             addons.append(addon)
             ensureCatalogRows(for: addon)
         }
+        // Fresh manifest may point at changed catalogs:
+        // drop cached add-on responses for this session.
+        AddonResponseCache.shared.clear()
         // Structural: write through immediately. The coalesced
         // persist left a window where installing an update
         // right after adding an add-on lost the add-on.
@@ -2764,6 +2897,13 @@ final class AppStore: ObservableObject {
         persistTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled, let self else { return }
+            // Land any coalesced progress tick BEFORE the
+            // snapshot, so the pre-encoded payload includes
+            // it. If that changed profiles, didSet already
+            // scheduled a fresh persist and cancelled this
+            // task; the guard after encoding then aborts
+            // and the fresh task re-snapshots.
+            self.applyPendingProgress()
             // Encode + compress OFF the main actor: progress
             // ticks coalesce here, and encoding the whole
             // profile graph on main janked playback UI.
@@ -2776,6 +2916,10 @@ final class AppStore: ObservableObject {
             }
             let addonsSnapshot = Array(
                 snapshotAddons.prefix(100))
+            // Unchanged add-ons are not re-encoded; the
+            // flush skips saving them too.
+            let encodeAddons =
+                self.lastFlushedAddons != addonsSnapshot
             let encoded = await Task.detached(
                 priority: .utility) {
                 () -> (PreEncodedPayload?,
@@ -2790,7 +2934,9 @@ final class AppStore: ObservableObject {
                     return PreEncodedPayload(
                         payload: payload, envelope: envelope)
                 }
-                return (encode(pruned), encode(addonsSnapshot))
+                return (encode(pruned),
+                        encodeAddons
+                            ? encode(addonsSnapshot) : nil)
             }.value
             guard !Task.isCancelled else { return }
             if self.profiles == snapshotProfiles,
@@ -2820,8 +2966,21 @@ final class AppStore: ObservableObject {
         preEncodedProfiles: PreEncodedPayload? = nil,
         preEncodedAddons: PreEncodedPayload? = nil) -> Bool {
         guard isPersistenceArmed else { return false }
+        // Coalesced progress lands before any flush, so
+        // backgrounding/structural saves never lose the
+        // latest tick. (Its profiles write schedules a
+        // persist, cancelled just below; this flush then
+        // writes the up-to-date profiles itself.)
+        let hadPendingProgress = pendingProgress != nil
+        applyPendingProgress()
         persistTask?.cancel()
         persistTask = nil
+        // A tick that landed during off-main encoding is
+        // in memory now but not in the pre-encoded
+        // payload: encode current profiles instead of
+        // writing the stale snapshot.
+        let effectivePreEncodedProfiles =
+            hadPendingProgress ? nil : preEncodedProfiles
         // Evict oversized pure caches first: they share the
         // tvOS defaults budget with the data that matters.
         for cacheKey in ["wamda.ratingsCache",
@@ -2843,23 +3002,41 @@ final class AppStore: ObservableObject {
             forceRotation: forceRotation,
             allowOverwriteBlocked: profilesAreMeaningful,
             defaultsBudget: 260_000,
-            preEncoded: preEncodedProfiles)
+            preEncoded: effectivePreEncodedProfiles)
         if let previous = defaults.string(
             forKey: Keys.activeProfileID),
            previous != activeProfileID {
             defaults.set(previous,
                          forKey: Keys.activeProfileIDBackup)
         }
+        let activeChanged = defaults.string(
+            forKey: Keys.activeProfileID) != activeProfileID
         defaults.set(activeProfileID, forKey: Keys.activeProfileID)
-        let addonsOK = save(
-            Array(addons.prefix(100)), key: Keys.addons,
-            backupKey: Keys.addonsBackup,
-            fileName: Keys.addonsFile,
-            backupFileName: Keys.addonsBackupFile,
-            forceRotation: forceRotation,
-            allowOverwriteBlocked: !addons.isEmpty,
-            defaultsBudget: 140_000,
-            preEncoded: preEncodedAddons)
+        // Skip the add-on graph entirely when unchanged
+        // since the last verified flush and this is not a
+        // structural (forceRotation) save: progress and
+        // settings flushes were re-encoding, re-writing
+        // and re-verifying every manifest each time.
+        let addonsSnapshot = Array(addons.prefix(100))
+        let addonsUnchanged = !forceRotation
+            && lastFlushedAddons == addonsSnapshot
+        let addonsOK: Bool
+        if addonsUnchanged {
+            addonsOK = true
+        } else {
+            addonsOK = save(
+                addonsSnapshot, key: Keys.addons,
+                backupKey: Keys.addonsBackup,
+                fileName: Keys.addonsFile,
+                backupFileName: Keys.addonsBackupFile,
+                forceRotation: forceRotation,
+                allowOverwriteBlocked: !addons.isEmpty,
+                defaultsBudget: 140_000,
+                preEncoded: preEncodedAddons)
+            if addonsOK {
+                lastFlushedAddons = addonsSnapshot
+            }
+        }
         // The refs list alone can rebuild the add-ons, and
         // manifest URLs carry config keys — so refs live in
         // the Keychain when they fit, and the plaintext
@@ -2867,6 +3044,7 @@ final class AppStore: ObservableObject {
         // write verifies. Oversized refs (many long config
         // URLs) fall back to defaults rather than failing.
         var refsOK = true
+        var refsChanged = false
         if let refsData = try? JSONEncoder().encode(
             addons.prefix(100).map {
                 AddonRef(manifestURL: $0.manifestURL,
@@ -2874,22 +3052,43 @@ final class AppStore: ObservableObject {
             }),
            let refsText = String(data: refsData,
                                  encoding: .utf8) {
-            if refsData.count <= 48_000,
+            if refsData == lastFlushedRefsData,
+               !forceRotation {
+                // Refs already verified in the Keychain /
+                // defaults by an earlier flush; rewriting
+                // them (Keychain included) on every
+                // progress flush was pure hot-path cost.
+                refsOK = true
+            } else if refsData.count <= 48_000,
                KeychainStore.save(refsText,
                                   for: Self.addonRefsKeychainKey) {
                 defaults.removeObject(forKey: Keys.addonRefs)
                 refsOK = true
+                refsChanged = true
+                lastFlushedRefsData = refsData
             } else {
                 defaults.set(refsData, forKey: Keys.addonRefs)
                 refsOK = defaults.data(forKey: Keys.addonRefs)
                     == refsData
+                if refsOK {
+                    refsChanged = true
+                    lastFlushedRefsData = refsData
+                }
             }
         } else {
             refsOK = false
         }
         defaults.set(Self.persistenceSchemaVersion,
                      forKey: Keys.schemaVersion)
-        _ = defaults.synchronize()
+        // synchronize() only on structural saves / identity
+        // changes, not every coalesced progress flush: it
+        // forces a defaults-domain write on the main
+        // thread, and ordinary set() is already persisted
+        // by the system (backgrounding flushes through
+        // here with whatever changed).
+        if forceRotation || activeChanged || refsChanged {
+            _ = defaults.synchronize()
+        }
         let activeOK = defaults.string(
             forKey: Keys.activeProfileID) == activeProfileID
         let ok = profilesOK && addonsOK && refsOK && activeOK

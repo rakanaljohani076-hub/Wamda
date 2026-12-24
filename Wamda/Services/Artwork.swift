@@ -196,14 +196,48 @@ enum ArtworkURL {
     }
 }
 
+/// Why an artwork load is happening: on-screen work
+/// outranks prefetch at the fetch gate, and prefetch is
+/// dropped (not queued unboundedly) when the gate is full.
+enum ArtworkLoadPriority: Sendable {
+    case visible
+    case prefetch
+
+    var gatePriority: GatePriority {
+        self == .visible ? .high : .low
+    }
+}
+
 /// Downsampling image cache: decode at (roughly) display size.
 final class ArtworkImageCache: @unchecked Sendable {
     static let shared = ArtworkImageCache()
+    /// Poster/logo bitmaps.
     private let cache = NSCache<NSString, UIImage>()
+    /// Backdrop bitmaps live apart (round 10 perf): one
+    /// 4K banner bitmap costs as much as dozens of
+    /// posters, and in a shared cache every hero rotation
+    /// evicted the poster rows behind it. Large decode
+    /// buckets (>= 1800 px: banners/backdrops; posters and
+    /// logos stay <= 1600) route here.
+    private let backdropCache = NSCache<NSString, UIImage>()
     private let session: URLSession
     private let lock = NSLock()
-    /// In-flight downloads by cache key (de-duplication).
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    /// In-flight fetch plus how many callers still want
+    /// it: when the last caller goes away (scrolled
+    /// offscreen, page left) the fetch is cancelled
+    /// instead of downloading artwork nobody will see.
+    private struct InFlight {
+        var task: Task<FetchOutcome, Never>
+        var waiters: Int
+    }
+    private enum FetchOutcome {
+        case image(UIImage?)
+        /// Gate queue full: not a failure, never
+        /// negative-cached; a later visible request
+        /// retries immediately.
+        case dropped
+    }
+    private var inFlight: [String: InFlight] = [:]
     /// Recently failed URLs -> failure time (negative cache).
     private var failures: [String: Date] = [:]
     private static let failureTTL: TimeInterval = 5 * 60
@@ -215,10 +249,13 @@ final class ArtworkImageCache: @unchecked Sendable {
     /// mtime touch on hit previously kept entries forever.
     private static let diskTTL: TimeInterval = 30 * 24 * 3600
     /// Bounded fetch concurrency across ALL hosts (the
-    /// per-host connection cap does not bound total tasks).
-    private static let maxConcurrentFetches = 6
-    private var activeFetches = 0
-    private var fetchWaiters: [CheckedContinuation<Void, Never>] = []
+    /// per-host connection cap does not bound total tasks),
+    /// with a bounded, priority-ordered, cancellable
+    /// queue: visible posters jump prefetch, prefetch is
+    /// evicted/dropped when the queue is full, and a
+    /// cancelled waiter leaves the queue.
+    private static let maxQueuedFetches = 48
+    private let fetchGate = ConcurrencyGate(limit: 6)
 
     /// On-disk layer (items 20/35): original bytes in
     /// Caches/WamdaArtwork keyed by SHA-256 of the URL, capped at
@@ -249,18 +286,32 @@ final class ArtworkImageCache: @unchecked Sendable {
 
     private init() {
         cache.countLimit = 220
-        // ~56 MB of decoded bitmaps: rows stay warm without
+        // ~40 MB of poster bitmaps: rows stay warm without
         // pressuring tvOS memory alongside the player.
-        cache.totalCostLimit = 56 * 1024 * 1024
+        cache.totalCostLimit = 40 * 1024 * 1024
+        // Backdrops: few, huge. Their own budget so hero
+        // rotation cannot evict posters (and vice versa).
+        backdropCache.countLimit = 10
+        backdropCache.totalCostLimit = 40 * 1024 * 1024
         let config = URLSessionConfiguration.default
         // No URLCache disk layer: WamdaArtwork already keeps
         // originals on disk (256 MB cap) — the URLCache copy
         // doubled disk + memory for the same bytes.
         config.urlCache = URLCache(
             memoryCapacity: 8 * 1024 * 1024, diskCapacity: 0)
+        // Idle timeout 20 s, TOTAL resource timeout 25 s:
+        // a slow-drip server resetting the idle timer byte
+        // by byte used to hold a fetch slot for minutes.
         config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 25
         config.httpMaximumConnectionsPerHost = 6
         session = URLSession(configuration: config)
+    }
+
+    /// Which memory cache a decode bucket belongs to.
+    private func memoryCache(forBucket bucket: Int)
+        -> NSCache<NSString, UIImage> {
+        bucket >= 1800 ? backdropCache : cache
     }
 
     /// Coarse size bucket: display sizes within 200px share a bitmap.
@@ -280,68 +331,124 @@ final class ArtworkImageCache: @unchecked Sendable {
     /// cells render artwork immediately instead of flashing.
     func cachedImage(urlString: String,
                      maxPixelSize: CGFloat) -> UIImage? {
-        cache.object(forKey: Self.key(urlString: urlString,
-                                      maxPixelSize: maxPixelSize)
-            as NSString)
+        let bucket = Self.bucket(for: maxPixelSize)
+        return memoryCache(forBucket: bucket).object(
+            forKey: Self.key(urlString: urlString,
+                             maxPixelSize: maxPixelSize)
+                as NSString)
     }
 
     /// Loads an image downsampled so its longest side is about
     /// `maxPixelSize` (display points × 2 for tvOS rendering).
-    func image(urlString: String, maxPixelSize: CGFloat) async -> UIImage? {
+    /// Memory cache is checked BEFORE any queueing; identical
+    /// in-flight loads join one fetch; when the last caller
+    /// is cancelled (scrolled offscreen) the fetch itself is
+    /// cancelled and the miss is NOT negative-cached.
+    func image(urlString: String, maxPixelSize: CGFloat,
+               priority: ArtworkLoadPriority = .visible)
+        async -> UIImage? {
+        let bucket = Self.bucket(for: maxPixelSize)
         let key = Self.key(urlString: urlString,
                            maxPixelSize: maxPixelSize)
-        if let cached = cache.object(forKey: key as NSString) {
+        if let cached = memoryCache(forBucket: bucket)
+            .object(forKey: key as NSString) {
             return cached
         }
-        // NSLock.lock()/unlock() are unavailable from async contexts
-        // (noasync); withLock is the async-safe scoped form (tvOS 16+).
-        // The lock is never held across an await.
-        enum Lookup {
-            case existing(Task<UIImage?, Never>)
-            case recentlyFailed
-            case started(Task<UIImage?, Never>)
+        // Prefetch never piles onto a full queue.
+        if priority == .prefetch,
+           fetchGate.waiterCount >= Self.maxQueuedFetches {
+            return nil
         }
-        let bucket = Self.bucket(for: maxPixelSize)
+        // NSLock.lock()/unlock() are unavailable from async
+        // contexts (noasync); withLock is the async-safe
+        // scoped form (tvOS 16+). Never held across an await.
+        enum Lookup {
+            case joined(Task<FetchOutcome, Never>)
+            case recentlyFailed
+        }
         let lookup: Lookup = lock.withLock {
-            if let existing = inFlight[key] {
-                return .existing(existing)
+            if var existing = inFlight[key] {
+                existing.waiters += 1
+                inFlight[key] = existing
+                return .joined(existing.task)
             }
             if let failedAt = failures[urlString],
-               Date().timeIntervalSince(failedAt) < Self.failureTTL {
+               Date().timeIntervalSince(failedAt)
+                   < Self.failureTTL {
                 return .recentlyFailed
             }
-            let task = Task.detached(priority: .userInitiated) { [self] in
-                await self.fetch(urlString: urlString,
-                                 maxPixelSize: CGFloat(bucket))
+            let taskPriority: TaskPriority =
+                priority == .visible
+                ? .userInitiated : .utility
+            let task = Task.detached(
+                priority: taskPriority) { [self] in
+                await self.fetch(
+                    urlString: urlString,
+                    maxPixelSize: CGFloat(bucket),
+                    priority: priority)
             }
-            inFlight[key] = task
-            return .started(task)
+            inFlight[key] = InFlight(task: task, waiters: 1)
+            return .joined(task)
         }
-        let task: Task<UIImage?, Never>
+        let task: Task<FetchOutcome, Never>
         switch lookup {
-        case .existing(let existing):
-            return await existing.value
+        case .joined(let joined):
+            task = joined
         case .recentlyFailed:
             return nil
-        case .started(let started):
-            task = started
         }
-
-        let image = await task.value
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: { [self] in
+            // Last interested caller gone: stop the fetch
+            // (queued waiters leave the gate queue, the
+            // download itself is cancelled). Other waiters
+            // keep it alive.
+            var toCancel: Task<FetchOutcome, Never>?
+            lock.withLock {
+                if let entry = inFlight[key],
+                   entry.waiters <= 1 {
+                    toCancel = entry.task
+                }
+            }
+            toCancel?.cancel()
+        }
+        let image: UIImage?
+        let dropped: Bool
+        switch outcome {
+        case .image(let loaded):
+            image = loaded
+            dropped = false
+        case .dropped:
+            image = nil
+            dropped = true
+        }
         lock.withLock {
-            inFlight.removeValue(forKey: key)
+            if var entry = inFlight[key] {
+                entry.waiters -= 1
+                if entry.waiters <= 0 {
+                    inFlight.removeValue(forKey: key)
+                } else {
+                    inFlight[key] = entry
+                }
+            }
             if let image {
-                let cost = Int(image.size.width * image.size.height * 4)
-                cache.setObject(image, forKey: key as NSString, cost: cost)
+                let cost = Int(image.size.width
+                    * image.size.height * 4)
+                memoryCache(forBucket: bucket).setObject(
+                    image, forKey: key as NSString, cost: cost)
                 failures.removeValue(forKey: urlString)
-            } else {
+            } else if !dropped, !Task.isCancelled {
+                // Real failure only: dropped (queue full)
+                // and cancelled (offscreen) loads retry
+                // immediately next time.
                 if failures.count > 400 {
                     let cutoff = Date().addingTimeInterval(
                         -Self.failureTTL)
-                    failures = failures.filter { $0.value > cutoff }
+                    failures = failures.filter {
+                        $0.value > cutoff
+                    }
                     if failures.count > 400 {
-                        // Still full of fresh failures: drop
-                        // the oldest half, keep the rest.
                         let sorted = failures.sorted {
                             $0.value < $1.value
                         }
@@ -358,50 +465,40 @@ final class ArtworkImageCache: @unchecked Sendable {
         return image
     }
 
-    /// Disk -> network + decode, always off the main actor,
-    /// through the concurrency gate.
+    /// Disk first (no gate: a local decode must not queue
+    /// behind network downloads), then network + decode
+    /// through the bounded priority gate. Always off the
+    /// main actor (detached task in `image`).
     private func fetch(urlString: String,
-                       maxPixelSize: CGFloat) async -> UIImage? {
-        await acquireFetchSlot()
-        let image = await fetchUnbounded(urlString: urlString,
-                                         maxPixelSize: maxPixelSize)
-        releaseFetchSlot()
-        return image
-    }
-
-    private func acquireFetchSlot() async {
-        await withCheckedContinuation { continuation in
-            var granted = false
-            lock.withLock {
-                if activeFetches < Self.maxConcurrentFetches {
-                    activeFetches += 1
-                    granted = true
-                } else {
-                    fetchWaiters.append(continuation)
-                }
-            }
-            if granted { continuation.resume() }
+                       maxPixelSize: CGFloat,
+                       priority: ArtworkLoadPriority)
+        async -> FetchOutcome {
+        if Task.isCancelled { return .image(nil) }
+        if let disk = diskImage(urlString: urlString,
+                                maxPixelSize: maxPixelSize) {
+            return .image(disk)
         }
-    }
-
-    private func releaseFetchSlot() {
-        var next: CheckedContinuation<Void, Never>?
-        lock.withLock {
-            if fetchWaiters.isEmpty {
-                activeFetches = max(0, activeFetches - 1)
-            } else {
-                // Hand the slot straight to the next waiter;
-                // activeFetches is unchanged.
-                next = fetchWaiters.removeFirst()
-            }
+        do {
+            try await fetchGate.acquire(
+                priority: priority.gatePriority,
+                maxWaiters: Self.maxQueuedFetches,
+                evictLowerPriority: priority == .visible)
+        } catch is ConcurrencyGateError {
+            return .dropped
+        } catch {
+            return .image(nil)
         }
-        next?.resume()
+        let image = await networkImage(
+            urlString: urlString, maxPixelSize: maxPixelSize)
+        fetchGate.release()
+        return .image(image)
     }
 
-    private func fetchUnbounded(urlString: String,
-                                maxPixelSize: CGFloat)
-        async -> UIImage? {
-        if Task.isCancelled { return nil }
+    /// On-disk original -> decoded bitmap, or nil when
+    /// absent/expired/undecodable (expired files are
+    /// removed so they cannot shadow the network copy).
+    private func diskImage(urlString: String,
+                           maxPixelSize: CGFloat) -> UIImage? {
         if let file = Self.diskURL(for: urlString) {
             let values = try? file.resourceValues(forKeys: [
                 .fileSizeKey, .creationDateKey])
@@ -428,6 +525,14 @@ final class ArtworkImageCache: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+        return nil
+    }
+
+    /// Network download + decode (gate slot held by caller).
+    private func networkImage(urlString: String,
+                              maxPixelSize: CGFloat)
+        async -> UIImage? {
+        if Task.isCancelled { return nil }
         // Scheme validation: artwork is http(s) with a host.
         // file:/data: URLs from add-on metadata must never be
         // read by the image loader.
@@ -536,8 +641,10 @@ final class ArtworkImageCache: @unchecked Sendable {
         }.prefix(24)
         for urlString in capped {
             Task.detached(priority: .utility) { [weak self] in
-                _ = await self?.image(urlString: urlString,
-                                      maxPixelSize: maxPixelSize)
+                _ = await self?.image(
+                    urlString: urlString,
+                    maxPixelSize: maxPixelSize,
+                    priority: .prefetch)
             }
         }
     }
@@ -546,8 +653,11 @@ final class ArtworkImageCache: @unchecked Sendable {
     /// bookkeeping go, disk originals stay for fast re-decode.
     func purgeMemory() {
         cache.removeAllObjects()
+        backdropCache.removeAllObjects()
         lock.withLock {
-            for task in inFlight.values { task.cancel() }
+            for entry in inFlight.values {
+                entry.task.cancel()
+            }
             inFlight.removeAll()
             failures.removeAll()
         }
@@ -556,8 +666,11 @@ final class ArtworkImageCache: @unchecked Sendable {
     /// Drop memory + disk artwork (Settings cache clear).
     func clearAll() {
         cache.removeAllObjects()
+        backdropCache.removeAllObjects()
         lock.withLock {
-            for task in inFlight.values { task.cancel() }
+            for entry in inFlight.values {
+                entry.task.cancel()
+            }
             inFlight.removeAll()
             failures.removeAll()
         }

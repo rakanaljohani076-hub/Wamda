@@ -84,7 +84,15 @@ enum RatingsService {
     private static let partialMaxAge: Double = 30 * 60
     /// Serializes cache read-modify-write: concurrent detail
     /// opens used to overwrite each other's entries.
-    private static let cacheLock = NSLock()
+    /// Recursive: load/save lock internally and are also
+    /// called inside the read-modify-write lock.
+    private static let cacheLock = NSRecursiveLock()
+    /// In-memory mirror (round 10 perf): the defaults JSON
+    /// was read + decoded whole on every title open.
+    /// Loaded once, written through on save, dropped on
+    /// clear. Guarded by cacheLock.
+    nonisolated(unsafe) private static var memoryCache:
+        [String: CacheEntry]?
 
     /// Which services are currently linked (key/account present).
     @MainActor
@@ -136,6 +144,7 @@ enum RatingsService {
     /// boxes immediately reflect the new linked state.
     static func clearCache() {
         cacheLock.lock()
+        memoryCache = [:]
         UserDefaults.standard.removeObject(forKey: cacheKey)
         cacheLock.unlock()
     }
@@ -560,6 +569,16 @@ enum RatingsService {
     // MARK: Cache
 
     private static func loadCache() -> [String: CacheEntry] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let memoryCache { return memoryCache }
+        let loaded = loadCacheFromDefaults()
+        memoryCache = loaded
+        return loaded
+    }
+
+    private static func loadCacheFromDefaults()
+        -> [String: CacheEntry] {
         guard let data = UserDefaults.standard.data(forKey: cacheKey),
               data.count <= 512_000 else { return [:] }
         if let decoded = try? JSONDecoder().decode(
@@ -603,11 +622,14 @@ enum RatingsService {
     }
 
     private static func saveCache(_ cache: [String: CacheEntry]) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        let sanitized = sanitizedCache(cache)
+        memoryCache = sanitized
         // Ratings share the tvOS defaults budget with the
         // profiles/add-ons that actually matter: never write
         // an oversized cache blob.
-        if let data = try? JSONEncoder().encode(
-                sanitizedCache(cache)),
+        if let data = try? JSONEncoder().encode(sanitized),
            data.count <= 120_000 {
             UserDefaults.standard.set(data, forKey: cacheKey)
         }

@@ -1114,7 +1114,7 @@ final class TraktService: ObservableObject {
     // cleared on disconnect so one account's queued pushes
     // never land on the next account.
 
-    private struct OutboxEntry: Codable {
+    private struct OutboxEntry: Codable, Equatable {
         var id: String
         var path: String
         var bodyJSON: String
@@ -1131,30 +1131,46 @@ final class TraktService: ObservableObject {
     private static let outboxKey = "wamda.trakt.outbox"
     private static let outboxLimit = 200
 
+    /// In-memory mirror (round 10 perf): loadOutbox used
+    /// to read + JSON-decode the whole queue from
+    /// UserDefaults on EVERY enqueue and EVERY drain
+    /// iteration, on the main actor. The mirror is loaded
+    /// once; saves still write through synchronously
+    /// (durability: a queued mutation must survive a
+    /// kill), but an unchanged queue is not rewritten.
+    private var outboxCache: [OutboxEntry]?
+
     private func loadOutbox() -> [OutboxEntry] {
-        guard let data = UserDefaults.standard.data(
+        if let outboxCache { return outboxCache }
+        var loaded: [OutboxEntry] = []
+        if let data = UserDefaults.standard.data(
                 forKey: Self.outboxKey),
-              data.count <= 512_000,
-              let entries = try? JSONDecoder().decode(
-                [OutboxEntry].self, from: data)
-        else { return [] }
-        return Array(entries.prefix(Self.outboxLimit))
+           data.count <= 512_000,
+           let entries = try? JSONDecoder().decode(
+               [OutboxEntry].self, from: data) {
+            loaded = Array(entries.prefix(Self.outboxLimit))
+        }
+        outboxCache = loaded
+        return loaded
     }
 
     private func saveOutbox(_ entries: [OutboxEntry]) {
-        if entries.isEmpty {
+        let capped = Array(entries.prefix(Self.outboxLimit))
+        if capped == outboxCache { return }
+        outboxCache = capped
+        if capped.isEmpty {
             UserDefaults.standard.removeObject(
                 forKey: Self.outboxKey)
             return
         }
-        if let data = try? JSONEncoder().encode(
-                Array(entries.prefix(Self.outboxLimit))),
+        if let data = try? JSONEncoder().encode(capped),
            data.count <= 512_000 {
             UserDefaults.standard.set(data, forKey: Self.outboxKey)
         }
     }
 
     private func clearOutbox() {
+        outboxCache = []
         UserDefaults.standard.removeObject(forKey: Self.outboxKey)
     }
 

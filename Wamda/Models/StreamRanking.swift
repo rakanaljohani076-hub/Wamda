@@ -543,6 +543,54 @@ struct RankedStream: Identifiable {
 }
 
 enum StreamRanker {
+    /// Parsed-info cache (round 10 perf): sources arrive
+    /// add-on by add-on and the detail page re-ranks on
+    /// every arrival — that used to re-parse EVERY stream
+    /// (tokenize + regexes over name/title/description) on
+    /// the main thread each time. Parsing is a pure
+    /// function of those three fields, so it is cached by
+    /// their FNV-1a hash + length; only newly arrived
+    /// streams parse. Scoring still runs per rank (cheap,
+    /// settings-dependent). Bounded: cleared wholesale at
+    /// the cap (a title's sources fit far below it).
+    private static let parseCacheLock = NSLock()
+    nonisolated(unsafe) private static var parseCache:
+        [String: StreamInfo] = [:]
+    private static let parseCacheLimit = 4_000
+
+    static func parsedInfo(for stream: AddonStream)
+        -> StreamInfo {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        var length = 0
+        for field in [stream.name, stream.title,
+                      stream.description] {
+            // Field separator so ("ab","c") != ("a","bc").
+            hash ^= 0xff
+            hash &*= 0x0000_0100_0000_01b3
+            guard let field else { continue }
+            // Same 2000-char cap the parser applies.
+            for byte in field.prefix(2000).utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x0000_0100_0000_01b3
+                length += 1
+            }
+        }
+        let key = "\(hash)|\(length)"
+        if let cached = parseCacheLock.withLock({
+            parseCache[key]
+        }) {
+            return cached
+        }
+        let info = StreamParser.parse(stream)
+        parseCacheLock.withLock {
+            if parseCache.count >= parseCacheLimit {
+                parseCache.removeAll()
+            }
+            parseCache[key] = info
+        }
+        return info
+    }
+
     /// Playable now, or resolvable via the configured Debrid
     /// provider (auto picks additionally require debridAutoResolve;
     /// a manual tap may always resolve — see DetailView).
@@ -685,7 +733,10 @@ enum StreamRanker {
             for stream in group.streams {
                 let key = group.addon.id + "|" + stream.dedupKey
                 guard seen.insert(key).inserted else { continue }
-                let info = StreamParser.parse(stream)
+                // Cached parse: only newly arrived streams
+                // pay tokenize/regex; re-ranks on partial
+                // arrivals reuse everything already seen.
+                let info = parsedInfo(for: stream)
                 ranked.append(RankedStream(
                     addonID: group.addon.id,
                     addonName: group.addon.manifest.name,

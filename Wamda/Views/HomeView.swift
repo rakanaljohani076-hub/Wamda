@@ -1,14 +1,15 @@
 import SwiftUI
 
 /// Home screen: full-screen banner + أكمل المشاهدة (Continue
-/// Watching, above everything, only when progress exists) +
+/// Watching, under the banner, only when progress exists) +
 /// the curated poster rows in fixed order (2026-12-22):
 /// 1 أفضل اختياراتنا،
 /// 2 أفضل ١٠ مسلسلات، 3 أفضل ١٠ أفلام، 4 مسلسلات رائجة،
 /// 5 أفلام رائجة، 6 مسلسلات جديدة، 7 أفلام جديدة،
-/// 8 مجموعات المنصات (animated moving-poster-wall tiles
-/// for the 13 approved platforms in fixed order; pressing
-/// one shows that platform's series/movies). Rows 1-7 are
+/// 8 مجموعات المنصات (poster-wall tiles for the 13
+/// approved platforms in fixed order — the wall moves
+/// only while its tile is focused; pressing one pushes
+/// that platform's full-screen page). Rows 1-7 are
 /// derived from the enabled add-ons' catalogs/metadata —
 /// catalog names/ids classify popular/new/top-rated,
 /// ratings and years break ties — never from invented
@@ -19,34 +20,32 @@ import SwiftUI
 /// honest fallback tiles apply instead of fabricated
 /// series. أكمل المشاهدة is a wide-card row (backdrop,
 /// S1 E1 badge, progress, time remaining) directly under
-/// the banner; other rows are portrait posters (standard
-/// 320x480) with titles beneath.
+/// the banner; other rows are portrait posters only
+/// (standard 320x480, NO title beneath — round 10).
 ///
-/// Layout (2026-12-22): the banner artwork fills the whole
-/// first screen and extends DOWNWARD past it (1320 tall),
-/// BEHIND the first poster row — the row overlaps it in
-/// the bottom quarter (posters start ~y=824) — and its
-/// bottom edge gradient-fades into the page background
-/// (mask + readability gradient), never a hard cut.
-/// Scrolling down moves banner and rows together like one page. The banner CONTAINER is
-/// only 704 tall in the stack (artwork overflows it,
-/// unclipped, behind the row): the old 1080 container plus
-/// a -376 negative padding on the first row left that row
-/// outside the LazyVStack's estimated visible region, so
-/// it was intermittently never instantiated — banner-down
-/// then assigned focus to a poster that did not exist, the
-/// assignment was dropped, and Home sat stuck on the
-/// banner. With the row at its natural layout position it
-/// always materializes. Mid-scroll, Home reports its
-/// scroll offset so RootView fades the top bar/logo/clock
-/// out instead of covering posters.
+/// Layout (round 10 banner rebuild): the banner is one
+/// full screen (1080 tall) in the stack, artwork clipped
+/// exactly to those bounds — no 1320-tall overflow behind
+/// the first row, no negative padding. The 1320 frame
+/// aspect-filled 16:9 art into a taller box, zoom-cropping
+/// the sides and floating/cropping heads; at exactly
+/// 1920x1080 the same art fills with no crop at all
+/// (top-anchored fill covers non-16:9 fallbacks). Rows
+/// start under the banner at their natural layout
+/// position; banner-down assigns focus with the verified
+/// scroll-and-retry in moveDownFromBanner, so a lazy row
+/// below the fold still materializes. Mid-scroll, Home
+/// reports its scroll offset so RootView fades the top
+/// bar/logo/clock out instead of covering posters.
 ///
-/// Banner safe area (round 9): artwork is full-bleed,
-/// but the info block (clearlogo or auto-shrinking title,
-/// fixed-order meta line, synopsis, pill) is height-
-/// capped and bottom-anchored so its top stays below the
-/// nav pill/clock at every text scale, with gradient
-/// dimming from the text side and the bottom.
+/// Banner zones (round 10): fixed reserved zones inside
+/// the 1080 screen — nav/clock zone on top (info never
+/// enters it), then a fixed-height clearlogo/title slot,
+/// meta line, synopsis (max 2 lines) and the watch pill,
+/// all bottom-anchored with fixed slot heights so long
+/// titles/logos/synopses shrink inside their zone and
+/// nothing ever collides with the chrome or jumps
+/// between titles.
 ///
 /// Remote model — one focus state for the whole screen, no
 /// focus traps:
@@ -182,8 +181,6 @@ struct HomeView: View {
     /// platform arrive through the normal catalog pool.
     @State private var platformExtraItems:
         [String: [MetaPreview]] = [:]
-    /// Pressed platform tile: its series sheet.
-    @State private var selectedPlatform: PlatformCollection?
     /// Round 9 (item 11): platform collections fetched
     /// directly from TMDB with the user's own token
     /// (discover by watch provider), keyed by platform id.
@@ -1576,12 +1573,11 @@ struct HomeView: View {
                             // the top instead of vanishing.
                             tonightButton
                         }
-                        // أكمل المشاهدة, above rows 1-8: it
-                        // takes the banner-overlap slot (title
-                        // y=740, posters ~y=824 over the
-                        // extended, bottom-faded banner art),
-                        // rows 1-7 follow below it. Omitted
-                        // entirely when nothing is in progress.
+                        // أكمل المشاهدة, above rows 1-8,
+                        // directly under the full-screen
+                        // banner; rows 1-7 follow below it.
+                        // Omitted entirely when nothing is
+                        // in progress.
                         if let continueRow {
                             HomePosterRow(
                                 rowID: continueRow.id,
@@ -1597,15 +1593,12 @@ struct HomeView: View {
                             .zIndex(1)
                         }
                         // Rows 1-7, fixed order, below أكمل
-                        // المشاهدة when present. The first
-                        // row sits at its natural layout
-                        // position over the banner artwork,
-                        // which overflows its 704-tall
-                        // container behind it — no negative
-                        // padding, so the LazyVStack always
-                        // materializes the row banner-down
-                        // targets (the intermittent stuck
-                        // banner).
+                        // المشاهدة when present, at their
+                        // natural layout positions under the
+                        // banner — no negative padding and no
+                        // artwork overflow (round 10).
+                        // Banner-down materializes the first
+                        // row via its scroll-and-retry.
                         ForEach(displayRows) { row in
                             HomePosterRow(
                                 rowID: row.id,
@@ -1824,14 +1817,7 @@ struct HomeView: View {
             homeShowTonightChanged(shown: shown)
         }
         )
-        .sheet(item: $selectedPlatform) { platform in
-            PlatformSeriesSheet(platform: platform)
-                .environmentObject(store)
-        }
         )
-        .onChange(of: selectedPlatform?.id) { _, platformID in
-            homeSelectedPlatformChanged(platformID: platformID)
-        }
     }
 
     // Opaque wrappers splitting body's modifier chain so the
@@ -1941,22 +1927,6 @@ struct HomeView: View {
             }
             }
 
-    private func homeSelectedPlatformChanged(platformID: String?) {            if platformID == nil, focus == nil, homeVisible,
-               !chromeOwnsFocus,
-               let lastHomeFocus,
-               case .platform = lastHomeFocus {
-                let target = lastHomeFocus
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.25) {
-                    if focus == nil, homeVisible,
-                       !chromeOwnsFocus, !focusBlocked {
-                        focus = validatedRestoreTarget()
-                            ?? target
-                    }
-                }
-            }
-            }
-
     private func homeBodyHandler1() async {
             refreshVisibleRows()
             loadLocalRows()
@@ -1968,6 +1938,7 @@ struct HomeView: View {
             if let hero = displayedHero {
                 recordBannerSeen(hero)
             }
+            prefetchNextBannerArtwork()
             await loadHeroLogoIfNeeded()
             }
 
@@ -2066,7 +2037,6 @@ struct HomeView: View {
             // reloads from cache for the new profile.
             tmdbPlatforms = [:]
             tmdbHeroItems = []
-            selectedPlatform = nil
             showTonight = false
             loadLocalRows()
             refreshRowsNow()
@@ -2184,14 +2154,16 @@ struct HomeView: View {
         .padding(.trailing, 90)
     }
 
-    /// Row 8: streaming-platform collections. Animated
-    /// tiles (moving poster wall behind the centered
-    /// platform name, paused offscreen / under Reduce
-    /// Motion); the row itself focus-scrolls natively
-    /// like every Home row, so tiles never slide out from
-    /// under the cursor. Pressing a tile opens that
-    /// platform's series (PlatformSeriesSheet), or the
-    /// honest no-data explanation for fallback tiles.
+    /// Row 8: streaming-platform collections. Tiles show
+    /// a poster wall behind the centered glowing platform
+    /// name; the wall moves ONLY while its tile is focused
+    /// (round 10 — every other tile is static, which is
+    /// also the perf fix). The row focus-scrolls natively
+    /// like every Home row. Pressing a tile PUSHES that
+    /// platform's full-screen page on the same navigation
+    /// stack as the poster rows (round 10: it used to be a
+    /// clipped sheet whose grid stacked vertically), or
+    /// the honest no-data explanation for fallback tiles.
     private var platformRow: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text(store.tr("مجموعات المنصات",
@@ -2212,9 +2184,7 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 32) {
                     ForEach(platformCollections) { platform in
-                        Button {
-                            selectedPlatform = platform
-                        } label: {
+                        NavigationLink(value: platform) {
                             PlatformTile(platform: platform)
                         }
                         .buttonStyle(
@@ -2243,6 +2213,13 @@ struct HomeView: View {
             .focusSection()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Platform pages push full-screen on RootView's
+        // stack, exactly like a poster-row detail page;
+        // titles inside push DetailView the same way.
+        .navigationDestination(
+            for: PlatformCollection.self) { platform in
+            PlatformPageView(platform: platform)
+        }
     }
 
     /// «وش أشوف الليلة؟» — centered frosted-glass pill, same
@@ -2288,126 +2265,51 @@ struct HomeView: View {
         .padding(.horizontal, 90)
     }
 
-    /// Full-screen banner. Two layers, deliberately separate:
-    ///   * Artwork layer (non-focusable): backdrop + trailer +
-    ///     gradient filling the whole first screen and
-    ///     extending DOWNWARD past it (1320 tall) BEHIND the
-    ///     first poster row (أكمل المشاهدة when present, else
-    ///     row 1), gradient-fading out at its bottom edge
-    ///     into the page background. Never cut, never a
-    ///     focus trap.
-    ///   * Link layer: title/meta/synopsis/details in the top
-    ///     720pt, ONE focusable link. Select opens the title,
-    ///     left/right switches banner title, up hands focus
-    ///     to the nav pill, down to the first poster. Its
-    ///     frame stops above the poster row, so native focus
-    ///     geometry (poster-up -> banner, nav-down -> banner)
-    ///     stays unambiguous. Long-press toggles قائمتي.
-    /// Focus scales the info block only — artwork stays put,
-    /// no outline anywhere.
+    /// Fixed banner zones (round 10 rebuild). The banner
+    /// is exactly one screen; every zone has a fixed
+    /// height, so no title/logo/synopsis can push info
+    /// into the nav/clock zone or shift the zones below.
+    private enum HeroZone {
+        /// Whole banner = one 1080pt screen.
+        static let height: CGFloat = 1080
+        /// Reserved top zone: nav pill / clock / profile.
+        /// Info never enters it; the focusable link frame
+        /// starts below it.
+        static let chrome: CGFloat = 240
+        /// Clearlogo / title-text slot.
+        static let logo: CGFloat = 150
+        /// One meta line.
+        static let meta: CGFloat = 42
+        /// Synopsis, max 2 lines (reserved even when a
+        /// title has none, so the pill never jumps).
+        static let synopsis: CGFloat = 88
+        /// Watch pill + indicator row.
+        static let actions: CGFloat = 64
+        /// Gap under the actions to the screen bottom.
+        static let bottom: CGFloat = 84
+    }
+
+    /// Full-screen banner (round 10). Two layers:
+    ///   * Artwork layer (non-focusable): backdrop +
+    ///     trailer + gradients, clipped EXACTLY to the
+    ///     1080pt screen bounds. No overflow behind the
+    ///     first row (the old 1320 frame zoom-cropped
+    ///     16:9 art and cropped/floated heads); at
+    ///     1920x1080 the art fills with no crop, and
+    ///     top-anchored fill keeps heads in frame for
+    ///     non-16:9 fallbacks.
+    ///   * Link layer: the fixed-zone info block in the
+    ///     lower screen, ONE focusable link starting
+    ///     below the chrome zone. Select opens the title,
+    ///     left/right switches banner title, up hands
+    ///     focus to the nav pill, down to the first
+    ///     poster (أكمل المشاهدة when present, else
+    ///     row 1). Long-press toggles قائمتي.
+    /// Focus scales the info block only — artwork stays
+    /// put, no outline anywhere.
     private func heroBanner(_ meta: MetaPreview) -> some View {
         ZStack(alignment: .topLeading) {
-            ZStack {
-                // Highest backdrop quality (item 12):
-                // uhd4k rewrites TMDB to `original` (and
-                // generic CDNs to w1280); decode cap is
-                // the full 4K TV width, never a low-res
-                // upscale stretched over the screen.
-                PosterImage(urlString: meta.background,
-                            title: meta.name, kind: .backdrop,
-                            fallbackURLString: meta.poster,
-                            qualityOverride: .uhd4k,
-                            maxPixelSize: 3840)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 1320)
-                    .id(meta.typeScopedID)
-                    .transition(.opacity)
-                if previewItem?.typeScopedID
-                    == meta.typeScopedID,
-                   let trailer = previewTrailer,
-                   let url = trailer.url.flatMap(URL.init(string:)) {
-                    TrailerPreviewView(url: url,
-                                       headers: trailer.requestHeaders)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 1320)
-                        .transition(.opacity)
-                }
-                // Readability gradients (item 8, Nuvio
-                // shape): a light top dim so the glass nav
-                // pill/clock stay legible over bright art,
-                // deepening over the info block (ends
-                // ~y=720, the 0.55 stop) and the
-                // overlapping first row, ending fully in
-                // the THEME background at the extended
-                // bottom edge.
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(0.38),
-                              location: 0),
-                        .init(color: Color.black.opacity(0.10),
-                              location: 0.16),
-                        .init(color: Color.black.opacity(0.28),
-                              location: 0.34),
-                        .init(color: store.palette.background
-                                .opacity(0.78), location: 0.55),
-                        .init(color: store.palette.background
-                                .opacity(0.94), location: 0.78),
-                        .init(color: store.palette.background,
-                              location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom)
-                    .frame(height: 1320)
-                // Text-side dimming: strongest behind the
-                // title/meta/synopsis block (physical right
-                // in Arabic RTL, left in LTR — computed
-                // physically, gradient points do not flip
-                // reliably with layout direction), fading
-                // out before the far side so the artwork
-                // still shows.
-                let textSideIsRight = store.settings
-                    .language.layoutDirection == .rightToLeft
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(0.72),
-                              location: 0),
-                        .init(color: Color.black.opacity(0.45),
-                              location: 0.42),
-                        .init(color: .clear, location: 0.78),
-                    ],
-                    startPoint: UnitPoint(
-                        x: textSideIsRight ? 1 : 0, y: 0.5),
-                    endPoint: UnitPoint(
-                        x: textSideIsRight ? 0 : 1, y: 0.5))
-                    .frame(height: 1320)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 1320)
-            // Gradient fade at the bottom edge: the whole
-            // artwork layer (backdrop + trailer + gradient)
-            // dissolves into whatever page background is
-            // behind it over its last ~370pt, so the
-            // extension behind the first rows melts away
-            // instead of ending in a visible seam (the page
-            // background is a theme gradient, not exactly
-            // palette.background, so fading to transparent
-            // is the only seamless end in every theme).
-            .mask(
-                LinearGradient(
-                    stops: [
-                        .init(color: .white, location: 0),
-                        .init(color: .white, location: 0.72),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom))
-            .allowsHitTesting(false)
-            .animation(.easeInOut(duration: 0.8),
-                       value: meta.typeScopedID)
-            // Artwork is 1320 tall inside a 704-tall stack
-            // slot: it overflows, unclipped, behind the
-            // first poster row(s) (which therefore sit at
-            // their natural layout position and always
-            // materialize — see the header note).
-
+            heroArtwork(meta)
             NavigationLink(value: meta) {
                 heroInfo(meta)
                     .frame(maxWidth: .infinity,
@@ -2417,21 +2319,13 @@ struct HomeView: View {
             }
             .buttonStyle(WamdaScaleFocusButtonStyle(
                 scale: 1.0, glassBorder: false))
-            // Focusable frame BELOW the nav bar and clear
-            // of the overlay sidebar: the old full-width
-            // frame starting at y=0 overlapped the nav
-            // pill, so Right from الرئيسية hit the banner
-            // instead of قائمتي and the indicator never
-            // moved. Artwork above stays full-screen; only
-            // the focus frame shrinks. Round 9: top pushed
-            // to 160 (nav pill ends ~100, minimal-style
-            // clock capsule ends ~212 but sits in the far
-            // corner; the info block itself is capped so
-            // its top stays >= ~250 — see heroInfo).
-            // Bottom edge unchanged (160 + 560 = 720), so
-            // poster-up / banner-down geometry is as before.
-            .frame(height: 560)
-            .padding(.top, 160)
+            // Focusable frame BELOW the chrome zone and
+            // clear of the overlay sidebar: a frame
+            // overlapping the nav pill made the focus
+            // engine prefer the huge banner over the pill
+            // item to the right (arrows appeared dead).
+            .frame(height: HeroZone.height - HeroZone.chrome)
+            .padding(.top, HeroZone.chrome)
             .padding(.leading, leadingChromeInset)
             .focused($focus, equals: .banner)
             .onMoveCommand { direction in
@@ -2460,7 +2354,108 @@ struct HomeView: View {
             .accessibilityLabel(meta.name)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 704)
+        .frame(height: HeroZone.height)
+        .clipped()
+    }
+
+    /// Banner artwork + readability gradients, clipped to
+    /// the screen bounds. Backdrop is capped (round 10
+    /// perf): `.high` rewrites TMDB to w1280 — the largest
+    /// TMDB backdrop below `original` — and decode is
+    /// capped at 1920px, never the original 4K file.
+    private func heroArtwork(_ meta: MetaPreview) -> some View {
+        let textSideIsRight = store.settings
+            .language.layoutDirection == .rightToLeft
+        return ZStack {
+            PosterImage(urlString: meta.background,
+                        title: meta.name, kind: .backdrop,
+                        fallbackURLString: meta.poster,
+                        qualityOverride: .high,
+                        maxPixelSize: 1920,
+                        imageAlignment: .top)
+                .frame(maxWidth: .infinity)
+                .frame(height: HeroZone.height)
+                .id(meta.typeScopedID)
+                .transition(.opacity)
+            if previewItem?.typeScopedID
+                == meta.typeScopedID,
+               let trailer = previewTrailer,
+               let url = trailer.url.flatMap(URL.init(string:)) {
+                TrailerPreviewView(url: url,
+                                   headers: trailer.requestHeaders)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: HeroZone.height)
+                    .transition(.opacity)
+            }
+            // Vertical readability gradient: light top dim
+            // so the glass nav pill/clock stay legible over
+            // bright art, deepening over the info zones and
+            // ending in the theme background at the bottom
+            // edge, so scrolling into the rows below never
+            // shows a hard seam.
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.38),
+                          location: 0),
+                    .init(color: Color.black.opacity(0.08),
+                          location: 0.18),
+                    .init(color: Color.black.opacity(0.20),
+                          location: 0.45),
+                    .init(color: store.palette.background
+                            .opacity(0.62), location: 0.74),
+                    .init(color: store.palette.background
+                            .opacity(0.94), location: 0.92),
+                    .init(color: store.palette.background,
+                          location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+                .frame(height: HeroZone.height)
+            // Text-side dimming: strongest behind the info
+            // block (physical right in Arabic RTL, left in
+            // LTR — computed physically, gradient points do
+            // not flip reliably with layout direction),
+            // fading out before the far side so the artwork
+            // still shows.
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.72),
+                          location: 0),
+                    .init(color: Color.black.opacity(0.45),
+                          location: 0.42),
+                    .init(color: .clear, location: 0.78),
+                ],
+                startPoint: UnitPoint(
+                    x: textSideIsRight ? 1 : 0, y: 0.5),
+                endPoint: UnitPoint(
+                    x: textSideIsRight ? 0 : 1, y: 0.5))
+                .frame(height: HeroZone.height)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: HeroZone.height)
+        .clipped()
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.8),
+                   value: meta.typeScopedID)
+    }
+
+    /// Warm the artwork cache for the NEXT banner title
+    /// (rotation/manual move), at the same capped size the
+    /// banner renders, so the crossfade never waits on a
+    /// download/decode. Fire-and-forget; the cache
+    /// de-duplicates in-flight requests.
+    private func prefetchNextBannerArtwork() {
+        let candidates = heroCandidates
+        guard candidates.count > 1 else { return }
+        let next = candidates[
+            (currentHeroIndex + 1) % candidates.count]
+        guard let url = ArtworkURL.upgraded(
+            next.background ?? next.poster,
+            quality: .high, kind: .backdrop),
+              !url.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            _ = await ArtworkImageCache.shared.image(
+                urlString: url, maxPixelSize: 1920)
+        }
     }
 
     /// Hero text sizes, capped at an effective 130% text
@@ -2472,23 +2467,17 @@ struct HomeView: View {
                                 0.01))
     }
 
-    /// Banner title / meta / synopsis / actions, ending above
-    /// the overlapping first row. Nuvio-shaped block
-    /// (round 9, item 8): clearlogo (or auto-shrinking
-    /// title text) on the leading edge — physical right
-    /// in Arabic RTL — then ONE meta line in fixed order
-    /// (rating • years • duration • type • genres), a
-    /// synopsis at a limited width, and the action pill.
-    /// The block is HARD height-capped (440pt) and
-    /// bottom-anchored, so its top can never rise above
-    /// y≈250 whatever the text scale / title length:
-    /// clear of the nav pill (ends ~y=100), the clock
-    /// capsule (top-bar ~y=92, minimal style drops to
-    /// ~y=212 in the far corner) and the profile circle.
-    /// Long titles shrink inside their slot instead of
-    /// colliding with the chrome (the reported clip).
+    /// Banner info in fixed reserved zones (round 10):
+    /// clearlogo/title slot, meta line, synopsis (max 2
+    /// lines), watch pill — each a fixed height, the
+    /// whole block bottom-anchored inside the link frame
+    /// (which itself starts below the chrome zone), so
+    /// the block top sits ~y=610 at every text scale:
+    /// far below the nav pill/clock, and identical for
+    /// every title (no jumping between rotations). Long
+    /// titles/logos/synopses shrink inside their zone.
     private func heroInfo(_ meta: MetaPreview) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             heroTitle(meta)
             Text(heroMetaLine(meta))
                 .font(WamdaTypography.font(
@@ -2501,90 +2490,18 @@ struct HomeView: View {
                 .environment(\.layoutDirection,
                              store.settings.language
                                 .layoutDirection)
-                .frame(maxWidth: 980, alignment: .leading)
-            if let description = meta.description?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !description.isEmpty {
-                Text(description)
-                    .font(WamdaTypography.font(
-                        store.settings,
-                        size: heroTextSize(27)))
-                    .lineSpacing(4)
-                    // Large text scales get 2 lines so the
-                    // capped block never squeezes the title
-                    // slot or pushes into the chrome.
-                    .lineLimit(store.settings.textScale > 1.25
-                               ? 2 : 3)
-                    .foregroundColor(Color.white.opacity(0.88))
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: 880, alignment: .leading)
-            }
-            HStack(spacing: 24) {
-                Label(heroActionLabel(meta),
-                      systemImage: "play.fill")
-                    .font(WamdaTypography.font(
-                        store.settings,
-                        size: heroTextSize(26),
-                        weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 12)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(focus == .banner
-                                  ? AnyShapeStyle(
-                                      store.palette.focusFillColor)
-                                  : AnyShapeStyle(
-                                      Material.ultraThinMaterial)))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(
-                                            focus == .banner
-                                                ? 0.95 : 0.55),
-                                        store.palette.focusRingColor
-                                            .opacity(focus == .banner
-                                                ? 0.85 : 0.18)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing),
-                                lineWidth: focus == .banner
-                                    ? 2.5 : 1.5))
-                    .shadow(color: focus == .banner
-                            ? Color.white.opacity(0.35)
-                            : .clear,
-                            radius: 14, y: 3)
-                if store.isInMyList(metaID: meta.id) {
-                    Label(store.tr("في قائمتي", "In My List"),
-                          systemImage: "bookmark.fill")
-                        .font(WamdaTypography.font(
-                            store.settings,
-                            size: heroTextSize(27),
-                            weight: .semibold))
-                        .foregroundColor(
-                            Color.white.opacity(0.9))
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-                Spacer(minLength: 0)
-                bannerIndicator
-            }
-            .padding(.top, 6)
+                .frame(maxWidth: 980,
+                       height: HeroZone.meta,
+                       alignment: .leading)
+            heroSynopsis(meta)
+            heroActions(meta)
         }
-        // Hard cap: bottom-anchored inside the link frame
-        // (bottom edge y=720, 30 bottom padding), so the
-        // block top stays at y>=250 — below nav/clock —
-        // at every text scale.
-        .frame(maxHeight: 440, alignment: .bottomLeading)
-        // Leading chrome inset is already on the link frame
-        // itself; adding it here too would double-shift the
-        // title past the sidebar.
+        // Leading chrome inset is already on the link
+        // frame itself; adding it here too would
+        // double-shift the title past the sidebar.
         .padding(.leading, 90)
         .padding(.trailing, 90)
-        .padding(.bottom, 30)
+        .padding(.bottom, HeroZone.bottom)
         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
         .id(meta.typeScopedID)
         .transition(.opacity)
@@ -2593,6 +2510,93 @@ struct HomeView: View {
         .animation(.easeOut(duration: 0.2), value: focus)
         .animation(.easeInOut(duration: 0.8),
                    value: meta.typeScopedID)
+    }
+
+    /// Synopsis zone: fixed height, max 2 lines, reserved
+    /// even when the title has no synopsis so the watch
+    /// pill below never moves between titles.
+    @ViewBuilder
+    private func heroSynopsis(_ meta: MetaPreview) -> some View {
+        let description = meta.description?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        Group {
+            if let description, !description.isEmpty {
+                Text(description)
+                    .font(WamdaTypography.font(
+                        store.settings,
+                        size: heroTextSize(27)))
+                    .lineSpacing(4)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .foregroundColor(
+                        Color.white.opacity(0.88))
+                    .multilineTextAlignment(.leading)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(maxWidth: 880, height: HeroZone.synopsis,
+               alignment: .topLeading)
+        .clipped()
+    }
+
+    /// Watch pill + قائمتي state + position indicator,
+    /// in its fixed-height zone.
+    private func heroActions(_ meta: MetaPreview) -> some View {
+        HStack(spacing: 24) {
+            Label(heroActionLabel(meta),
+                  systemImage: "play.fill")
+                .font(WamdaTypography.font(
+                    store.settings,
+                    size: heroTextSize(26),
+                    weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 28)
+                .padding(.vertical, 12)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(focus == .banner
+                              ? AnyShapeStyle(
+                                  store.palette.focusFillColor)
+                              : AnyShapeStyle(
+                                  Material.ultraThinMaterial)))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(
+                                        focus == .banner
+                                            ? 0.95 : 0.55),
+                                    store.palette.focusRingColor
+                                        .opacity(focus == .banner
+                                            ? 0.85 : 0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: focus == .banner
+                                ? 2.5 : 1.5))
+                .shadow(color: focus == .banner
+                        ? Color.white.opacity(0.35)
+                        : .clear,
+                        radius: 14, y: 3)
+            if store.isInMyList(metaID: meta.id) {
+                Label(store.tr("في قائمتي", "In My List"),
+                      systemImage: "bookmark.fill")
+                    .font(WamdaTypography.font(
+                        store.settings,
+                        size: heroTextSize(27),
+                        weight: .semibold))
+                    .foregroundColor(
+                        Color.white.opacity(0.9))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Spacer(minLength: 0)
+            bannerIndicator
+        }
+        .frame(height: HeroZone.actions, alignment: .leading)
     }
 
     /// Clearlogo when the add-on provides one (`logo` on
@@ -2624,8 +2628,8 @@ struct HomeView: View {
                         image
                             .resizable()
                             .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 640,
-                                   maxHeight: 132,
+                            .frame(maxWidth: 680,
+                                   maxHeight: HeroZone.logo,
                                    alignment: .bottomLeading)
                             .shadow(color: .black.opacity(0.45),
                                     radius: 10, y: 3)
@@ -2637,8 +2641,9 @@ struct HomeView: View {
                 heroTitleText(meta)
             }
         }
-        .frame(maxWidth: 980, minHeight: 88,
-               maxHeight: 132, alignment: .bottomLeading)
+        .frame(maxWidth: 980, height: HeroZone.logo,
+               alignment: .bottomLeading)
+        .clipped()
         .accessibilityLabel(meta.name)
     }
 
@@ -2673,7 +2678,7 @@ struct HomeView: View {
             .lineLimit(2)
             .minimumScaleFactor(0.45)
             .multilineTextAlignment(.leading)
-            .frame(maxWidth: 980, maxHeight: 132,
+            .frame(maxWidth: 980, maxHeight: HeroZone.logo,
                    alignment: .bottomLeading)
     }
 
@@ -2880,8 +2885,7 @@ struct HomeView: View {
             guard token == focusWatchdogToken,
                   focus == nil, homeVisible,
                   !chromeOwnsFocus, !focusBlocked,
-                  !showTonight, selectedPlatform == nil,
-                  !awaitingReturn
+                  !showTonight, !awaitingReturn
             else { return }
             // Empty-addons onboarding included: excluding it
             // left a dropped onboarding claim stranded.
@@ -4438,8 +4442,8 @@ private struct HomePosterRow: View {
     /// أكمل المشاهدة renders wide 16:9 cards (backdrop +
     /// episode badge + progress + time remaining) instead
     /// of portrait posters (round 9, item 8). Every other
-    /// row keeps portrait posters (standard 320x480 via
-    /// WamdaMetrics, round-8 sizes) with the title beneath.
+    /// row keeps portrait posters only (standard 320x480
+    /// via WamdaMetrics, no title beneath — round 10).
     var wideCards: Bool = false
     @FocusState.Binding var focus: HomeView.HomeFocus?
 
@@ -4551,15 +4555,15 @@ private struct HomePosterRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Portrait poster (correct 2:3 aspect, whole poster
-    /// uncropped inside PosterCard, standard 320x480) +
-    /// title beneath — forced on Home regardless of the
-    /// global poster-shape / show-title settings (item 8,
-    /// via PosterCard's round-9 overrides).
+    /// Portrait poster only (correct 2:3 aspect, whole
+    /// poster uncropped inside PosterCard, standard
+    /// 320x480, NO title beneath — round 10 item 2),
+    /// forced portrait on Home regardless of the global
+    /// poster-shape setting.
     @ViewBuilder
     private func portraitCard(_ meta: MetaPreview,
                               rank: Int?) -> some View {
-        PosterCard(meta: meta, showsTitleBelow: true,
+        PosterCard(meta: meta, showsTitleBelow: false,
                    shapeOverride: .portrait)
             .overlay(alignment: .bottomLeading) {
                 if let rank {
@@ -4574,12 +4578,7 @@ private struct HomePosterRow: View {
                             color: .black.opacity(0.85),
                             radius: 6, y: 3)
                         .padding(.leading, 10)
-                        // Lift the rank over the title
-                        // block back onto the poster.
-                        .padding(.bottom, 20
-                            + PosterCard.titleBlockHeight(
-                                settings: store.settings,
-                                showsTitle: true))
+                        .padding(.bottom, 20)
                         .allowsHitTesting(false)
                 }
             }
@@ -4771,21 +4770,23 @@ private struct HomeScrollOffsetKey: PreferenceKey {
 }
 
 /// One streaming-platform tile (Home row 8), round 9
-/// design (item 11, Rakan's chosen model): a moving
-/// poster wall — two rows of the platform's real
-/// top-title posters sliding in opposite directions
-/// continuously behind the platform name, centered with
-/// a brand-color glow separating it from the wall, and
-/// bottom dimming. The wall is a duplicated-content
-/// offset loop (linear repeat-forever transform, no
-/// per-frame body work), clearly visible (~30pt/s) but
-/// smooth; it runs only while the tile is on screen
-/// (lazy row instantiation + onAppear/onDisappear) and
-/// never under Reduce Motion. Fallback tiles (no TMDB
-/// token / no data) keep the same centered name + glow
-/// over a brand gradient. Snowy-glass focus border/glow
-/// like everywhere on Home; the tile itself never moves,
-/// so focus geometry is untouched.
+/// design (item 11, Rakan's chosen model): a poster
+/// wall — two rows of the platform's real top-title
+/// posters behind the platform name, centered with a
+/// brand-color glow separating it from the wall, and
+/// bottom dimming. Round 10 (item 7): the wall MOVES
+/// only while this tile is focused; every unfocused
+/// tile is completely static (no timer/animation, and
+/// a single poster set instead of the duplicated loop
+/// set — half the image views for 12 of 13 tiles).
+/// The focused wall is a duplicated-content offset
+/// loop (linear repeat-forever transform, no per-frame
+/// body work), clearly visible (~30pt/s) but smooth,
+/// and never runs under Reduce Motion. Fallback tiles
+/// (no TMDB token / no data) keep the same centered
+/// name + glow over a brand gradient. Snowy-glass
+/// focus border/glow like everywhere on Home; the tile
+/// itself never moves, so focus geometry is untouched.
 private struct PlatformTile: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
@@ -4794,6 +4795,10 @@ private struct PlatformTile: View {
     let platform: HomeView.PlatformCollection
     @State private var wallPhase = false
     @State private var isOnScreen = false
+    /// Wall posters, computed once per platform data
+    /// change — the filter/dedup used to re-run on every
+    /// body pass of every tile (every focus move).
+    @State private var cachedWallPosters: [MetaPreview] = []
 
     private var tileWidth: CGFloat { 480 }
     private var tileHeight: CGFloat { 270 }
@@ -4809,15 +4814,33 @@ private struct PlatformTile: View {
             * (wallPosterWidth + wallSpacing)
     }
 
+    private var wallPosters: [MetaPreview] {
+        cachedWallPosters
+    }
+
+    /// Identity of the wall data, for cache refresh.
+    private var wallSignature: String {
+        platform.id + "|\(platform.series.count)"
+            + "|\(platform.movies.count)"
+            + "|" + (platform.series.first?.poster ?? "")
+            + "|" + (platform.movies.first?.poster ?? "")
+    }
+
     /// Real top-title posters for the wall, series first
     /// then movies, de-duplicated by artwork.
-    private var wallPosters: [MetaPreview] {
+    private func refreshWallPosters() {
         var seen = Set<String>()
-        return (platform.series + platform.movies).filter {
-            guard let poster = $0.poster,
-                  !poster.isEmpty else { return false }
-            return seen.insert(poster).inserted
-        }
+        cachedWallPosters =
+            (platform.series + platform.movies).filter {
+                guard let poster = $0.poster,
+                      !poster.isEmpty else { return false }
+                return seen.insert(poster).inserted
+            }
+    }
+
+    /// The wall animates only for the focused tile.
+    private var wallActive: Bool {
+        isFocused && !reduceMotion
     }
 
     private var tint: Color {
@@ -4941,26 +4964,41 @@ private struct PlatformTile: View {
         .animation(.easeOut(duration: 0.2), value: isFocused)
         .onAppear {
             isOnScreen = true
-            startWall()
+            refreshWallPosters()
+            // Static until focused (round 10); startWall
+            // itself also guards on focus.
+            if isFocused { startWall() }
         }
         .onDisappear {
-            // Pause offscreen: lazy rows destroy far tiles,
-            // and a covered Home must not keep 13 walls
-            // animating behind a detail page.
+            // Stop offscreen: lazy rows destroy far tiles,
+            // and a covered Home must not keep a wall
+            // animating behind a pushed page.
             isOnScreen = false
             wallPhase = false
+        }
+        .onChange(of: isFocused) { _, focused in
+            // Item 7: movement ONLY on the focused tile.
+            // Losing focus stops the loop immediately and
+            // the wall returns to its static single set.
+            if focused {
+                startWall()
+            } else {
+                wallPhase = false
+            }
         }
         .onChange(of: reduceMotion) { _, reduced in
             if reduced {
                 wallPhase = false
-            } else if isOnScreen {
+            } else if isOnScreen, isFocused {
                 startWall()
             }
         }
         // Posters arriving (TMDB load landing while the
-        // row is visible) restart the loop on real art.
-        .onChange(of: wallPosters.count) { _, _ in
-            if isOnScreen { startWall() }
+        // row is visible) refresh the cached wall; the
+        // loop restarts only if this tile is focused.
+        .onChange(of: wallSignature) { _, _ in
+            refreshWallPosters()
+            if isOnScreen, isFocused { startWall() }
         }
     }
 
@@ -5014,9 +5052,13 @@ private struct PlatformTile: View {
     private func wallRow(posters: [MetaPreview],
                          reversed: Bool) -> some View {
         HStack(spacing: wallSpacing) {
-            // Duplicated set: [A B C … A B C …]; offsetting
-            // by one set width lands on identical art.
-            ForEach(0..<2, id: \.self) { copy in
+            // Focused: duplicated set [A B C … A B C …],
+            // offsetting by one set width lands on
+            // identical art (seamless loop). Unfocused:
+            // ONE static set — half the image views, no
+            // animation (round 10 perf).
+            ForEach(0..<(wallActive ? 2 : 1),
+                    id: \.self) { copy in
                 ForEach(Array(posters.enumerated()),
                         id: \.offset) { offset, meta in
                     PosterImage(
@@ -5027,7 +5069,7 @@ private struct PlatformTile: View {
                         // Wall posters are small: never
                         // download originals for them.
                         qualityOverride: .normal,
-                        maxPixelSize: 320,
+                        maxPixelSize: 200,
                         contentMode: .fill)
                         .frame(width: wallPosterWidth,
                                height: wallPosterHeight)
@@ -5039,21 +5081,28 @@ private struct PlatformTile: View {
                 }
             }
         }
-        .frame(width: wallRowWidth * 2,
+        .frame(width: wallRowWidth
+                   * (wallActive ? 2 : 1),
                height: wallPosterHeight,
                alignment: .leading)
         .offset(x: wallOffset(reversed: reversed))
     }
 
     private func wallOffset(reversed: Bool) -> CGFloat {
-        guard wallPhase, !reduceMotion else {
+        // Static single set (unfocused): no offset, or
+        // the reversed row would sit a full set width
+        // off the tile. The -set-width start position
+        // only exists for the focused duplicated loop.
+        guard wallActive else { return 0 }
+        guard wallPhase else {
             return reversed ? -wallRowWidth : 0
         }
         return reversed ? 0 : -wallRowWidth
     }
 
     private func startWall() {
-        guard !reduceMotion, wallPosters.count >= 4
+        guard isFocused, !reduceMotion,
+              wallPosters.count >= 4
         else { return }
         // Restart cleanly from phase 0, then loop:
         // ~30pt/s — movement is clearly visible across a
@@ -5061,7 +5110,8 @@ private struct PlatformTile: View {
         wallPhase = false
         let duration = Double(wallRowWidth) / 30.0
         DispatchQueue.main.async {
-            guard isOnScreen, !reduceMotion else { return }
+            guard isOnScreen, isFocused,
+                  !reduceMotion else { return }
             withAnimation(.linear(duration: duration)
                 .repeatForever(autoreverses: false)) {
                 wallPhase = true
@@ -5070,12 +5120,19 @@ private struct PlatformTile: View {
     }
 }
 
-/// Pressing a platform tile: that platform's series as a
-/// poster grid (movies below, labelled), from TMDB
-/// and/or the add-ons. Fallback tiles get the
-/// honest explanation instead of invented titles. Posters
-/// open the normal detail page; Menu dismisses the sheet.
-private struct PlatformSeriesSheet: View {
+/// One platform's full-screen page (round 10, item 6):
+/// pushed on RootView's navigation stack from the tile,
+/// exactly like a poster-row detail page — it used to be
+/// a sheet (clipped popup card) whose LazyVGrid stacked
+/// posters in ONE vertical column because
+/// posterGridColumns returned a single fixed column.
+/// Now: series and movies as side-by-side poster grids
+/// (poster only, no titles beneath), and tapping a title
+/// pushes the FULL DetailView full-screen via the same
+/// MetaPreview destination the home rows use. Menu pops
+/// back to Home; the Close button does the same for
+/// fallback tiles with no posters to focus.
+private struct PlatformPageView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let platform: HomeView.PlatformCollection
@@ -5088,99 +5145,111 @@ private struct PlatformSeriesSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 36) {
-                    HStack(alignment: .top, spacing: 28) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(platform.name)
-                            .font(WamdaTypography.displayFont(
-                                store.settings, size: 60,
-                                weight: .bold))
-                            .foregroundColor(
-                                store.palette.primaryText)
-                            .lineLimit(1)
-                        Text(subtitle)
-                            .font(WamdaTypography.font(
-                                store.settings, size: 28))
-                            .foregroundColor(
-                                store.palette.secondaryText)
-                            .lineLimit(4)
-                            .fixedSize(horizontal: false,
-                                       vertical: true)
-                    }
-                    Spacer()
-                    // Focusable way out, incl. fallback tiles
-                    // with no posters at all.
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text(store.tr("إغلاق", "Close"))
-                            .font(WamdaTypography.font(
-                                store.settings, size: 27,
-                                weight: .semibold))
-                            .foregroundColor(
-                                store.palette.primaryText)
-                            .lineLimit(1)
-                            .padding(.horizontal, 32)
-                            .frame(minHeight:
-                                WamdaMetrics.chipMinHeight)
-                            .frostedGlass(cornerRadius: 14)
-                    }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 14, scale: 1.06))
-                    .focused($closeFocused)
-                    }
-                    if !platform.series.isEmpty {
-                        grid(platform.series)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 36) {
+                header
+                if !platform.series.isEmpty {
                     if !platform.movies.isEmpty {
-                        Text(store.tr("أفلام المنصة",
-                                      "Movies on this platform"))
-                            .font(WamdaTypography.font(
-                                store.settings,
-                                size: WamdaMetrics.rowTitleSize,
-                                weight: .bold))
-                            .foregroundColor(
-                                store.palette.primaryText)
-                            .lineLimit(1)
-                        grid(platform.movies)
+                        sectionTitle(store.tr(
+                            "مسلسلات المنصة",
+                            "Series on this platform"))
                     }
+                    grid(platform.series)
                 }
-                .padding(.horizontal, 90)
-                .padding(.vertical, 60)
-                .frame(maxWidth: .infinity,
-                       alignment: .leading)
-            }
-            .background(store.palette.background
-                .ignoresSafeArea())
-            .navigationDestination(for: MetaPreview.self) {
-                meta in
-                DetailView(preview: meta)
-            }
-            .onChange(of: focusedItemID) { _, newValue in
-                if let newValue {
-                    lastFocusedItemID = newValue
+                if !platform.movies.isEmpty {
+                    sectionTitle(store.tr(
+                        "أفلام المنصة",
+                        "Movies on this platform"))
+                    grid(platform.movies)
                 }
             }
-            .onAppear {
-                // Default focus: last poster (detail return),
-                // else first poster, else Close.
-                Task { @MainActor in
-                    let all = platform.series + platform.movies
-                    if let lastFocusedItemID,
-                       all.contains(where: {
-                           $0.typeScopedID == lastFocusedItemID
-                       }) {
-                        focusedItemID = lastFocusedItemID
-                    } else if let first = all.first {
-                        focusedItemID = first.typeScopedID
-                    } else {
-                        closeFocused = true
-                    }
+            .padding(.horizontal, 90)
+            // Clear the clock capsule in the top corner
+            // (it stays visible on pushed non-detail
+            // pages) and give the last row scroll room.
+            .padding(.top, 110)
+            .padding(.bottom, 60)
+            .frame(maxWidth: .infinity,
+                   alignment: .leading)
+        }
+        .background(store.palette.background
+            .ignoresSafeArea())
+        .onChange(of: focusedItemID) { _, newValue in
+            if let newValue {
+                lastFocusedItemID = newValue
+            }
+        }
+        .onAppear {
+            // Default focus: last poster (detail return),
+            // else first poster, else Close.
+            Task { @MainActor in
+                let all = platform.series + platform.movies
+                if let lastFocusedItemID,
+                   all.contains(where: {
+                       $0.typeScopedID == lastFocusedItemID
+                   }) {
+                    focusedItemID = lastFocusedItemID
+                } else if let first = all.first {
+                    focusedItemID = first.typeScopedID
+                } else {
+                    closeFocused = true
                 }
             }
         }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 28) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(platform.name)
+                    .font(WamdaTypography.displayFont(
+                        store.settings, size: 60,
+                        weight: .bold))
+                    .foregroundColor(
+                        store.palette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text(subtitle)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28))
+                    .foregroundColor(
+                        store.palette.secondaryText)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+            Spacer()
+            // Focusable way out, incl. fallback tiles
+            // with no posters at all. (Menu also pops.)
+            Button {
+                dismiss()
+            } label: {
+                Text(store.tr("إغلاق", "Close"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 27,
+                        weight: .semibold))
+                    .foregroundColor(
+                        store.palette.primaryText)
+                    .lineLimit(1)
+                    .padding(.horizontal, 32)
+                    .frame(minHeight:
+                        WamdaMetrics.chipMinHeight)
+                    .frostedGlass(cornerRadius: 14)
+            }
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 14, scale: 1.06))
+            .focused($closeFocused)
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(WamdaTypography.font(
+                store.settings,
+                size: WamdaMetrics.rowTitleSize,
+                weight: .bold))
+            .foregroundColor(store.palette.primaryText)
+            .lineLimit(1)
     }
 
     private var subtitle: String {
@@ -5203,18 +5272,24 @@ private struct PlatformSeriesSheet: View {
                         "Series from your add-ons' catalogs")
     }
 
+    /// Side-by-side poster grid (round 10): adaptive
+    /// columns at the standard 320x480 card width, poster
+    /// only. LTR grid geometry like every poster row/grid
+    /// (RTL focus fix); card content stays RTL-aware.
     private func grid(_ items: [MetaPreview]) -> some View {
         LazyVGrid(columns: columns, alignment: .leading,
                   spacing: 36) {
             ForEach(items, id: \.typeScopedID) { meta in
                 NavigationLink(value: meta) {
-                    PosterCard(meta: meta)
+                    PosterCard(meta: meta,
+                               showsTitleBelow: false)
                 }
                 .buttonStyle(WamdaPosterFocusButtonStyle())
                 .focused($focusedItemID,
                          equals: meta.typeScopedID)
             }
         }
+        .environment(\.layoutDirection, .leftToRight)
         .focusSection()
     }
 }

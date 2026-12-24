@@ -1,5 +1,95 @@
 import Foundation
 
+/// In-memory add-on response cache (round 10 perf).
+/// Add-on answers used to be refetched on every page
+/// return / row reappear: the HTTP cache is deliberately
+/// bypassed (URL-keyed caching served the pre-Arabic
+/// English answer — see `get`), so freshness is bounded
+/// here instead, keyed by full URL + Accept-Language:
+/// catalogs 15 min, meta 10 min, stream sources 3 min
+/// (signed URLs expire), subtitles 10 min. Manifests are
+/// never cached (re-import must see the new manifest),
+/// errors are never cached, and search catalogs get a
+/// short 2 min (results churn; re-typing a term still
+/// hits the cache). Bounded by entries and total bytes,
+/// oldest evicted first. Bodies only — decoding still
+/// happens per call, which is far cheaper than the
+/// network round-trip it replaces.
+final class AddonResponseCache: @unchecked Sendable {
+    static let shared = AddonResponseCache()
+
+    private struct Entry {
+        var data: Data
+        var storedAt: Date
+        var ttl: TimeInterval
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var totalBytes = 0
+    private static let maxEntries = 96
+    private static let maxBytes = 32 * 1024 * 1024
+
+    /// TTL for a resource URL, nil = never cache.
+    static func ttl(for urlString: String) -> TimeInterval? {
+        if urlString.contains("/manifest.json") {
+            return nil
+        }
+        if urlString.contains("/catalog/") {
+            return urlString.contains("search=")
+                ? 120 : 15 * 60
+        }
+        if urlString.contains("/meta/") { return 10 * 60 }
+        if urlString.contains("/stream/") { return 3 * 60 }
+        if urlString.contains("/subtitles/") {
+            return 10 * 60
+        }
+        return nil
+    }
+
+    func data(forKey key: String) -> Data? {
+        lock.withLock {
+            guard let entry = entries[key] else { return nil }
+            if Date().timeIntervalSince(entry.storedAt)
+                >= entry.ttl {
+                totalBytes -= entry.data.count
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            return entry.data
+        }
+    }
+
+    func store(_ data: Data, forKey key: String,
+               ttl: TimeInterval) {
+        guard data.count <= 12 * 1024 * 1024 else { return }
+        lock.withLock {
+            if let old = entries[key] {
+                totalBytes -= old.data.count
+            }
+            entries[key] = Entry(data: data,
+                                 storedAt: Date(), ttl: ttl)
+            totalBytes += data.count
+            // Evict oldest until inside both bounds.
+            while entries.count > Self.maxEntries
+                    || totalBytes > Self.maxBytes {
+                guard let oldest = entries.min(by: {
+                    $0.value.storedAt < $1.value.storedAt
+                }) else { break }
+                totalBytes -= oldest.value.data.count
+                entries.removeValue(forKey: oldest.key)
+            }
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            entries.removeAll()
+            totalBytes = 0
+        }
+    }
+}
+
 /// Generic client for the Stremio add-on protocol (HTTP transport).
 /// Spec: https://stremio.github.io/stremio-addon-sdk/protocol.html
 ///
@@ -1290,13 +1380,26 @@ struct AddonClient {
               let host = url.host, !host.isEmpty else {
             throw ClientError.badURL(urlString)
         }
+        // In-memory TTL cache first (AddonResponseCache):
+        // keyed by URL + Accept-Language, so the Arabic
+        // answer can never be shadowed by a cached English
+        // one — the failure that banned URLCache here.
+        let cacheTTL = AddonResponseCache.ttl(for: trimmed)
+        let cacheKey = trimmed + "|"
+            + (acceptLanguage ?? "-")
+        if cacheTTL != nil,
+           let cached = AddonResponseCache.shared
+               .data(forKey: cacheKey),
+           !cached.isEmpty,
+           let decoded = try? JSONDecoder().decode(
+               T.self, from: cached) {
+            return decoded
+        }
         var request = URLRequest(url: url)
-        // Never serve a locally cached body: URLCache keyed by
-        // URL alone returned the ENGLISH answer cached before
-        // the language header/extra existed (or before the
-        // add-on's config changed), so Arabic "never arrived"
-        // for titles already opened once. Add-on answers are
-        // small; correctness beats the cache here.
+        // Never serve a URLCache body (see above); the
+        // in-memory cache above is the only response cache,
+        // with explicit TTLs. Connection reuse still
+        // happens through the shared session.
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let acceptLanguage {
@@ -1304,17 +1407,28 @@ struct AddonClient {
                              forHTTPHeaderField: "Accept-Language")
         }
         request.timeoutInterval = timeout
+        // Gate priority by resource: the user is waiting on
+        // streams/meta; subtitles and catalogs yield.
+        let priority: GatePriority
+        if trimmed.contains("/stream/")
+            || trimmed.contains("/meta/") {
+            priority = .high
+        } else if trimmed.contains("/subtitles/") {
+            priority = .low
+        } else {
+            priority = .normal
+        }
         let (data, response): (Data, URLResponse)
         do {
             // Overall deadline (not just idle timeout) around
-            // the whole transfer; the delegate enforces the
-            // byte cap DURING the download and cancels as soon
-            // as it is exceeded, instead of buffering an
-            // unbounded body and checking afterwards.
+            // gate queue + transfer; the delegate enforces
+            // the byte cap DURING the download and cancels
+            // as soon as it is exceeded, instead of buffering
+            // an unbounded body and checking afterwards.
             (data, response) = try await withDeadline(timeout) {
                 try await self.downloadCapped(
                     request, maxBytes: maxBytes,
-                    urlString: urlString)
+                    urlString: urlString, priority: priority)
             }
         } catch let error as ClientError {
             if case .timedOut = error {
@@ -1327,28 +1441,67 @@ struct AddonClient {
         }
         guard !data.isEmpty else { throw ClientError.emptyResponse }
         do {
-            return try JSONDecoder().decode(T.self, from: data)
+            let decoded = try JSONDecoder().decode(
+                T.self, from: data)
+            // Cache only bodies that actually decoded —
+            // and never near-empty ones ({"streams":[]}):
+            // an empty answer must not stick for the TTL
+            // and defeat the retry button.
+            if let cacheTTL, data.count >= 64 {
+                AddonResponseCache.shared.store(
+                    data, forKey: cacheKey, ttl: cacheTTL)
+            }
+            return decoded
         } catch {
             throw ClientError.badResponse(urlString)
         }
     }
 
-    /// Streaming download with a hard byte cap. A delegate
-    /// session (same configuration as `session`) receives the
+    /// Streaming download with a hard byte cap. A per-task
+    /// delegate on the shared `session` receives the
     /// body in chunks; exceeding `maxBytes` — by declared
     /// Content-Length or by bytes actually received — cancels
     /// the task immediately. Cancellation of the surrounding
     /// task (deadline, page dismissed) cancels the transfer.
     private func downloadCapped(
-        _ request: URLRequest, maxBytes: Int, urlString: String
+        _ request: URLRequest, maxBytes: Int,
+        urlString: String, priority: GatePriority
+    ) async throws -> (Data, URLResponse) {
+        // Shared gate (~12 app-wide service requests) with
+        // resource priority; cancellation while queued
+        // leaves the queue instead of fetching stale work.
+        try await SharedNetworkGate.gate.acquire(
+            priority: priority)
+        do {
+            let result = try await downloadCappedUngated(
+                request, maxBytes: maxBytes,
+                urlString: urlString, priority: priority)
+            SharedNetworkGate.gate.release()
+            return result
+        } catch {
+            SharedNetworkGate.gate.release()
+            throw error
+        }
+    }
+
+    private func downloadCappedUngated(
+        _ request: URLRequest, maxBytes: Int,
+        urlString: String, priority: GatePriority
     ) async throws -> (Data, URLResponse) {
         let delegate = CappedDownloadDelegate(
             maxBytes: maxBytes, urlString: urlString)
-        let downloadSession = URLSession(
-            configuration: session.configuration,
-            delegate: delegate, delegateQueue: nil)
-        let task = downloadSession.dataTask(with: request)
-        defer { downloadSession.finishTasksAndInvalidate() }
+        // The client's own (shared) session with a per-task
+        // delegate — the old code built a throwaway
+        // URLSession per request, paying a fresh connection
+        // + TLS handshake every time and discarding the
+        // pool with finishTasksAndInvalidate.
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        task.priority = priority == .high
+            ? URLSessionTask.highPriority
+            : (priority == .low
+               ? URLSessionTask.lowPriority
+               : URLSessionTask.defaultPriority)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.continuation = continuation

@@ -3,6 +3,16 @@ import UIKit
 import AVFoundation
 import AVKit
 
+/// Outcome of DetailView's expanded trailer search,
+/// shared between the hover preview and an explicit
+/// press (one in-flight search, memoised phases).
+struct ExpandedTrailerResult {
+    var direct: AddonStream?
+    var debrid: AddonStream?
+    var youtubeID: String?
+    var isPreviewClip: Bool
+}
+
 /// Detail page: meta from the source add-on (falling back to the preview),
 /// episodes for series, and streams aggregated across all enabled add-ons.
 struct DetailView: View {
@@ -50,7 +60,7 @@ struct DetailView: View {
     /// stream's name/title/description on EVERY render pass
     /// (focus moves included) — the detail page's main lag.
     @State private var cachedRanked: [RankedStream] = []
-    @State private var rankedSignature = ""
+    @State private var rankedSignature = 0
     /// Detail/streams failure + retry (a failed load used to
     /// leave a silent preview-only page with no way back).
     @State private var detailFailed = false
@@ -79,6 +89,25 @@ struct DetailView: View {
     @State private var discoveredDebridTrailer: AddonStream?
     @State private var discoveredYouTubeTrailerID: String?
     @State private var expandedTrailerSearched = false
+    /// Standalone "<title> Trailer" phase done (press
+    /// only — hover never runs it, round 10 perf).
+    @State private var standaloneTrailerSearched = false
+    /// Single shared in-flight expanded search: a press
+    /// during/after a hover search joins it instead of
+    /// starting a duplicate sweep.
+    @State private var expandedTrailerTask:
+        Task<ExpandedTrailerResult, Never>?
+    @State private var expandedTrailerTaskToken = 0
+    /// No-reload-on-return guards (round 10 perf): when
+    /// this page's detail/streams last loaded, and for
+    /// which retry token / request key. Returning from
+    /// the player or a pushed page within the TTL reuses
+    /// what's on screen instead of refetching everything.
+    @State private var detailLoadedAt: Date?
+    @State private var detailLoadedToken = -1
+    @State private var detailLoadedProfileID = ""
+    @State private var streamsLoadedAt: Date?
+    @State private var streamsLoadedKey = ""
     /// Very long synopsis expanded by the remote (item 10).
     @State private var synopsisExpanded = false
     /// Generation tokens + cancellable handles for every
@@ -233,32 +262,38 @@ struct DetailView: View {
     /// arrival and on appear after returning from Settings).
     private func refreshRankedCache(force: Bool = false) {
         let settings = store.settings
-        // Identity, not just counts: a same-count replacement
-        // set (retry / settings return) used to keep stale
-        // scores, and several ranking settings were missing.
-        let signature = [
-            streamGroups.map { group in
-                group.addon.id + ":"
-                    + group.streams.map(\.id)
-                        .joined(separator: ",")
-            }.joined(separator: ";"),
-            "\(settings.preferredQuality)",
-            "\(settings.preferRemuxStreams)",
-            "\(settings.preferDolbyVision)",
-            "\(settings.preferredAudioCodec)",
-            settings.preferredAudioLanguage,
-            "\(settings.maxStreamSizeGB)",
-            "\(settings.playerPreference)",
-            "\(settings.autoPreferredHDR)",
-            "\(settings.debridProvider)",
-            "\(settings.debridAutoResolve)",
-            "\(settings.autoOnly4KRemux)",
-            "\(settings.autoMinQualityRank)",
-            "\(settings.autoMaxQualityRank)",
-            "\(settings.autoExcludeLowQuality)",
-            "\(settings.routeProfile7ToInfuse)",
-            store.activeProfileID,
-        ].joined(separator: "|")
+        // Identity, not just counts: a same-count
+        // replacement set (retry / settings return) used
+        // to keep stale scores, and several ranking
+        // settings were missing. Hashed incrementally
+        // (round 10): building one giant joined string of
+        // every stream id on every partial arrival was
+        // itself main-thread work proportional to sources.
+        var hasher = Hasher()
+        for group in streamGroups {
+            hasher.combine(group.addon.id)
+            hasher.combine(group.streams.count)
+            for stream in group.streams {
+                hasher.combine(stream.id)
+            }
+        }
+        hasher.combine(settings.preferredQuality)
+        hasher.combine(settings.preferRemuxStreams)
+        hasher.combine(settings.preferDolbyVision)
+        hasher.combine(settings.preferredAudioCodec)
+        hasher.combine(settings.preferredAudioLanguage)
+        hasher.combine(settings.maxStreamSizeGB)
+        hasher.combine(settings.playerPreference)
+        hasher.combine(settings.autoPreferredHDR)
+        hasher.combine(settings.debridProvider)
+        hasher.combine(settings.debridAutoResolve)
+        hasher.combine(settings.autoOnly4KRemux)
+        hasher.combine(settings.autoMinQualityRank)
+        hasher.combine(settings.autoMaxQualityRank)
+        hasher.combine(settings.autoExcludeLowQuality)
+        hasher.combine(settings.routeProfile7ToInfuse)
+        hasher.combine(store.activeProfileID)
+        let signature = hasher.finalize()
         if force || signature != rankedSignature {
             rankedSignature = signature
             // RankedStream.id is addonID|stream.id and stream
@@ -869,7 +904,7 @@ struct DetailView: View {
             cachedDisplayed = []
             cachedBest = nil
             cachedMySettings = nil
-            rankedSignature = ""
+            rankedSignature = 0
             subtitles = []
             isLoadingStreams = true
         }
@@ -1119,11 +1154,14 @@ struct DetailView: View {
             playInFlight = false
             trailerGeneration += 1
             trailerSearchTask?.cancel()
+            expandedTrailerTask?.cancel()
+            expandedTrailerTask = nil
             discoveredTrailer = nil
             discoveredTrailerIsPreviewClip = false
             discoveredDebridTrailer = nil
             discoveredYouTubeTrailerID = nil
             expandedTrailerSearched = false
+            standaloneTrailerSearched = false
             synopsisExpanded = false
             speedGeneration += 1
             speedTask?.cancel()
@@ -1152,6 +1190,8 @@ struct DetailView: View {
             speedGeneration += 1
             playTask?.cancel()
             trailerSearchTask?.cancel()
+            expandedTrailerTask?.cancel()
+            expandedTrailerTask = nil
             speedTask?.cancel()
             subtitleTask?.cancel()
             extrasTasks.forEach { $0.cancel() }
@@ -2062,14 +2102,18 @@ struct DetailView: View {
                 withAnimation { trailerPreviewActive = true }
                 return
             }
-            // Round 9: hover preview also uses the expanded
-            // direct sources (other meta add-ons, TMDB Vimeo,
-            // standalone "<title> Trailer", iTunes clip when
-            // no Debrid candidate exists). A Debrid-only
-            // trailer is NOT resolved on hover — that can add
-            // a torrent to the user's account; it resolves on
-            // an explicit press instead.
+            // Hover preview uses the cheap expanded sources
+            // (other meta add-ons, TMDB Vimeo, iTunes clip
+            // when no Debrid candidate exists). The
+            // standalone "<title> Trailer" catalog sweep is
+            // press-only (round 10 perf): resting focus on
+            // the trailer button must not fan out a search
+            // across every catalog/stream add-on. A
+            // Debrid-only trailer is NOT resolved on hover
+            // either — that can add a torrent to the user's
+            // account; it resolves on an explicit press.
             let found = await searchExpandedTrailer(
+                includeStandalone: false,
                 includeITunesPreview: true)
             guard !Task.isCancelled,
                   generation == trailerGeneration,
@@ -2081,101 +2125,214 @@ struct DetailView: View {
         }
     }
 
+    /// Memoised result so far, in result form.
+    private var expandedTrailerMemo: ExpandedTrailerResult {
+        ExpandedTrailerResult(
+            direct: discoveredTrailer,
+            debrid: discoveredDebridTrailer ?? debridTrailer,
+            youtubeID: discoveredYouTubeTrailerID
+                ?? youtubeTrailerID,
+            isPreviewClip: discoveredTrailerIsPreviewClip)
+    }
+
     /// Expanded direct-trailer search shared by the press
-    /// and the hover preview. Route order: (2) every meta
-    /// add-on's trailerStreams, (3) TrailerService (cached
-    /// add-on direct, then all TMDB videos incl. directly
-    /// playable Vimeo), (4) standalone "<title> Trailer"
-    /// search across catalog/stream/Debrid add-ons, and —
-    /// only when `includeITunesPreview` and no Debrid
-    /// candidate exists — (6) Apple's 30-second preview
-    /// clip. Results are memoised on the page
-    /// (discoveredTrailer / discoveredDebridTrailer /
-    /// discoveredYouTubeTrailerID) so preview and press
-    /// share one search. Never extracts a YouTube stream,
-    /// never redirects out.
+    /// and the hover preview (round 10 perf):
+    /// - ONE in-flight search: a press during/after a
+    ///   hover search joins it instead of duplicating the
+    ///   sweep; if the joined search was hover-scoped and
+    ///   found nothing direct, the press then runs only
+    ///   the remaining standalone phase.
+    /// - Standalone "<title> Trailer" runs ONLY on press
+    ///   (`includeStandalone`), never on hover/focus rest.
+    /// - Total deadline 14 s across all phases; a timed
+    ///   out phase is not memoised as a miss, so a later
+    ///   press can still complete it.
+    /// Route order: (2) every meta add-on's
+    /// trailerStreams, (3) TrailerService (cached add-on
+    /// direct, then all TMDB videos incl. directly
+    /// playable Vimeo), (4) standalone search, and — only
+    /// when `includeITunesPreview` and no Debrid candidate
+    /// exists — (6) Apple's 30-second preview clip.
+    /// Never extracts a YouTube stream, never redirects.
     @MainActor
     private func searchExpandedTrailer(
+        includeStandalone: Bool,
         includeITunesPreview: Bool
-    ) async -> (direct: AddonStream?, debrid: AddonStream?,
-                youtubeID: String?, isPreviewClip: Bool) {
-        if expandedTrailerSearched {
-            return (discoveredTrailer,
-                    discoveredDebridTrailer
-                        ?? debridTrailer,
-                    discoveredYouTubeTrailerID
-                        ?? youtubeTrailerID,
+    ) async -> ExpandedTrailerResult {
+        // At most two rounds: join the in-flight search,
+        // then (press only) run whatever phase it skipped.
+        for _ in 0..<3 {
+            if expandedTrailerSearched,
+               !includeStandalone
+                   || standaloneTrailerSearched
+                   || (discoveredTrailer != nil
+                       && !discoveredTrailerIsPreviewClip) {
+                return expandedTrailerMemo
+            }
+            if let task = expandedTrailerTask {
+                let token = expandedTrailerTaskToken
+                _ = await task.value
+                if expandedTrailerTaskToken == token {
+                    expandedTrailerTask = nil
+                }
+                continue
+            }
+            expandedTrailerTaskToken += 1
+            let token = expandedTrailerTaskToken
+            let task = Task { @MainActor in
+                await self.performExpandedTrailerSearch(
+                    includeStandalone: includeStandalone,
+                    includeITunesPreview:
+                        includeITunesPreview)
+            }
+            expandedTrailerTask = task
+            let result = await task.value
+            if expandedTrailerTaskToken == token {
+                expandedTrailerTask = nil
+            }
+            return result
+        }
+        return expandedTrailerMemo
+    }
+
+    /// One search sweep under a 14 s total deadline. The
+    /// deadline race cancels the loser; phases check
+    /// cancellation and only completed phases memoise.
+    @MainActor
+    private func performExpandedTrailerSearch(
+        includeStandalone: Bool,
+        includeITunesPreview: Bool
+    ) async -> ExpandedTrailerResult {
+        let result = await withTaskGroup(
+            of: ExpandedTrailerResult?.self
+        ) { group in
+            group.addTask { @MainActor in
+                await self.expandedTrailerPhases(
+                    includeStandalone: includeStandalone,
+                    includeITunesPreview:
+                        includeITunesPreview)
+            }
+            group.addTask {
+                try? await Task.sleep(
+                    nanoseconds: 14_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        // Timed out: return whatever phases memoised,
+        // without claiming the search completed.
+        return result ?? expandedTrailerMemo
+    }
+
+    @MainActor
+    private func expandedTrailerPhases(
+        includeStandalone: Bool,
+        includeITunesPreview: Bool
+    ) async -> ExpandedTrailerResult {
+        var debrid = discoveredDebridTrailer ?? debridTrailer
+        var youtubeID = discoveredYouTubeTrailerID
+            ?? youtubeTrailerID
+        if !expandedTrailerSearched {
+            // (2) Every meta add-on's trailerStreams,
+            // direct only, best stated quality.
+            let searched =
+                await searchTrailerStreamsAcrossAddons()
+            if Task.isCancelled {
+                return expandedTrailerMemo
+            }
+            if debrid == nil { debrid = searched.debrid }
+            if youtubeID == nil {
+                youtubeID = searched.youtubeID
+            }
+            if let found = searched.direct {
+                rememberExpandedTrailer(
+                    direct: found, debrid: debrid,
+                    youtubeID: youtubeID,
+                    isPreviewClip: false)
+                return expandedTrailerMemo
+            }
+            // (3) TrailerService: cached add-on direct,
+            // then all TMDB videos (Vimeo direct wins;
+            // YouTube is proof only).
+            let info = await TrailerService.trailer(
+                for: preview, store: store)
+            if Task.isCancelled {
+                return expandedTrailerMemo
+            }
+            if let found = info?.directStream,
+               Self.isDirectTrailer(found) {
+                rememberExpandedTrailer(
+                    direct: found, debrid: debrid,
+                    youtubeID: youtubeID,
+                    isPreviewClip: false)
+                return expandedTrailerMemo
+            }
+            if youtubeID == nil {
+                youtubeID = info?.youtubeID
+            }
+            // Cheap phases complete: memoise even when the
+            // standalone phase is still owed to a press.
+            rememberExpandedTrailer(
+                direct: nil, debrid: debrid,
+                youtubeID: youtubeID, isPreviewClip: false)
+        }
+        if includeStandalone, !standaloneTrailerSearched,
+           discoveredTrailer == nil
+               || discoveredTrailerIsPreviewClip {
+            // (4) Standalone "<title> Trailer" title
+            // search — explicit press only.
+            let standalone = await TrailerService
+                .standaloneTrailer(
+                    titles: [meta.name, preview.name,
+                             detail?.name]
+                        .compactMap { $0 },
+                    year: meta.yearValue,
+                    type: preview.type,
+                    excludingID: preview.id, store: store)
+            if Task.isCancelled {
+                return expandedTrailerMemo
+            }
+            standaloneTrailerSearched = true
+            if debrid == nil { debrid = standalone.debrid }
+            if youtubeID == nil {
+                youtubeID = standalone.youtubeID
+            }
+            if let found = standalone.direct,
+               Self.isDirectTrailer(found) {
+                rememberExpandedTrailer(
+                    direct: found, debrid: debrid,
+                    youtubeID: youtubeID,
+                    isPreviewClip: false)
+                return expandedTrailerMemo
+            }
+            rememberExpandedTrailer(
+                direct: discoveredTrailer, debrid: debrid,
+                youtubeID: youtubeID,
+                isPreviewClip:
                     discoveredTrailerIsPreviewClip)
-        }
-        // (2) Every meta add-on's trailerStreams, direct
-        // only, best stated quality.
-        let searched = await searchTrailerStreamsAcrossAddons()
-        if Task.isCancelled {
-            return (nil, nil, nil, false)
-        }
-        var debrid = debridTrailer ?? searched.debrid
-        var youtubeID = searched.youtubeID ?? youtubeTrailerID
-        if let found = searched.direct {
-            rememberExpandedTrailer(
-                direct: found, debrid: debrid,
-                youtubeID: youtubeID, isPreviewClip: false)
-            return (found, debrid, youtubeID, false)
-        }
-        // (3) TrailerService: cached add-on direct, then all
-        // TMDB videos (Vimeo direct wins; YouTube is proof
-        // only).
-        let info = await TrailerService
-            .trailer(for: preview, store: store)
-        if Task.isCancelled {
-            return (nil, nil, nil, false)
-        }
-        if let found = info?.directStream,
-           Self.isDirectTrailer(found) {
-            rememberExpandedTrailer(
-                direct: found, debrid: debrid,
-                youtubeID: youtubeID, isPreviewClip: false)
-            return (found, debrid, youtubeID, false)
-        }
-        if youtubeID == nil { youtubeID = info?.youtubeID }
-        // (4) Standalone "<title> Trailer" title search.
-        let standalone = await TrailerService.standaloneTrailer(
-            titles: [meta.name, preview.name, detail?.name]
-                .compactMap { $0 },
-            year: meta.yearValue, type: preview.type,
-            excludingID: preview.id, store: store)
-        if Task.isCancelled {
-            return (nil, nil, nil, false)
-        }
-        if debrid == nil { debrid = standalone.debrid }
-        if youtubeID == nil {
-            youtubeID = standalone.youtubeID
-        }
-        if let found = standalone.direct,
-           Self.isDirectTrailer(found) {
-            rememberExpandedTrailer(
-                direct: found, debrid: debrid,
-                youtubeID: youtubeID, isPreviewClip: false)
-            return (found, debrid, youtubeID, false)
         }
         // (6) Apple/iTunes 30-second preview clip — last
         // resort, and never ahead of a resolvable Debrid
         // trailer (a full trailer beats a 30 s clip; the
-        // press path resolves Debrid first, then asks here).
+        // press path resolves Debrid first, then asks
+        // here via its own iTunes call).
         if includeITunesPreview, debrid == nil,
+           discoveredTrailer == nil,
            let clip = await TrailerService.iTunesPreview(
-               titles: [meta.name, preview.name, detail?.name]
-                   .compactMap { $0 },
+               titles: [meta.name, preview.name,
+                        detail?.name].compactMap { $0 },
                year: meta.yearValue, type: preview.type),
            Self.isDirectTrailer(clip) {
+            if Task.isCancelled {
+                return expandedTrailerMemo
+            }
             rememberExpandedTrailer(
                 direct: clip, debrid: debrid,
                 youtubeID: youtubeID, isPreviewClip: true)
-            return (clip, debrid, youtubeID, true)
         }
-        rememberExpandedTrailer(
-            direct: nil, debrid: debrid,
-            youtubeID: youtubeID, isPreviewClip: false)
-        return (nil, debrid, youtubeID, false)
+        return expandedTrailerMemo
     }
 
     private func rememberExpandedTrailer(
@@ -2199,7 +2356,13 @@ struct DetailView: View {
         // Double-press / already-playing guard.
         guard playback == nil, trailerSearchTask == nil
         else { return }
-        if let trailer = effectiveDirectTrailer {
+        // A hover-found iTunes preview clip does not end
+        // the press search: the standalone phase (press
+        // only) may still find the full trailer.
+        if let trailer = effectiveDirectTrailer,
+           directTrailer != nil
+               || !discoveredTrailerIsPreviewClip
+               || standaloneTrailerSearched {
             presentTrailer(
                 trailer,
                 isPreviewClip: directTrailer == nil
@@ -2226,9 +2389,15 @@ struct DetailView: View {
             // Routes (2)–(4): meta add-ons, TMDB/Vimeo,
             // standalone "<title> Trailer" search.
             let found = await searchExpandedTrailer(
+                includeStandalone: true,
                 includeITunesPreview: false)
             guard stillCurrent() else { return }
-            if let direct = found.direct {
+            // A preserved preview clip yields to a Debrid
+            // full trailer below; it presents only when
+            // no Debrid candidate exists (or via the
+            // iTunes last resort after a Debrid failure).
+            if let direct = found.direct,
+               !found.isPreviewClip || found.debrid == nil {
                 actionNote = nil
                 presentTrailer(
                     direct,
@@ -2326,7 +2495,11 @@ struct DetailView: View {
         ) { group in
             for candidate in candidates {
                 group.addTask {
-                    let detail = try? await client.meta(
+                    // Single-request trailer meta: the full
+                    // Arabic-retry meta() chain (up to four
+                    // requests per add-on) is for the detail
+                    // page, not a trailer lookup.
+                    let detail = await client.trailerMeta(
                         addon: candidate.addon, type: type,
                         id: candidate.id)
                     return detail?.trailerStreams ?? []
@@ -4117,6 +4290,21 @@ struct DetailView: View {
 
     @MainActor
     private func loadDetail() async {
+        // No reload on return (round 10 perf): .task
+        // re-runs when the page reappears (player cover
+        // dismissed, pushed page popped). Within 10 min
+        // for the same profile + retry token, with detail
+        // and extras already on screen, keep them. A
+        // retry press bumps the token and always refetches;
+        // the add-on response cache bounds staleness for
+        // the refetch itself.
+        if detail != nil, castLoaded, similarLoaded,
+           detailLoadedToken == detailRetryToken,
+           detailLoadedProfileID == store.activeProfileID,
+           let loadedAt = detailLoadedAt,
+           Date().timeIntervalSince(loadedAt) < 600 {
+            return
+        }
         detailGeneration += 1
         let generation = detailGeneration
         let profileID = store.activeProfileID
@@ -4159,6 +4347,9 @@ struct DetailView: View {
             return
         }
         detailFailed = false
+        detailLoadedAt = Date()
+        detailLoadedToken = detailRetryToken
+        detailLoadedProfileID = profileID
         loaded.videos = Self.deduped(
             AddonClient.sortedVideos(loaded.videos) ?? [],
             by: \.id)
@@ -4215,6 +4406,22 @@ struct DetailView: View {
                 && streamRequestID == requestedID
                 && !Task.isCancelled
         }
+        // No reload on return within 3 min (stream-source
+        // cache TTL): same request key, groups already on
+        // screen, no pending play/focus intent to honour.
+        // A retry press changes the key and refetches; a
+        // failed/empty load always refetches.
+        if let requestedID = streamRequestID,
+           !pendingAutoPlayNext, !pendingStreamFocus,
+           !streamGroups.isEmpty, !streamsFailed,
+           streamsLoadedKey
+               == "\(canonicalStreamType)|\(requestedID)"
+                   + "|\(streamsRetryToken)|\(profileID)",
+           let loadedAt = streamsLoadedAt,
+           Date().timeIntervalSince(loadedAt) < 180 {
+            isLoadingStreams = false
+            return
+        }
         guard let requestedID = streamRequestID else {
             streamDiagnostics =
                 "no-episode-id type=\(canonicalStreamType) candidates=[\(candidateStreamIDs.joined(separator: ","))]"
@@ -4255,7 +4462,7 @@ struct DetailView: View {
         cachedDisplayed = []
         cachedBest = nil
         cachedMySettings = nil
-        rankedSignature = ""
+        rankedSignature = 0
         subtitles = []
         arabicSubtitles = nil
         let client = store.addonClient
@@ -4326,6 +4533,10 @@ struct DetailView: View {
             })
         guard stillCurrent(requestedID) else { return }
         streamGroups = result.groups
+        streamsLoadedAt = Date()
+        streamsLoadedKey = "\(canonicalStreamType)"
+            + "|\(requestedID)|\(streamsRetryToken)"
+            + "|\(profileID)"
         refreshRankedCache(force: true)
         streamsFailed = result.groups.isEmpty
             && result.candidates > 0
