@@ -117,6 +117,19 @@ struct DetailView: View {
     /// Source was pressed before streams arrived: focus the list
     /// as soon as loadStreams finishes.
     @State private var pendingStreamFocus = false
+    /// Sources live in a side panel (Stremio-style overlay),
+    /// opened by pressing an episode (series) or Play/Source
+    /// (movies); they are never listed under the title anymore.
+    @State private var showSourcesPanel = false
+    /// Where focus returns when the panel closes with Menu:
+    /// the episode card that opened it, else an action button.
+    @State private var sourcesReturnAction: DetailAction? = .source
+    @State private var sourcesReturnEpisodeID: String?
+    @FocusState private var focusedEpisodeID: String?
+    /// The panel's close button: focus home while streams are
+    /// still loading / empty, so focus is never nowhere (the
+    /// page underneath is disabled while the panel is open).
+    @FocusState private var sourcesCloseFocused: Bool
     /// Note under the «إعداداتي» card when no link matches.
     @State private var mySettingsNote: String?
     @State private var didSetInitialFocus = false
@@ -174,8 +187,14 @@ struct DetailView: View {
     private var youtubeTrailerID: String? {
         detail?.trailerStreams?.first { $0.ytId != nil }?.ytId
     }
+    /// Trailer sent as a torrent hash: playable in-app after
+    /// Debrid resolution, like any other stream.
+    private var debridTrailer: AddonStream? {
+        detail?.trailerStreams?.first { $0.isDebridResolvable }
+    }
     private var hasTrailer: Bool {
-        directTrailer != nil || youtubeTrailerID != nil
+        directTrailer != nil || debridTrailer != nil
+            || youtubeTrailerID != nil
     }
 
     private var rankedStreams: [RankedStream] { cachedRanked }
@@ -333,8 +352,12 @@ struct DetailView: View {
         }?.element
     }
 
-    /// Move focus into the stream list («إعداداتي» card first,
-    /// else first displayed stream). If streams have not arrived
+    /// Move focus into the stream list: the FIRST stream in
+    /// displayed order (the filter/sort order the panel shows),
+    /// else the «إعداداتي» card. Focusing the best-scored stream
+    /// instead opened the panel scrolled mid-list, which read
+    /// as if the list itself were in arrival order. If streams
+    /// have not arrived
     /// yet and `allowPending` is set, remember the intent and
     /// apply it in loadStreams; once loading has finished a
     /// missing target clears the intent instead of leaving a
@@ -350,10 +373,7 @@ struct DetailView: View {
             $0.stream.isPlayable || $0.stream.isDebridResolvable
         }
         let target: String?
-        if let best = bestStream,
-           focusable.contains(where: { $0.id == best.id }) {
-            target = best.id
-        } else if let first = focusable.first {
+        if let first = focusable.first {
             target = first.id
         } else if mySettingsStream != nil {
             target = "my-settings"
@@ -373,7 +393,10 @@ struct DetailView: View {
         let profileID = store.activeProfileID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             guard episodeID == activeVideoID,
-                  profileID == store.activeProfileID else {
+                  profileID == store.activeProfileID,
+                  // Panel closed inside the delay: never yank
+                  // focus into a list that is no longer on screen.
+                  showSourcesPanel else {
                 return
             }
             focusedAction = nil
@@ -473,6 +496,7 @@ struct DetailView: View {
             }
         }
         if merged.poster == nil { merged.poster = preview.poster }
+        if merged.logo == nil { merged.logo = preview.logo }
         if merged.background == nil {
             merged.background = preview.background
         }
@@ -616,6 +640,17 @@ struct DetailView: View {
         }
     }
 
+    /// Series-ness before episodes load too (type says series
+    /// even while `videos` is still empty): Play on a series
+    /// keeps one-click best-stream behaviour, Play on a movie
+    /// opens the sources panel.
+    private var isEpisodicTitle: Bool {
+        AddonResource.canonicalType(preview.type) == "series"
+            || AddonResource.canonicalType(
+                detail?.type ?? "") == "series"
+            || !videos.isEmpty
+    }
+
     /// ID add-ons are queried with for streams/subtitles, or
     /// nil when there is nothing legitimate to ask for yet.
     /// For a series that means: no episode known/selected yet
@@ -631,12 +666,7 @@ struct DetailView: View {
                 imdbID: detail?.resolvedIMDbID
                     ?? preview.resolvedIMDbID)
         }
-        let isEpisodic = AddonResource.canonicalType(
-                preview.type) == "series"
-            || AddonResource.canonicalType(
-                detail?.type ?? "") == "series"
-            || !videos.isEmpty
-        if isEpisodic { return nil }
+        if isEpisodicTitle { return nil }
         // Movies: stream add-ons key by IMDb tt… even when
         // the catalog/meta ID is tmdb:/etc. Episodes already
         // converted above; movies used to send the raw
@@ -714,12 +744,28 @@ struct DetailView: View {
     /// notes and speed result used to carry over).
     private func selectEpisode(_ video: MetaVideo) {
         let changed = video.id != activeVideoID
+        let previousRequestID = streamRequestID
         selectedVideoID = video.id
         if let season = video.season,
            seasons.contains(season) {
             selectedSeason = season
         }
         guard changed else { return }
+        // The previous episode's streams must not stay visible/
+        // playable under the new selection (the sources panel
+        // opens immediately on episode press, before the new
+        // loadStreams run clears them). Only when the request
+        // actually changes, or no load would ever refill them.
+        if streamRequestID != previousRequestID {
+            streamGroups = []
+            cachedRanked = []
+            cachedDisplayed = []
+            cachedBest = nil
+            cachedMySettings = nil
+            rankedSignature = ""
+            subtitles = []
+            isLoadingStreams = true
+        }
         // Intents belong to the press that created them: a
         // season-chip/manual switch must not inherit a pending
         // auto-play/focus from the previous episode, and
@@ -812,54 +858,68 @@ struct DetailView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                // Approved mockup order, rich but organized:
-                // hero (poster + transparent right-side
-                // title/ratings/synopsis/cast/icon actions),
-                // then seasons/episodes, similar strip, and
-                // finally the source list. One column, generous
-                // section spacing — nothing competes.
-                VStack(alignment: .leading, spacing: 48) {
-                    header(proxy)
-                    if detailFailed { detailRetryBanner }
-                    if isSeries { episodesSection(proxy) }
-                    // Full cast (the header row is only the
-                    // first 8 circles; this section existed but
-                    // was never placed on the page).
-                    if !castMembers.isEmpty { castSection }
-                    // Manual quality filter restored directly
-                    // under cast, in the app's glass theme.
-                    streamControls
-                    similarSection
-                    streamsSection
-                        .id("streams")
-                }
-                // Shared tvOS margins, measured from the screen
-                // edge (the scroll view ignores the safe area
-                // below, so these are the true 90/60 insets and
-                // are not stacked on top of the system inset).
-                .padding(.horizontal, WamdaMetrics.sideMargin)
-                .padding(.vertical, WamdaMetrics.verticalMargin)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        ScrollView {
+            // Approved mockup order, rich but organized:
+            // hero (poster + transparent right-side
+            // title/ratings/synopsis/cast/icon actions), then
+            // seasons/episodes, cast and similar. Sources are
+            // NOT on this page anymore: pressing an episode
+            // (or Play/Source on a movie) opens them in the
+            // side panel below, Stremio-style.
+            VStack(alignment: .leading, spacing: 48) {
+                header
+                if detailFailed { detailRetryBanner }
+                if isSeries { episodesSection }
+                // Full cast (the header row is only the
+                // first 8 circles; this section existed but
+                // was never placed on the page).
+                if !castMembers.isEmpty { castSection }
+                similarSection
             }
-            // Full-screen page over the full-screen backdrop;
-            // content carries the 90/60 margins itself. Focus
-            // starts on Play and the scroll view follows focus
-            // in all four directions from there.
-            .ignoresSafeArea()
-            .focusSection()
-            // Item 5: exactly ONE focus indicator. No
-            // .defaultFocus here — it competed with the manual
-            // initial-focus assignment in onAppear and could
-            // paint a second highlighted element. Initial focus
-            // is set once, manually, below; every button draws
-            // its single snowy-glass ring via
-            // SnowyGlassFocusButtonStyle and labels draw none.
+            // Shared tvOS margins, measured from the screen
+            // edge (the scroll view ignores the safe area
+            // below, so these are the true 90/60 insets and
+            // are not stacked on top of the system inset).
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.vertical, WamdaMetrics.verticalMargin)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        // Full-screen page over the full-screen backdrop;
+        // content carries the 90/60 margins itself. Focus
+        // starts on Play and the scroll view follows focus
+        // in all four directions from there.
+        .ignoresSafeArea()
+        .focusSection()
+        // Item 5: exactly ONE focus indicator. No
+        // .defaultFocus here — it competed with the manual
+        // initial-focus assignment in onAppear and could
+        // paint a second highlighted element. Initial focus
+        // is set once, manually, below; every button draws
+        // its single snowy-glass ring via
+        // SnowyGlassFocusButtonStyle and labels draw none.
+        // While the sources panel is open the page underneath
+        // leaves the focus path entirely, so directional
+        // presses can never land behind the panel.
+        .disabled(showSourcesPanel)
         .background { detailBackdrop }
-        // Menu/back pops exactly this page (never exits the app).
-        .onExitCommand { dismiss() }
+        .overlay {
+            if showSourcesPanel {
+                sourcesPanel
+                    .transition(.move(edge: .leading)
+                        .combined(with: .opacity))
+            }
+        }
+        // Menu/back closes the sources panel first (focus
+        // returns to the episode/action that opened it);
+        // with no panel it pops exactly this page (never
+        // exits the app).
+        .onExitCommand {
+            if showSourcesPanel {
+                closeSourcesPanel()
+            } else {
+                dismiss()
+            }
+        }
         .fullScreenCover(item: $playback) { request in
             PlayerView(request: request,
                        onNextEpisode: nextVideo == nil
@@ -914,13 +974,25 @@ struct DetailView: View {
         }
         .onChange(of: focusedAction) { _, action in
             // One focus owner at a time: returning to the action
-            // row clears any stale stream-list focus target.
-            if action != nil { focusedStreamID = nil }
+            // row clears any stale stream-list/episode target.
+            if action != nil {
+                focusedStreamID = nil
+                focusedEpisodeID = nil
+            }
         }
         .onChange(of: focusedStreamID) { _, streamID in
             // Symmetric: focus entering the stream list clears
-            // the action-row target (dual-cursor guard).
-            if streamID != nil { focusedAction = nil }
+            // the action-row/episode targets (dual-cursor guard).
+            if streamID != nil {
+                focusedAction = nil
+                focusedEpisodeID = nil
+            }
+        }
+        .onChange(of: focusedEpisodeID) { _, episodeID in
+            if episodeID != nil {
+                focusedAction = nil
+                focusedStreamID = nil
+            }
         }
         .onChange(of: store.settings) { _, _ in
             // Global filter/ranking/trailer changes apply to
@@ -945,6 +1017,7 @@ struct DetailView: View {
             speedTesting = false
             pendingAutoPlayNext = false
             pendingStreamFocus = false
+            showSourcesPanel = false
             pendingUncachedKey = nil
             debridStatus = nil
             subtitleRestoredKey = nil
@@ -973,6 +1046,7 @@ struct DetailView: View {
             playInFlight = false
             pendingAutoPlayNext = false
             pendingStreamFocus = false
+            showSourcesPanel = false
         }
         .onChange(of: playback) { _, newValue in
             if newValue != nil {
@@ -993,6 +1067,191 @@ struct DetailView: View {
         .task(id: "\(canonicalStreamType)|\(streamRequestID ?? "-")|\(streamsRetryToken)|\(store.activeProfileID)") {
             await loadStreams()
         }
+    }
+
+    // MARK: Sources panel (side overlay)
+
+    /// Open the sources panel for the active episode/movie.
+    /// Focus lands on the close button immediately (the page
+    /// underneath is disabled, so focus must have a home even
+    /// while streams load), then moves to the first stream in
+    /// displayed order as soon as one exists.
+    private func openSourcesPanel(
+        returnAction: DetailAction? = nil,
+        returnEpisodeID: String? = nil
+    ) {
+        sourcesReturnAction = returnAction
+        sourcesReturnEpisodeID = returnEpisodeID
+        stopTrailerPreview()
+        actionNote = nil
+        withAnimation(.easeOut(duration: 0.25)) {
+            showSourcesPanel = true
+        }
+        DispatchQueue.main.async {
+            if showSourcesPanel { sourcesCloseFocused = true }
+        }
+        // Streams still arriving: pending intent moves focus
+        // into the list when loadStreams finishes (cleared if
+        // the panel closes first, in closeSourcesPanel).
+        _ = focusStreamList(allowPending: isLoadingStreams)
+    }
+
+    /// Menu/back (or the close button): panel away, focus back
+    /// on the episode card / action that opened it.
+    private func closeSourcesPanel() {
+        guard showSourcesPanel else { return }
+        pendingStreamFocus = false
+        withAnimation(.easeOut(duration: 0.25)) {
+            showSourcesPanel = false
+        }
+        // Let the page re-enable (disabled while panel open)
+        // before handing focus back to it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard !showSourcesPanel, playback == nil else { return }
+            applySourcesReturnFocus()
+        }
+    }
+
+    private func applySourcesReturnFocus() {
+        if let episodeID = sourcesReturnEpisodeID,
+           videos.contains(where: { $0.id == episodeID }) {
+            focusedEpisodeID = episodeID
+        } else if let action = sourcesReturnAction {
+            focusedAction = action
+        } else {
+            focusedAction = .source
+        }
+    }
+
+    /// Playback starting from the panel: close it and park
+    /// focus on the return target underneath, so dismissing
+    /// the player lands back on the episode/action instead of
+    /// on a stream row that no longer exists.
+    private func closeSourcesPanelForPlayback() {
+        guard showSourcesPanel else { return }
+        pendingStreamFocus = false
+        showSourcesPanel = false
+        applySourcesReturnFocus()
+    }
+
+    /// Stremio-style side panel: physical-left column over a
+    /// dimmed detail page, same stream cards/filters as the
+    /// old under-title list, in filter/sort order.
+    private var sourcesPanel: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(store.tr("المصادر", "Sources"))
+                            .font(.system(size: 26,
+                                          weight: .semibold))
+                            .foregroundColor(
+                                Color.white.opacity(0.65))
+                        Text(meta.name)
+                            .font(.system(size: 40, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let activeVideo {
+                            let hideTitle = store.settings
+                                .hideSpoilers
+                                && !isEpisodeWatched(activeVideo)
+                            Text(episodeLabel(activeVideo)
+                                 + " • "
+                                 + (hideTitle
+                                    ? store.tr(
+                                        "حلقة لم تشاهدها بعد",
+                                        "Unwatched episode")
+                                    : activeVideo.displayTitle))
+                                .font(.system(size: 27,
+                                              weight: .medium))
+                                .foregroundColor(
+                                    Color.white.opacity(0.85))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        } else if let year = meta.displayYear,
+                                  !year.isEmpty {
+                            Text(year)
+                                .font(.system(size: 27,
+                                              weight: .medium))
+                                .foregroundColor(
+                                    Color.white.opacity(0.85))
+                                .lineLimit(1)
+                        }
+                        if !displayedStreams.isEmpty {
+                            Text(store.tr(
+                                "\(displayedStreams.count) مصدر",
+                                "\(displayedStreams.count) sources"))
+                                .font(.system(size: 24))
+                                .foregroundColor(
+                                    Color.white.opacity(0.6))
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        closeSourcesPanel()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 28,
+                                          weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 72, height: 72)
+                            .background(Circle().fill(
+                                Color.white.opacity(0.14)))
+                            .overlay(Circle().stroke(
+                                Color.white.opacity(0.22),
+                                lineWidth: 1))
+                    }
+                    .buttonStyle(SnowyGlassFocusButtonStyle(
+                        cornerRadius: 36, scale: 1.05))
+                    .focused($sourcesCloseFocused)
+                    .accessibilityLabel(store.tr(
+                        "إغلاق المصادر", "Close Sources"))
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        streamControls
+                        streamsSection
+                    }
+                    .padding(.vertical, 8)
+                    // Focus-scale headroom so the focused
+                    // card's ring is never clipped.
+                    .padding(.horizontal, 8)
+                }
+                .focusSection()
+            }
+            .padding(36)
+            .frame(width: 980)
+            .frame(maxHeight: .infinity)
+            .background(
+                LinearGradient(
+                    colors: [Color(red: 0.13, green: 0.15,
+                                   blue: 0.28).opacity(0.97),
+                             Color(red: 0.05, green: 0.06,
+                                   blue: 0.12).opacity(0.98)],
+                    startPoint: .top, endPoint: .bottom))
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 1)
+            }
+            .shadow(color: .black.opacity(0.6),
+                    radius: 40, x: 16)
+            .environment(\.layoutDirection,
+                         store.settings.language
+                            .layoutDirection)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.opacity(0.45))
+        // Panel pinned to the physical left in both languages
+        // (reference photo); its content follows the UI
+        // direction via the environment above.
+        .environment(\.layoutDirection, .leftToRight)
+        .focusSection()
+        // No onExitCommand here: the root handler branches on
+        // showSourcesPanel, and two handlers could both fire
+        // (close panel + pop page on one Menu press).
     }
 
     /// Detail artwork as a full-screen background (both layouts),
@@ -1058,11 +1317,11 @@ struct DetailView: View {
     // Both detailLayout settings use this layout now;
     // posterFirst only enlarges the floating poster.
 
-    private func header(_ proxy: ScrollViewProxy) -> some View {
-        // Reference poster is 320x480; the poster-first layout
-        // setting only enlarges it a step (360x540).
+    private var header: some View {
+        // Poster 360x540 (poster-first layout: 400x600) — the
+        // old 320 read small next to the backdrop/title.
         let posterWidth: CGFloat =
-            store.settings.detailLayout == .posterFirst ? 360 : 320
+            store.settings.detailLayout == .posterFirst ? 400 : 360
         // LTR HStack pins the poster to the physical left and the
         // text column to its right in both UI languages; the text
         // column itself follows the UI direction (Arabic aligns
@@ -1100,7 +1359,7 @@ struct DetailView: View {
             // (Rakan, 2026-12-22 — the frosted panel/frame
             // around the title + synopsis is removed; the
             // backdrop's right-side scrim keeps text readable).
-            titleBlock(proxy)
+            titleBlock
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .environment(\.layoutDirection,
                              store.settings.language
@@ -1178,17 +1437,15 @@ struct DetailView: View {
             ? nil : parts.joined(separator: "  •  ")
     }
 
-    private func titleBlock(_ proxy: ScrollViewProxy) -> some View {
+    private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(meta.name)
-                .font(.system(size: 64, weight: .bold,
-                              design: store.settings
-                                  .fontChoice.design))
-                .foregroundColor(.white)
-                .lineLimit(2)
-                .minimumScaleFactor(0.65)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 1320, alignment: .leading)
+            // Clearlogo (transparent title artwork from the
+            // meta `logo` field) like Stremio; plain title text
+            // while it loads, and as the fallback when there is
+            // no logo or it fails to load.
+            DetailClearLogoView(
+                logoURLString: meta.logo, title: meta.name,
+                fontDesign: store.settings.fontChoice.design)
 
             if !metaLine.isEmpty || metaLineRating != nil {
                 HStack(spacing: 18) {
@@ -1245,7 +1502,7 @@ struct DetailView: View {
 
             // Icon action row closes the header (play, trailer,
             // source, list, watched, like, dislike).
-            actions(proxy)
+            actions
         }
     }
 
@@ -1269,9 +1526,9 @@ struct DetailView: View {
                                     PosterImage(
                                         urlString: person.photoURL,
                                         title: "",
-                                        maxPixelSize: 300)
-                                        .frame(width: 96,
-                                               height: 96)
+                                        maxPixelSize: 340)
+                                        .frame(width: 112,
+                                               height: 112)
                                         .clipShape(Circle())
                                         .overlay(
                                             Circle().stroke(
@@ -1296,7 +1553,7 @@ struct DetailView: View {
                                         .minimumScaleFactor(0.8)
                                         .multilineTextAlignment(
                                             .center)
-                                        .frame(width: 140)
+                                        .frame(width: 156)
                                     if let role = person.role,
                                        !role.isEmpty {
                                         Text(person.isDirector
@@ -1311,7 +1568,7 @@ struct DetailView: View {
                                             .minimumScaleFactor(0.8)
                                             .multilineTextAlignment(
                                                 .center)
-                                            .frame(width: 140)
+                                            .frame(width: 156)
                                     }
                                 }
                                 .padding(10)
@@ -1365,31 +1622,23 @@ struct DetailView: View {
     /// instead. Every button is a real plain-style Button with
     /// the single snowy-glass focus ring, and the row is narrow enough
     /// to always fit on screen.
-    private func actions(_ proxy: ScrollViewProxy) -> some View {
+    private var actions: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 24) {
-                // تشغيل — one-click play of the «إعداداتي» match.
+                // تشغيل — movies: opens the sources panel (same
+                // as Source) so the link is chosen there, in
+                // filter order. Series: one-click play of the
+                // «إعداداتي» match for the active episode; with
+                // no auto-qualifying link it opens the panel
+                // instead of dead-ending.
                 Button {
-                    if let best = bestStream {
+                    if !isEpisodicTitle {
+                        openSourcesPanel(returnAction: .play)
+                    } else if let best = bestStream {
                         playStream(best.stream,
                                    addonName: best.addonName, addonID: best.addonID)
-                    } else if isLoadingStreams {
-                        actionNote = store.tr(
-                            "جارٍ جلب الروابط من إضافاتك… جرّب بعد لحظات، أو افتح «المصدر» لمتابعة الروابط أول ما توصل.",
-                            "Loading streams from your add-ons… try again in a moment, or open Source to watch them arrive.")
                     } else {
-                        withAnimation {
-                            proxy.scrollTo("streams", anchor: .top)
-                        }
-                        if !focusStreamList(allowPending: false) {
-                            actionNote = streamGroups.isEmpty
-                                ? store.tr(
-                                    "ما في رابط جاهز للتشغيل التلقائي حاليًا، ولا رابط قابل للتشغيل في قائمة المصادر.",
-                                    "No stream is ready for auto-play right now, and no playable stream is in the source list.")
-                                : store.tr(
-                                    "ما في رابط يطابق فلاترك الحالية (\(mySettingsFilterSummary)). غيّر الفلاتر في قائمة المصادر أو اختر رابطًا يدويًا.",
-                                    "No stream matches your current filters (\(mySettingsFilterSummary)). Change the filters in the source list or pick a stream manually.")
-                        }
+                        openSourcesPanel(returnAction: .play)
                     }
                 } label: {
                     DetailIconLabel(
@@ -1405,24 +1654,10 @@ struct DetailView: View {
 
                 trailerButton
 
-                // المصدر — icon-only; press scrolls AND moves
-                // focus into the stream list.
+                // المصدر — icon-only; opens the sources panel
+                // (loading/empty states live inside it now).
                 Button {
-                    withAnimation {
-                        proxy.scrollTo("streams", anchor: .top)
-                    }
-                    if isLoadingStreams && displayedStreams.isEmpty {
-                        actionNote = store.tr(
-                            "جارٍ جلب الروابط من إضافاتك… أول ما توصل بينتقل التركيز لقائمة المصادر.",
-                            "Loading streams from your add-ons… focus will move to the source list as soon as they arrive.")
-                    }
-                    if !focusStreamList(
-                        allowPending: isLoadingStreams),
-                       !isLoadingStreams {
-                        actionNote = store.tr(
-                            "ما في رابط قابل للتشغيل في قائمة المصادر حاليًا.",
-                            "No playable stream is in the source list right now.")
-                    }
+                    openSourcesPanel(returnAction: .source)
                 } label: {
                     DetailIconLabel(
                         symbol: "server.rack",
@@ -1623,14 +1858,19 @@ struct DetailView: View {
 
     /// The trailer plays IN-APP only, never by redirecting
     /// out (Rakan's rule: no YouTube app / link, ever).
-    /// Route order: (1) direct stream from this add-on's
-    /// meta, (2) direct stream from any other add-on
-    /// (TrailerService checks them before TMDB), both played
-    /// fullscreen in Wamda's own player. (3) If the sole
-    /// trailer anywhere is a YouTube id, it cannot play
-    /// in-app (tvOS has no WebKit/WKWebView embed, and
-    /// extracting the stream would break YouTube's terms),
-    /// so the page says so in Arabic and stays put.
+    /// Route order: (1) direct stream from this title's meta
+    /// trailerStreams, (2) direct stream from ANY other
+    /// add-on's meta (searched here, best quality wins —
+    /// TrailerService's first-playable pick could be a
+    /// YouTube watch URL masking a later add-on's direct
+    /// trailer), (3) TrailerService (cached add-on direct,
+    /// then TMDB), (4) a torrent-hash trailer resolved via
+    /// Debrid. All play fullscreen in Wamda's own player.
+    /// Only if every route ends at a YouTube id does the page
+    /// say so: tvOS has no WebKit/WKWebView embed, and
+    /// extracting the stream would break YouTube's terms, so
+    /// there is no lawful in-app route for a YouTube-only
+    /// trailer.
     private func scheduleTrailerPreview() {
         trailerFocusTask?.cancel()
         guard let delay = store.settings
@@ -1674,22 +1914,61 @@ struct DetailView: View {
                     trailerSearchTask = nil
                 }
             }
+            @MainActor func stillCurrent() -> Bool {
+                generation == trailerGeneration
+                    && profileID == store.activeProfileID
+                    && playback == nil
+            }
+            // (2) Every meta add-on's trailerStreams, direct
+            // only, best stated quality.
+            let searched = await searchTrailerStreamsAcrossAddons()
+            guard stillCurrent() else { return }
+            if let found = searched.direct {
+                actionNote = nil
+                presentTrailer(found)
+                return
+            }
+            // (3) TrailerService: cached add-on direct, then
+            // TMDB (YouTube keys only there).
             let info = await TrailerService
                 .trailer(for: preview, store: store)
-            guard generation == trailerGeneration,
-                  profileID == store.activeProfileID,
-                  playback == nil else { return }
+            guard stillCurrent() else { return }
             if let found = info?.directStream,
                Self.isDirectTrailer(found) {
                 actionNote = nil
                 presentTrailer(found)
-            } else if info?.youtubeID != nil
-                        || youtubeTrailerID != nil {
-                // YouTube-only: honest note, NO redirect out
-                // to the YouTube app or a watch link, ever.
+                return
+            }
+            // (4) Torrent-hash trailer via the user's Debrid,
+            // exactly like a stream row.
+            if let hashTrailer = debridTrailer ?? searched.debrid {
+                if let resolved = await debridResolved(
+                    hashTrailer,
+                    contextID: preview.id + "-trailer") {
+                    guard stillCurrent() else { return }
+                    actionNote = nil
+                    debridStatus = nil
+                    presentTrailer(resolved)
+                    return
+                }
+                guard stillCurrent() else { return }
+                // debridResolved already explained (no provider /
+                // no key / uncached confirm) — surface that
+                // instead of the YouTube note: it is actionable.
+                if let debridStatus {
+                    actionNote = debridStatus
+                    return
+                }
+            }
+            if info?.youtubeID != nil
+                || searched.youtubeID != nil
+                || youtubeTrailerID != nil {
+                // YouTube-only after searching every add-on:
+                // honest note, NO redirect out to the YouTube
+                // app or a watch link, ever.
                 actionNote = store.tr(
-                    "هذا الإعلان متوفر على يوتيوب فقط، ولا يمكن تشغيله داخل التطبيق.",
-                    "This trailer is only available on YouTube and cannot play inside the app.")
+                    "بحثنا عند إضافاتك وما لقينا إعلانًا مباشرًا؛ المتوفر على يوتيوب فقط، ولا يمكن تشغيله داخل التطبيق (tvOS ما فيه مشغّل يوتيوب مضمّن، واستخراج رابطه يخالف شروط يوتيوب).",
+                    "We searched your add-ons and found no direct trailer; it is only on YouTube and cannot play inside the app (tvOS has no embedded YouTube player, and extracting its stream would break YouTube's terms).")
             } else {
                 actionNote = store.tr(
                     "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB.",
@@ -1698,9 +1977,62 @@ struct DetailView: View {
         }
     }
 
+    /// Fan out over the enabled meta add-ons (bounded, in
+    /// parallel) collecting every trailerStreams entry:
+    /// best-quality DIRECT trailer, else a Debrid-resolvable
+    /// one, else proof a YouTube-only trailer exists. Tries
+    /// the catalog id and the IMDb id, whichever each add-on
+    /// declares it answers for.
+    @MainActor
+    private func searchTrailerStreamsAcrossAddons() async
+        -> (direct: AddonStream?, debrid: AddonStream?,
+            youtubeID: String?)
+    {
+        let client = store.addonClient
+        let ids = [preview.id, detail?.resolvedIMDbID
+                   ?? preview.resolvedIMDbID]
+            .compactMap { $0 }
+        var candidates: [(addon: InstalledAddon, id: String)] = []
+        for addon in store.enabledAddons {
+            guard let resource = addon.manifest
+                .resource(named: "meta") else { continue }
+            if let id = ids.first(where: {
+                resource.matches(type: preview.type, id: $0)
+            }) {
+                candidates.append((addon, id))
+            }
+        }
+        candidates = Array(candidates.prefix(8))
+        let type = preview.type
+        let collected: [AddonStream] = await withTaskGroup(
+            of: [AddonStream].self
+        ) { group in
+            for candidate in candidates {
+                group.addTask {
+                    let detail = try? await client.meta(
+                        addon: candidate.addon, type: type,
+                        id: candidate.id)
+                    return detail?.trailerStreams ?? []
+                }
+            }
+            var all: [AddonStream] = []
+            for await streams in group { all += streams }
+            return all
+        }
+        let all = (detail?.trailerStreams ?? []) + collected
+        let direct = all.filter(Self.isDirectTrailer).max {
+            StreamParser.parse($0).qualityRank
+                < StreamParser.parse($1).qualityRank
+        }
+        return (direct,
+                all.first { $0.isDebridResolvable },
+                all.first { $0.ytId != nil }?.ytId)
+    }
+
     private func presentTrailer(_ stream: AddonStream) {
         guard playback == nil else { return }
         stopTrailerPreview()
+        closeSourcesPanelForPlayback()
         playback = PlaybackRequest(
             stream: stream,
             title: meta.name + store.tr(" — الإعلان",
@@ -1745,7 +2077,7 @@ struct DetailView: View {
         videos.filter { ($0.season ?? 1) == activeSeason }
     }
 
-    private func episodesSection(_ proxy: ScrollViewProxy) -> some View {
+    private var episodesSection: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text(store.tr("الحلقات", "Episodes"))
                 .font(.system(size: 38, weight: .bold))
@@ -1800,7 +2132,7 @@ struct DetailView: View {
                            spacing: WamdaMetrics.itemSpacing) {
                     ForEach(seasonVideos) { video in
                         episodeCard(
-                            video, proxy: proxy,
+                            video,
                             finale: finaleByVideoID[video.id])
                     }
                 }
@@ -1851,42 +2183,22 @@ struct DetailView: View {
     }
 
     private func episodeCard(_ video: MetaVideo,
-                             proxy: ScrollViewProxy,
                              finale: String? = nil) -> some View {
         let watched = isEpisodeWatched(video)
         let hideDetails = store.settings.hideSpoilers && !watched
         let progress = episodeProgress(video)
         let isSelected = video.id == activeVideoID
         return Button {
-            // Press = play (Rakan: episode press must work):
-            // already-active episode with streams ready plays its
-            // best stream now; a different episode is selected and
-            // its best stream auto-plays when loading finishes
-            // (pendingAutoPlayNext in loadStreams). If no stream
-            // qualifies, focus lands in the source list instead.
-            // Long-press (context menu) = choose source manually.
-            if video.id == activeVideoID, !isLoadingStreams,
-               let best = bestStream {
-                playStream(best.stream, addonName: best.addonName, addonID: best.addonID)
-            } else if video.id == activeVideoID,
-                      !isLoadingStreams {
-                // Same episode, load already finished, nothing
-                // auto-qualified: a pending flag here would
-                // leak into the NEXT episode's load (no load
-                // runs for this press). Land in the source list.
-                if !focusStreamList(allowPending: false) {
-                    actionNote = store.tr(
-                        "ما في رابط يطابق فلاترك الحالية لهذه الحلقة. غيّر الفلاتر في قائمة المصادر أو اختر رابطًا يدويًا.",
-                        "No stream matches your current filters for this episode. Change the filters in the source list or pick a stream manually.")
-                }
-            } else {
-                selectEpisode(video)
-                // After selectEpisode (it clears stale intents).
-                // Same episode but streams still loading: the
-                // .task(id:) will not re-run, loadStreams already
-                // in flight picks the flag up on completion.
-                pendingAutoPlayNext = true
-            }
+            // Press = sources panel for this episode
+            // (Stremio-style): select it (streams reload if it
+            // changed; the previous episode's are cleared in
+            // selectEpisode) and open the panel over the page.
+            // Menu closes it and focus returns to this card.
+            // Auto-play-next from the player is a separate path
+            // (moveToEpisode) and is cancelled by this press.
+            selectEpisode(video)
+            pendingAutoPlayNext = false
+            openSourcesPanel(returnEpisodeID: video.id)
         } label: {
             DetailFocusRing(palette: store.palette,
                             cornerRadius: 18, maxScale: 1.04) {
@@ -2014,25 +2326,13 @@ struct DetailView: View {
             }
         }
         .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 18, scale: 1.04))
+        .focused($focusedEpisodeID, equals: video.id)
         .contextMenu {
             Button {
-                // Manual source choice for this episode: select
-                // it, scroll to the list, move focus into it
-                // (after its streams load, if needed).
-                let episodeChanged = video.id != activeVideoID
+                // Same as pressing the episode: sources panel.
                 selectEpisode(video)
                 pendingAutoPlayNext = false
-                withAnimation {
-                    proxy.scrollTo("streams", anchor: .top)
-                }
-                if episodeChanged {
-                    // Rows on screen are the previous episode's;
-                    // focus after this episode's streams load.
-                    pendingStreamFocus = true
-                } else {
-                    focusStreamList(
-                        allowPending: isLoadingStreams)
-                }
+                openSourcesPanel(returnEpisodeID: video.id)
             } label: {
                 Label(store.tr("اختيار المصدر", "Choose Source"),
                       systemImage: "server.rack")
@@ -2169,12 +2469,9 @@ struct DetailView: View {
                                     PosterImage(
                                         urlString: person.photoURL,
                                         title: "",
-                                        maxPixelSize: 520)
-                                        .frame(
-                                            width: WamdaMetrics
-                                                .castCardWidth,
-                                            height: WamdaMetrics
-                                                .castCardHeight)
+                                        maxPixelSize: 560)
+                                        .frame(width: 240,
+                                               height: 360)
                                         .cornerRadius(18)
                                     Text(person.name)
                                         .font(.system(size: 26,
@@ -2198,8 +2495,7 @@ struct DetailView: View {
                                             .multilineTextAlignment(.center)
                                     }
                                 }
-                                .frame(width: WamdaMetrics
-                                    .castCardWidth)
+                                .frame(width: 240)
                                 .padding(6)
                                 }
                             }
@@ -2350,7 +2646,9 @@ struct DetailView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
-                HStack(spacing: 24) {
+                // Stacked, not a row: three 360-wide pills do
+                // not fit the panel side by side.
+                VStack(alignment: .leading, spacing: 16) {
                     Button {
                         showComparison = true
                     } label: {
@@ -2390,26 +2688,19 @@ struct DetailView: View {
                         .font(.system(size: 27))
                         .foregroundColor(store.palette.secondaryText)
                 } else {
-                    // Origin-style: streams grouped under their add-on,
-                    // ranked inside each group by the chosen sort.
-                    ForEach(streamGroups.indices, id: \.self) { groupIndex in
-                        let group = streamGroups[groupIndex]
-                        // Group by add-on identity (manifest URL),
-                        // not name: same-named add-ons (two
-                        // configs of one service) each keep their
-                        // own group instead of merging/duplicating.
-                        let groupStreams = displayed.filter {
-                            $0.addonID == group.addon.id
-                        }
-                        if !groupStreams.isEmpty {
-                        // Lazy: hundreds of stream cards in a
-                        // plain VStack all laid out up front.
-                        LazyVStack(alignment: .leading,
-                                   spacing: 18) {
-                            ForEach(groupStreams) { ranked in
-                                streamRow(ranked)
-                            }
-                        }
+                    // ONE flat list in displayed order.
+                    // `displayedStreams` is already chip-filtered
+                    // and sorted by StreamRanker.sorted(sortOrder)
+                    // (إعداداتي/الجودة/الحجم/حسب الإضافة). The old
+                    // per-add-on grouping here re-imposed add-on
+                    // arrival order on top of that sort, so any
+                    // order except «حسب الإضافة» was silently
+                    // ignored in the list.
+                    // Lazy: hundreds of stream cards in a plain
+                    // VStack all laid out up front.
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        ForEach(displayed) { ranked in
+                            streamRow(ranked)
                         }
                     }
                 }
@@ -2625,8 +2916,8 @@ struct DetailView: View {
                            addonName: matched.addonName, addonID: matched.addonID)
             } else {
                 mySettingsNote = store.tr(
-                    "ما في رابط يطابق إعداداتك والفلاتر المختارة تحت (\(mySettingsFilterSummary)). غيّر الفلاتر تحت أو عدّلها من الإعدادات، أو اختر رابطًا يدويًا من القائمة.",
-                    "No stream matches your settings and the filters chosen below (\(mySettingsFilterSummary)). Change the filters below or in Settings, or pick a stream manually.")
+                    "ما في رابط يطابق إعداداتك والفلاتر المختارة في اللوحة (\(mySettingsFilterSummary)). غيّر الفلاتر أعلى اللوحة أو عدّلها من الإعدادات، أو اختر رابطًا يدويًا من القائمة.",
+                    "No stream matches your settings and the filters chosen in the panel (\(mySettingsFilterSummary)). Change the filters at the top of the panel or in Settings, or pick a stream manually.")
             }
         } label: {
             HStack(spacing: 24) {
@@ -2796,14 +3087,17 @@ struct DetailView: View {
     private func filterRow<Content: View>(
         title: String,
         @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 18) {
+        // Title above its chips: title + four chips in one row
+        // overflowed the sources panel's width.
+        VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 27, weight: .bold))
+                .font(.system(size: 25, weight: .bold))
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(1)
-                .frame(width: 230, alignment: .leading)
-            content()
-            Spacer(minLength: 0)
+            HStack(spacing: 14) {
+                content()
+                Spacer(minLength: 0)
+            }
         }
         .focusSection()
     }
@@ -3012,6 +3306,7 @@ struct DetailView: View {
                     preferredSubtitle: preferredSubtitle)
                 if opened, stillCurrent() {
                     rememberAfterSuccess()
+                    closeSourcesPanelForPlayback()
                 }
                 // Infuse is external: release the guard either
                 // way so returning to Wamda can play again.
@@ -3045,6 +3340,7 @@ struct DetailView: View {
                     ? (fraction ?? 0)
                         * Double(runtimeMinutes ?? 0) * 60
                     : 0
+                closeSourcesPanelForPlayback()
                 playback = PlaybackRequest(
                     stream: ready,
                     title: title,
@@ -3687,6 +3983,7 @@ struct DetailView: View {
                         try? await Task.sleep(for: .seconds(2))
                         guard stillCurrent(requestedID),
                               pendingAutoPlayNext,
+                              !showSourcesPanel,
                               let best = bestStream else { return }
                         pendingAutoPlayNext = false
                         playStream(best.stream,
@@ -3717,14 +4014,16 @@ struct DetailView: View {
         if shouldAutoPlay {
             if let best = bestStream {
                 playStream(best.stream, addonName: best.addonName, addonID: best.addonID)
-            } else {
-                // Nothing auto-qualifies: land focus in the
-                // source list so the episode press still ends
-                // somewhere useful. No target = focus stays on
-                // the episode card (predictable, no trap).
-                focusStreamList(allowPending: false)
+            } else if playback == nil {
+                // Nothing auto-qualifies (تخطي النهاية / next
+                // episode): open the sources panel for manual
+                // choice instead of a dead end on the page.
+                openSourcesPanel(returnEpisodeID: activeVideoID)
             }
-        } else if shouldFocusStreams {
+        } else if shouldFocusStreams, showSourcesPanel {
+            // Panel may have been closed while loading; its
+            // close already cleared the intent, this is the
+            // belt-and-braces check.
             focusStreamList(allowPending: false)
         }
     }
@@ -3965,4 +4264,95 @@ final class TrailerPreviewUIView: UIView {
 @MainActor
 private final class SyncFlag {
     var done = false
+}
+
+/// Transparent clearlogo title artwork (meta `logo`), sized
+/// like Stremio's: wide but height-capped so a tall/square
+/// logo cannot break the header, aligned to the text column's
+/// leading edge (physical right in Arabic). The plain title
+/// text shows while it loads and stays as the fallback when
+/// there is no logo URL or the load fails — PosterImage could
+/// not express that (its failure state is a placeholder box).
+struct DetailClearLogoView: View {
+    let logoURLString: String?
+    let title: String
+    let fontDesign: Font.Design
+
+    @State private var image: UIImage?
+    @State private var loadedURL: String?
+    @State private var failedURL: String?
+
+    private var logoURL: String? {
+        guard let logoURLString,
+              let url = URL(string: logoURLString
+                  .trimmingCharacters(in: .whitespaces)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else { return nil }
+        // Largest sensible variant (TMDB w1280 via
+        // ArtworkURL; metahub's /logo/<size>/ segment is not
+        // one ArtworkURL rewrites, so bump it here). Decode
+        // is capped below regardless.
+        var candidate = logoURLString
+        if url.host?.lowercased().contains("metahub.space")
+            == true {
+            candidate = candidate
+                .replacingOccurrences(of: "/logo/small/",
+                                      with: "/logo/large/")
+                .replacingOccurrences(of: "/logo/medium/",
+                                      with: "/logo/large/")
+        }
+        return ArtworkURL.upgraded(
+            candidate, quality: .high, kind: .backdrop)
+            ?? candidate
+    }
+
+    var body: some View {
+        Group {
+            if let logoURL, let image, loadedURL == logoURL {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 820, maxHeight: 190,
+                           alignment: .leading)
+                    .shadow(color: .black.opacity(0.55),
+                            radius: 14, y: 4)
+                    .accessibilityLabel(title)
+            } else {
+                Text(title)
+                    .font(.system(size: 64, weight: .bold,
+                                  design: fontDesign))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.65)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1320, alignment: .leading)
+            }
+        }
+        .task(id: logoURL) {
+            guard let logoURL, failedURL != logoURL else {
+                return
+            }
+            if let cached = ArtworkImageCache.shared
+                .cachedImage(urlString: logoURL,
+                             maxPixelSize: 1600) {
+                image = cached
+                loadedURL = logoURL
+                return
+            }
+            let loaded = await ArtworkImageCache.shared
+                .image(urlString: logoURL, maxPixelSize: 1600)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                image = loaded
+                loadedURL = logoURL
+            } else {
+                // Keep the text title; do not retry this URL
+                // on every render (the cache negative-caches
+                // it for a few minutes anyway).
+                failedURL = logoURL
+                if loadedURL == logoURL { image = nil }
+            }
+        }
+    }
 }

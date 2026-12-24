@@ -59,7 +59,7 @@ enum WamdaTypography {
 /// of per-view magic numbers drifting apart. Content sits
 /// 90pt from each side (plus any overlay-sidebar clearance the
 /// caller adds) and 60pt top/bottom; the standard portrait
-/// poster is 260x390; a focused poster never morphs or
+/// poster is 320x480; a focused poster never morphs or
 /// crops (item 3) — it only scales with a glass border.
 /// Body text never goes below 27,
 /// captions never below 23, chips/buttons are at least 56 tall.
@@ -73,16 +73,16 @@ enum WamdaMetrics {
     static let bodySize: CGFloat = 27
     static let captionSize: CGFloat = 23
 
-    /// Portrait poster width per size setting (standard 260).
-    /// Normalised here because PosterSize.width (180/240/320)
-    /// made standard rows read small on a 1080p TV.
+    /// Portrait poster width per size setting (standard 320,
+    /// round 8 — was 220/260/300 and read small on a 1080p TV).
+    /// Mirrors PosterSize.width so every surface agrees.
+    /// Standard 320x480: five posters + spacing fit the 1920pt
+    /// row inside the 90pt side margins; large 380 shows four.
+    /// Height derives from posterShape.aspectRatio, so the
+    /// 2:3 portrait (and 16:9 landscape) ratio is preserved.
     static func portraitWidth(
         _ settings: CustomizationSettings) -> CGFloat {
-        switch settings.posterSize {
-        case .compact: return 220
-        case .standard: return 260
-        case .large: return 300
-        }
+        settings.posterSize.width
     }
 
     /// Card width in rows AND grids (one geometry everywhere).
@@ -113,7 +113,7 @@ enum WamdaMetrics {
 
     /// Cast/person card: one size everywhere (detail cast row,
     /// person header), portrait 2:3 like posters.
-    static let castCardWidth: CGFloat = 220
+    static let castCardWidth: CGFloat = 260
     static var castCardHeight: CGFloat { castCardWidth * 1.5 }
 }
 
@@ -743,6 +743,21 @@ struct PosterCard: View {
     let meta: MetaPreview
     /// True in poster rows: widen to landscape while focused.
     var morphsOnFocus: Bool = false
+    /// Muted trailer preview state (round 8). Root cause of
+    /// "enabled in Settings but never plays on a poster":
+    /// the dwell timer existed ONLY on the Home/Discover
+    /// hero banner — PosterCard itself had no focus timer,
+    /// no trailer lookup, and no player, so resting on any
+    /// poster in a row/grid did nothing. The card now owns
+    /// the same contract as the banner: focus rests for
+    /// `trailerPreviewDelay` (off/1/3/5 s), then a DIRECT
+    /// trailer (add-on meta trailerStreams) plays muted
+    /// inside the poster rect; moving focus cancels both
+    /// the timer and playback. YouTube-only trailers never
+    /// preview (no extraction) — most TMDB trailers are
+    /// YouTube keys, so those titles honestly stay posters.
+    @State private var previewTrailer: AddonStream?
+    @State private var previewTask: Task<Void, Never>?
 
     private var showPosterTitle: Bool {
         store.settings.showPosterTitle
@@ -805,6 +820,44 @@ struct PosterCard: View {
                     contentMode: .fit
                 )
                 .frame(width: currentWidth, height: height)
+                // Trailer preview fills the same poster rect
+                // (geometry/focus ring unchanged); the outer
+                // clipShape rounds its corners with the card.
+                if isFocused, let trailer = previewTrailer,
+                   let url = trailer.url
+                    .flatMap(URL.init(string:)) {
+                    TrailerPreviewView(
+                        url: url,
+                        headers: trailer.requestHeaders)
+                        .frame(width: currentWidth,
+                               height: height)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    VStack {
+                        Spacer(minLength: 0)
+                        HStack {
+                            Label(
+                                store.tr("إعلان", "Trailer"),
+                                systemImage: "speaker.slash.fill")
+                                .font(WamdaTypography.font(
+                                    store.settings,
+                                    size: WamdaMetrics.captionSize,
+                                    weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(Color.black
+                                    .opacity(0.65))
+                                .cornerRadius(10)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .padding(12)
+                    .frame(width: currentWidth,
+                           height: height)
+                    .allowsHitTesting(false)
+                }
             }
             // Black behind the aspect-fit poster so any
             // letterbox sliver reads as part of the card.
@@ -887,10 +940,17 @@ struct PosterCard: View {
                 }
             }
             Button {
+                // Carry background/overview/genres too: the
+                // stored item is قائمتي's only metadata until
+                // TMDB enrichment, and dropping them here
+                // left list items story-less (round 8).
                 store.toggleMyList(MediaCollection.Item(
                     metaID: meta.id, type: meta.type, name: meta.name,
                     poster: meta.poster, year: meta.year?.value,
                     rating: meta.imdbRating?.value,
+                    background: meta.background,
+                    overview: meta.description,
+                    genres: meta.genres,
                     imdbID: meta.resolvedIMDbID))
             } label: {
                 Label(
@@ -900,6 +960,76 @@ struct PosterCard: View {
                         : store.tr("أضف لقائمتي", "Add to My List"),
                     systemImage: store.isInMyList(metaID: meta.id)
                         ? "bookmark.slash" : "bookmark")
+            }
+        }
+        // Trailer preview dwell: focus landing starts the
+        // timer, focus leaving (or the card disappearing /
+        // being reused for another title) cancels it and
+        // stops playback immediately.
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                scheduleTrailerPreview()
+            } else {
+                stopTrailerPreview()
+            }
+        }
+        .onChange(of: meta.typeScopedID) { _, _ in
+            stopTrailerPreview()
+            if isFocused { scheduleTrailerPreview() }
+        }
+        .onChange(of: store.settings.trailerPreviewDelay) {
+            _, _ in
+            stopTrailerPreview()
+            if isFocused { scheduleTrailerPreview() }
+        }
+        .onDisappear { stopTrailerPreview() }
+    }
+
+    /// Wait the configured delay with focus resting on this
+    /// exact poster, then play its direct trailer muted.
+    /// The lookup starts after a short rest (fast remote
+    /// sweeps across a row must not fan out meta fetches
+    /// for every poster passed) and runs during the
+    /// remaining wait, so playback begins at the delay.
+    private func scheduleTrailerPreview() {
+        previewTask?.cancel()
+        previewTrailer = nil
+        guard let delay = store.settings
+            .trailerPreviewDelay.seconds else { return }
+        let target = meta
+        previewTask = Task { @MainActor in
+            let rest = min(0.6, delay)
+            try? await Task.sleep(
+                nanoseconds: UInt64(rest * 1_000_000_000))
+            guard !Task.isCancelled, isFocused,
+                  meta.typeScopedID == target.typeScopedID
+            else { return }
+            async let fetched = DiscoveryService.directTrailer(
+                for: target, store: store)
+            if delay > rest {
+                try? await Task.sleep(nanoseconds: UInt64(
+                    (delay - rest) * 1_000_000_000))
+            }
+            guard !Task.isCancelled, isFocused,
+                  meta.typeScopedID == target.typeScopedID,
+                  let trailer = await fetched,
+                  DiscoveryService.isDirectTrailer(trailer)
+            else { return }
+            guard !Task.isCancelled, isFocused,
+                  meta.typeScopedID == target.typeScopedID
+            else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                previewTrailer = trailer
+            }
+        }
+    }
+
+    private func stopTrailerPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        if previewTrailer != nil {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                previewTrailer = nil
             }
         }
     }

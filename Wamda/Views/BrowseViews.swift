@@ -725,6 +725,13 @@ struct LibraryView: View {
     /// for the whole library.
     @State private var cachedItems: [MetaPreview] = []
     @State private var cachedCollections: [CollectionRow] = []
+    /// Source items behind the cached rows, for TMDB
+    /// localization (round 8). Stored names are frozen at
+    /// add time (Trakt = English, no poster); rows render
+    /// stored values first, then enriched Arabic ones.
+    @State private var sourceItems: [MediaCollection.Item] = []
+    @State private var sourceCollections:
+        [(id: String, items: [MediaCollection.Item])] = []
 
     private struct CollectionRow: Identifiable {
         var id: String
@@ -732,33 +739,102 @@ struct LibraryView: View {
         var items: [MetaPreview]
     }
 
+    /// Keep an already-enriched preview when a refresh
+    /// rebuilds the same title from stored data (returning
+    /// from detail must not flash back to English).
+    private func preservingEnriched(
+        _ fresh: [MetaPreview],
+        over cached: [MetaPreview]) -> [MetaPreview] {
+        let byID = Dictionary(
+            cached.map { ($0.typeScopedID, $0) },
+            uniquingKeysWith: { first, _ in first })
+        return fresh.map { byID[$0.typeScopedID] ?? $0 }
+    }
+
     private func refreshLibrary() {
-        cachedItems = store.kidsFiltered(store.myListItems.map {
-            MetaPreview(id: $0.metaID, type: $0.type,
-                        name: $0.name, poster: $0.poster,
-                        background: $0.background,
-                        imdbID: $0.imdbID)
-        }).deduplicatedByTypeScopedID(limit: 200)
+        sourceItems = store.myListItems
+        cachedItems = preservingEnriched(
+            store.kidsFiltered(sourceItems.map {
+                DiscoveryService.storedPreview(for: $0)
+            }).deduplicatedByTypeScopedID(limit: 200),
+            over: cachedItems)
         // Empty collections (and duplicate collection ids)
         // rendered title-only rows with nothing focusable;
         // a library of only empty collections stranded focus.
         var seen = Set<String>()
+        let previous = Dictionary(
+            cachedCollections.map { ($0.id, $0.items) },
+            uniquingKeysWith: { first, _ in first })
+        sourceCollections = []
         cachedCollections = store.activeProfile.collections
             .compactMap { collection -> CollectionRow? in
                 guard seen.insert(collection.id).inserted
                 else { return nil }
-                let items = store.kidsFiltered(
-                    collection.items.map {
-                        MetaPreview(id: $0.metaID, type: $0.type,
-                                    name: $0.name,
-                                    poster: $0.poster,
-                                    background: $0.background,
-                        imdbID: $0.imdbID)
-                    }).deduplicatedByTypeScopedID(limit: 200)
-                return items.isEmpty ? nil : CollectionRow(
+                let items = preservingEnriched(
+                    store.kidsFiltered(
+                        collection.items.map {
+                            DiscoveryService.storedPreview(
+                                for: $0)
+                        }).deduplicatedByTypeScopedID(
+                            limit: 200),
+                    over: previous[collection.id] ?? [])
+                guard !items.isEmpty else { return nil }
+                sourceCollections.append(
+                    (collection.id, collection.items))
+                return CollectionRow(
                     id: collection.id, name: collection.name,
                     items: items)
             }
+    }
+
+    /// Re-runs when the list, profile, or UI language
+    /// changes; ids are unchanged by enrichment, so focus
+    /// and scroll position survive the swap.
+    private var localizationSignature: String {
+        var hasher = Hasher()
+        hasher.combine(store.activeProfileID)
+        hasher.combine(store.settings.language.rawValue)
+        for item in sourceItems {
+            hasher.combine(item.type)
+            hasher.combine(item.metaID)
+        }
+        for collection in sourceCollections {
+            hasher.combine(collection.id)
+            for item in collection.items {
+                hasher.combine(item.type)
+                hasher.combine(item.metaID)
+            }
+        }
+        return String(hasher.finalize())
+    }
+
+    private func localizeLibrary() async {
+        let language = store.settings.language
+        let profileID = store.activeProfileID
+        let main = await DiscoveryService.localizedPreviews(
+            for: sourceItems, language: language)
+        guard !Task.isCancelled,
+              profileID == store.activeProfileID,
+              language == store.settings.language else { return }
+        cachedItems = store.kidsFiltered(main)
+            .deduplicatedByTypeScopedID(limit: 200)
+        store.backfillListMetadata(from: main)
+        for (id, items) in sourceCollections {
+            let enriched = await DiscoveryService
+                .localizedPreviews(for: items,
+                                   language: language)
+            guard !Task.isCancelled,
+                  profileID == store.activeProfileID,
+                  language == store.settings.language
+            else { return }
+            if let index = cachedCollections.firstIndex(
+                where: { $0.id == id }) {
+                cachedCollections[index].items =
+                    store.kidsFiltered(enriched)
+                        .deduplicatedByTypeScopedID(limit: 200)
+            }
+            store.backfillListMetadata(from: enriched)
+        }
     }
 
     var body: some View {
@@ -859,6 +935,12 @@ struct LibraryView: View {
         }
         .onChange(of: store.activeProfile.collections.count) {
             _, _ in refreshLibrary()
+        }
+        .onChange(of: store.settings.language) {
+            _, _ in refreshLibrary()
+        }
+        .task(id: localizationSignature) {
+            await localizeLibrary()
         }
     }
 }
@@ -1969,16 +2051,27 @@ struct MyListView: View {
     /// Cached: sorting/mapping/filtering the whole list on
     /// every body pass made focus moves pay for it.
     @State private var items: [MetaPreview] = []
+    /// Sorted source items behind `items`, for TMDB
+    /// localization (round 8: stored names are frozen at
+    /// add time — Trakt items English/poster-less — and
+    /// were rendered verbatim, so قائمتي stayed English
+    /// despite the TMDB key; enrichment below fixes the
+    /// display without rewriting stored user data).
+    @State private var sourceItems: [MediaCollection.Item] = []
 
     private func refreshItems() {
         var list = store.myListItems
         list.sort { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
+        sourceItems = list
+        // Keep already-enriched previews across a refresh
+        // (returning from detail must not flash English).
+        let enriched = Dictionary(
+            items.map { ($0.typeScopedID, $0) },
+            uniquingKeysWith: { first, _ in first })
         items = store.kidsFiltered(list.map {
-            MetaPreview(id: $0.metaID, type: $0.type, name: $0.name,
-                        poster: $0.poster,
-                        background: $0.background,
-                        imdbID: $0.imdbID)
+            DiscoveryService.storedPreview(for: $0)
         }).deduplicatedByTypeScopedID(limit: 300)
+            .map { enriched[$0.typeScopedID] ?? $0 }
         // Focused poster removed (context menu / detail):
         // land on the first remaining poster, not nil.
         if let focusedItemID,
@@ -2079,6 +2172,40 @@ struct MyListView: View {
         .onChange(of: store.activeProfile.watchlist.count) {
             _, _ in refreshItems()
         }
+        .onChange(of: store.settings.language) {
+            _, _ in refreshItems()
+        }
+        .task(id: localizationSignature) {
+            await localizeItems()
+        }
+    }
+
+    /// Re-runs when the list, profile, or UI language
+    /// changes; enrichment keeps ids/order, so focus and
+    /// scroll position survive the swap.
+    private var localizationSignature: String {
+        var hasher = Hasher()
+        hasher.combine(store.activeProfileID)
+        hasher.combine(store.settings.language.rawValue)
+        for item in sourceItems {
+            hasher.combine(item.type)
+            hasher.combine(item.metaID)
+        }
+        return String(hasher.finalize())
+    }
+
+    private func localizeItems() async {
+        let language = store.settings.language
+        let profileID = store.activeProfileID
+        let enriched = await DiscoveryService
+            .localizedPreviews(for: sourceItems,
+                               language: language)
+        guard !Task.isCancelled,
+              profileID == store.activeProfileID,
+              language == store.settings.language else { return }
+        items = store.kidsFiltered(enriched)
+            .deduplicatedByTypeScopedID(limit: 300)
+        store.backfillListMetadata(from: enriched)
     }
 }
 

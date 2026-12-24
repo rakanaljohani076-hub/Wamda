@@ -80,6 +80,11 @@ struct HomeView: View {
     @Environment(\.wamdaLeadingChromeInset)
     private var leadingChromeInset
     @State private var rowItems: [String: [MetaPreview]] = [:]
+    /// TMDB-localized previews for My List / collection rows,
+    /// keyed type|metaID. Stored list items are frozen in the
+    /// language they were added in (Trakt arrives English), so
+    /// Home rows enrich them like the My List screen does.
+    @State private var localizedListPreviews: [String: MetaPreview] = [:]
     @State private var isLoadingCatalogs = false
     @State private var catalogsLoadedOnce = false
     @State private var loadError: String?
@@ -219,39 +224,96 @@ struct HomeView: View {
         cachedContinueProgress
     }
 
-    /// Rebuild the Continue Watching cache from local rows.
-    /// Called when local rows/curated rows refresh — never
-    /// from body.
+    /// Rebuild the Continue Watching cache DIRECTLY from
+    /// the active profile, gated only by the row's settings
+    /// config. It used to require the config to survive
+    /// `visibleRows` AND `rowItems[config.id]` to already be
+    /// populated by loadLocalRows: any cache-ordering slip
+    /// (curated refresh before the local load, a prune in
+    /// loadCatalogRows, a settings toggle while Home stayed
+    /// alive) left cachedContinueRow nil with nothing left
+    /// to re-trigger it, so an enabled row with real
+    /// progress simply never appeared under the banner.
+    /// The FIRST continue config in settings decides
+    /// hidden/visible — the same copy Settings shows and
+    /// toggles (uniqueHomeRows + firstIndex), so duplicate
+    /// saved configs cannot resurrect a hidden row. No
+    /// config at all (old install) means the built-in
+    /// default: visible.
     private func refreshContinueCache() {
-        guard let config = visibleRows.first(
-                where: { $0.kind == .continueWatching }),
-              let rawItems = rowItems[config.id],
-              !rawItems.isEmpty else {
+        let config = store.settings.homeRows.first {
+            $0.kind == .continueWatching
+        }
+        guard config?.isHidden != true else {
             cachedContinueRow = nil
             cachedContinueProgress = [:]
             return
         }
-        let items = rawItems.deduplicatedByTypeScopedID()
-        cachedContinueRow = DisplayRow(
-            id: config.id,
-            title: store.tr("أكمل المشاهدة",
-                            "Continue Watching"),
-            items: items)
+        let profile = store.activeProfile
+        var seen = Set<String>()
+        var items: [MetaPreview] = []
         var progress: [String: Double] = [:]
-        for item in store.activeProfile.continueItems
+        // Wamda + Trakt/Infuse progress, newest first.
+        for item in profile.continueItems
+            .sorted(by: { $0.updatedAt > $1.updatedAt })
         where item.progress > 0 && item.progress < 0.95 {
             let key = item.type.lowercased()
                 + "|" + item.metaID
+            guard seen.insert(key).inserted else { continue }
+            items.append(MetaPreview(
+                id: item.metaID, type: item.type,
+                name: item.name, poster: item.poster))
             progress[key] = item.progress
         }
-        for item in items
-        where progress[item.typeScopedID] == nil {
-            if let value = store.activeProfile
-                .progress[item.id], value > 0 {
-                progress[item.typeScopedID] = value
+        // Legacy library progress merges in. Episode
+        // progress is keyed "metaID:season:episode" in
+        // profile.progress, so a series in قائمتي whose
+        // only progress is episode-keyed was missed by the
+        // old exact-key lookup; take the newest-looking
+        // (max) in-progress value under either key form.
+        // >= 0.95 is finished and never shows (the old
+        // library branch had no upper bound, so a finished
+        // library title could pin the row forever).
+        for item in profile.library {
+            let key = item.type.lowercased()
+                + "|" + item.metaID
+            guard !seen.contains(key) else { continue }
+            var value = profile.progress[item.metaID] ?? 0
+            if value <= 0 || value >= 0.95 {
+                let episodePrefix = item.metaID + ":"
+                value = profile.progress
+                    .filter {
+                        $0.key.hasPrefix(episodePrefix)
+                            && $0.value > 0
+                            && $0.value < 0.95
+                    }
+                    .map(\.value).max() ?? 0
             }
+            guard value > 0, value < 0.95,
+                  seen.insert(key).inserted else { continue }
+            items.append(MetaPreview(
+                id: item.metaID, type: item.type,
+                name: item.name, poster: item.poster))
+            progress[key] = value
         }
-        cachedContinueProgress = progress
+        items = store.kidsFiltered(items.filter {
+            !profile.isHiddenFromContinue(
+                type: $0.type, metaID: $0.id)
+        }).deduplicatedByTypeScopedID()
+        guard !items.isEmpty else {
+            cachedContinueRow = nil
+            cachedContinueProgress = [:]
+            return
+        }
+        let keptKeys = Set(items.map(\.typeScopedID))
+        cachedContinueRow = DisplayRow(
+            id: config?.id ?? "row.continue",
+            title: store.tr("أكمل المشاهدة",
+                            "Continue Watching"),
+            items: items)
+        cachedContinueProgress = progress.filter {
+            keptKeys.contains($0.key)
+        }
     }
 
     private func refreshVisibleRows() {
@@ -1291,6 +1353,9 @@ struct HomeView: View {
         .task(id: localRowsSignature) {
             loadLocalRows()
         }
+        .task(id: listLocalizationSignature) {
+            await localizeListRows()
+        }
         .task(id: "\(rotationPaused)|\(heroManualToken)") {
             // Rotate the hero every ~6 seconds while focus is
             // outside Home content; the task restarts whenever
@@ -1314,6 +1379,10 @@ struct HomeView: View {
         }
         .onAppear {
             homeVisible = true
+            // Local rows first: refreshRowsNow's curated
+            // pass reads them, and Continue Watching must
+            // be under the banner on the first frame back.
+            loadLocalRows()
             refreshRowsNow()
             // Detail-return restore: land back on the exact
             // poster/banner that was opened (focus scrolls
@@ -1375,6 +1444,14 @@ struct HomeView: View {
         }
         .onChange(of: platformExtraItems) { _, _ in
             scheduleCuratedRefresh()
+        }
+        // Row hide/show (incl. أكمل المشاهدة) while Home
+        // stays alive under Settings: refresh now instead
+        // of waiting for a catalog reload that may be
+        // throttled/superseded.
+        .onChange(of: store.settings.homeRows) { _, _ in
+            refreshVisibleRows()
+            loadLocalRows()
         }
         .onChange(of: store.settings.language) { _, _ in
             refreshRowsNow()
@@ -1468,6 +1545,17 @@ struct HomeView: View {
         }
         .onChange(of: displayedHero?.typeScopedID) { _, _ in
             claimInitialFocusIfNeeded()
+            // Hero swapped under a resting banner focus
+            // (catalog/recommendation arrival replacing the
+            // candidate): the pending preview's guard
+            // (displayedHero == scheduled item) then failed
+            // and NOTHING rescheduled for the new title, so
+            // the trailer preview stayed dead until focus
+            // left and returned. Restart the dwell for the
+            // title now on the banner.
+            if focus == .banner, let hero = displayedHero {
+                schedulePreview(for: hero)
+            }
         }
         .onChange(of: catalogsLoadedOnce) { _, _ in
             claimInitialFocusIfNeeded()
@@ -1488,6 +1576,11 @@ struct HomeView: View {
         .onChange(of: focusBlocked) { _, blocked in
             if !blocked {
                 claimInitialFocusIfNeeded()
+                if focus == .banner, let hero = displayedHero {
+                    schedulePreview(for: hero)
+                }
+            } else {
+                stopPreview()
             }
         }
         .onReceive(NotificationCenter.default.publisher(
@@ -1843,63 +1936,47 @@ struct HomeView: View {
     }
 
     /// Banner title / meta / synopsis / actions, ending above
-    /// the overlapping first row. Approved layout: title +
-    /// synopsis on the RIGHT (leading edge in Arabic RTL;
-    /// every text block is leading-aligned at full width so
-    /// nothing drifts to the centre/left). Scales slightly
-    /// on focus; the Details pill turns snowy glass.
+    /// the overlapping first row. Stremio-shaped block
+    /// (round 8): clearlogo (or big title text) on the
+    /// leading edge — physical right in Arabic RTL — then
+    /// ONE meta line (type • year • runtime • IMDb rating
+    /// • genres), a 3-line synopsis at a limited width, and
+    /// the action pill. The whole block is height-bounded
+    /// (~430pt) and bottom-anchored inside the link frame,
+    /// so its top stays below y≈290: clear of the nav pill
+    /// (ends ~y=100), the clock capsule (top-bar ~y=92,
+    /// minimal style drops to ~y=212) and the profile
+    /// circle. The old block stacked a 2-line 60pt title +
+    /// meta row + a separate two-line rating CHIP + 2-line
+    /// synopsis at 1240 wide; with a larger text scale it
+    /// outgrew the 608-tall link frame and overflowed
+    /// UPWARD over the nav/clock (title under the pill,
+    /// clock capsule covering the rating chip).
     private func heroInfo(_ meta: MetaPreview) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(meta.name)
-                .font(WamdaTypography.displayFont(
-                    store.settings, size: 60, weight: .bold))
-                .foregroundColor(.white)
-                .lineLimit(2)
-                .minimumScaleFactor(0.7)
+        VStack(alignment: .leading, spacing: 14) {
+            heroTitle(meta)
+            Text(heroMetaLine(meta))
+                .font(WamdaTypography.font(
+                    store.settings, size: 27, weight: .semibold))
+                .foregroundColor(.white.opacity(0.92))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .multilineTextAlignment(.leading)
-                .frame(maxWidth: 1240, alignment: .leading)
-            HStack(spacing: 14) {
-                Text(["series", "tv", "show"]
-                        .contains(meta.type.lowercased())
-                     ? store.tr("مسلسل", "Series")
-                     : store.tr("فيلم", "Movie"))
-                if let year = meta.displayYear {
-                    Text("• " + year)
-                }
-                if let runtime = meta.runtime {
-                    Text("• " + runtime)
-                }
-                if let genres = meta.genres, !genres.isEmpty {
-                    Text("• " + genres.prefix(3)
-                        .joined(separator: "، "))
-                        .lineLimit(1)
-                }
-            }
-            .font(WamdaTypography.font(
-                store.settings, size: 28, weight: .semibold))
-            .foregroundColor(.white.opacity(0.92))
-            .lineLimit(1)
-            .frame(maxWidth: 1240, alignment: .leading)
-            if let rating = meta.imdbRating {
-                RatingsChipsRow(ratings: [TitleRating(
-                    source: .imdb,
-                    display: String(format: "%.1f/10",
-                                    rating.value))])
-            }
+                .frame(maxWidth: 980, alignment: .leading)
             if let description = meta.description?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !description.isEmpty {
                 Text(description)
                     .font(WamdaTypography.font(
-                        store.settings, size: 28))
-                    .lineLimit(2)
+                        store.settings, size: 27))
+                    .lineSpacing(4)
+                    .lineLimit(3)
                     .foregroundColor(Color.white.opacity(0.88))
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: 1080, alignment: .leading)
+                    .frame(maxWidth: 920, alignment: .leading)
             }
             HStack(spacing: 24) {
-                Label(store.tr("شاهد الآن",
-                               "Watch Now"),
+                Label(heroActionLabel(meta),
                       systemImage: "play.fill")
                     .font(WamdaTypography.font(
                         store.settings, size: 26, weight: .bold))
@@ -1938,7 +2015,7 @@ struct HomeView: View {
                     Label(store.tr("في قائمتي", "In My List"),
                           systemImage: "bookmark.fill")
                         .font(WamdaTypography.font(
-                            store.settings, size: 28,
+                            store.settings, size: 27,
                             weight: .semibold))
                         .foregroundColor(
                             Color.white.opacity(0.9))
@@ -1948,14 +2025,14 @@ struct HomeView: View {
                 Spacer(minLength: 0)
                 bannerIndicator
             }
-            .padding(.top, 8)
+            .padding(.top, 6)
         }
         // Leading chrome inset is already on the link frame
         // itself; adding it here too would double-shift the
         // title past the sidebar.
         .padding(.leading, 90)
         .padding(.trailing, 90)
-        .padding(.bottom, 36)
+        .padding(.bottom, 30)
         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
         .id(meta.typeScopedID)
         .transition(.opacity)
@@ -1964,6 +2041,107 @@ struct HomeView: View {
         .animation(.easeOut(duration: 0.2), value: focus)
         .animation(.easeInOut(duration: 0.8),
                    value: meta.typeScopedID)
+    }
+
+    /// Clearlogo when the add-on provides one (`logo` on
+    /// MetaPreview — catalog items from TMDB/AIOMetadata
+    /// carry it; it was simply never rendered), big title
+    /// text otherwise and while/if the logo fails to load.
+    /// Fixed-height slot either way, so the meta line below
+    /// never jumps when the logo lands. AsyncImage (not
+    /// PosterImage) because only its phase API can fall
+    /// back to the text title on a broken logo URL instead
+    /// of leaving a blank slot.
+    @ViewBuilder
+    private func heroTitle(_ meta: MetaPreview) -> some View {
+        let logoURL = meta.logo?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil }
+        ZStack(alignment: .bottomLeading) {
+            if let logoURL {
+                AsyncImage(url: logoURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 680,
+                                   maxHeight: 150,
+                                   alignment: .bottomLeading)
+                            .shadow(color: .black.opacity(0.45),
+                                    radius: 10, y: 3)
+                    default:
+                        heroTitleText(meta)
+                    }
+                }
+            } else {
+                heroTitleText(meta)
+            }
+        }
+        .frame(maxWidth: 980, minHeight: 96,
+               maxHeight: 150, alignment: .bottomLeading)
+        .accessibilityLabel(meta.name)
+    }
+
+    private func heroTitleText(_ meta: MetaPreview) -> some View {
+        Text(meta.name)
+            .font(WamdaTypography.displayFont(
+                store.settings, size: 72, weight: .bold))
+            .foregroundColor(.white)
+            .lineLimit(2)
+            .minimumScaleFactor(0.6)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: 980, alignment: .leading)
+    }
+
+    /// One ordered meta line, Stremio-style:
+    /// نوع • سنة • مدة • ★ تقييم IMDb • تصنيفات.
+    /// A single Text (not an HStack of fragments) so RTL
+    /// bidi ordering and truncation stay predictable and
+    /// nothing can overlap the clock/nav. Rating lives
+    /// here inline — the old separate RatingsChipsRow chip
+    /// was the element the clock capsule covered.
+    private func heroMetaLine(_ meta: MetaPreview) -> String {
+        var parts: [String] = [
+            ["series", "tv", "show"]
+                .contains(meta.type.lowercased())
+                ? store.tr("مسلسل", "Series")
+                : store.tr("فيلم", "Movie")
+        ]
+        if let year = meta.displayYear, !year.isEmpty {
+            parts.append(year)
+        }
+        if let runtime = meta.runtime?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !runtime.isEmpty {
+            parts.append(runtime)
+        }
+        if let rating = meta.imdbRating {
+            parts.append("★ "
+                + String(format: "%.1f", rating.value)
+                + " IMDb")
+        }
+        if let genres = meta.genres, !genres.isEmpty {
+            parts.append(genres.prefix(3).joined(
+                separator: store.settings.language == .arabic
+                    ? "، " : ", "))
+        }
+        return parts.joined(separator: "  •  ")
+    }
+
+    /// «متابعة المشاهدة» with the saved percent when this
+    /// banner title is already in progress (the Stremio
+    /// continue card's job, folded into the banner pill);
+    /// plain «شاهد الآن» otherwise.
+    private func heroActionLabel(_ meta: MetaPreview) -> String {
+        if let progress = continueProgress[meta.typeScopedID],
+           progress > 0, progress < 0.95 {
+            let percent = Int((progress * 100).rounded())
+            return store.tr("متابعة المشاهدة",
+                            "Continue Watching")
+                + "  •  \(percent)٪"
+        }
+        return store.tr("شاهد الآن", "Watch Now")
     }
 
     /// Banner position indicator (choice 2): a small frosted
@@ -2420,6 +2598,12 @@ struct HomeView: View {
     /// the delay; moving focus cancels both.
     private func schedulePreview(for item: MetaPreview) {
         previewTask?.cancel()
+        // Never dwell/play behind the splash or profile
+        // picker: the dwell elapsed there and the trailer
+        // either played unseen or was stopped on appear
+        // with no reschedule. focusBlocked clearing (and
+        // the launch focus claim) restarts it.
+        guard !focusBlocked, !deferHeavyLoad else { return }
         guard let delay = store.settings.trailerPreviewDelay.seconds
         else {
             stopPreview()
@@ -2443,11 +2627,45 @@ struct HomeView: View {
             guard !Task.isCancelled, focus == .banner,
                   displayedHero?.typeScopedID
                     == item.typeScopedID else { return }
+            // Direct media only. DiscoveryService accepts
+            // any http(s) trailer URL (isPlayable), including
+            // a YouTube/Vimeo WATCH PAGE or an .html link:
+            // AVPlayer then fails silently on the HTML and
+            // the preview looks simply dead (black layer
+            // over the artwork). DetailView already filters
+            // these (isDirectTrailer); Home must too — and
+            // must not publish a preview whose URL does not
+            // even parse, which also pinned rotationPaused.
+            guard Self.isDirectPreviewTrailer(trailer)
+            else { return }
             withAnimation {
                 previewItem = item
                 previewTrailer = trailer
             }
         }
+    }
+
+    /// A trailer URL AVPlayer can actually play: direct
+    /// http(s) media, not a YouTube/Vimeo watch page or an
+    /// HTML document. Mirrors DetailView.isDirectTrailer;
+    /// never extracts/resolves YouTube ids.
+    private static func isDirectPreviewTrailer(
+        _ stream: AddonStream) -> Bool {
+        guard let raw = stream.url?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else { return false }
+        if host.contains("youtube.") || host == "youtu.be"
+            || host.contains("vimeo.com") {
+            return false
+        }
+        let path = url.path.lowercased()
+        return !path.hasSuffix(".html")
+            && !path.hasSuffix(".htm")
     }
 
     private func stopPreview() {
@@ -2520,6 +2738,62 @@ struct HomeView: View {
         recommendations = store.kidsFiltered(resolved)
     }
 
+    private var listLocalizationSignature: String {
+        var hasher = Hasher()
+        hasher.combine(store.activeProfileID)
+        hasher.combine(store.settings.language.rawValue)
+        for item in store.myListItems {
+            hasher.combine(item.type)
+            hasher.combine(item.metaID)
+        }
+        for collection in store.activeProfile.collections {
+            for item in collection.items {
+                hasher.combine(item.type)
+                hasher.combine(item.metaID)
+            }
+        }
+        return String(hasher.finalize())
+    }
+
+    private func localizeListRows() async {
+        var seen = Set<String>()
+        var items: [MediaCollection.Item] = []
+        for item in store.myListItems
+            + store.activeProfile.collections.flatMap(\.items)
+        where seen.insert(
+            item.type.lowercased() + "|" + item.metaID).inserted {
+            items.append(item)
+        }
+        guard !items.isEmpty else {
+            localizedListPreviews = [:]
+            return
+        }
+        let language = store.settings.language
+        let profileID = store.activeProfileID
+        let enriched = await DiscoveryService
+            .localizedPreviews(for: items, language: language)
+        guard !Task.isCancelled,
+              profileID == store.activeProfileID,
+              language == store.settings.language else { return }
+        var byKey: [String: MetaPreview] = [:]
+        for preview in enriched {
+            byKey[preview.type.lowercased() + "|" + preview.id] = preview
+        }
+        localizedListPreviews = byKey
+        store.backfillListMetadata(from: enriched)
+        loadLocalRows()
+    }
+
+    private func listPreview(
+        for item: MediaCollection.Item) -> MetaPreview {
+        localizedListPreviews[
+            item.type.lowercased() + "|" + item.metaID]
+            ?? MetaPreview(id: item.metaID, type: item.type,
+                           name: item.name, poster: item.poster,
+                           background: item.background,
+                           imdbID: item.imdbID)
+    }
+
     /// Local rows (Continue / My List / smart / collections) from
     /// profile data only — synchronous and cheap, safe to re-run on
     /// every My List change. Catalog rows are untouched here, so
@@ -2558,23 +2832,13 @@ struct HomeView: View {
                         type: $0.type, metaID: $0.id)
                 })
             case .library:
-                updated[row.id] = store.myListItems.map {
-                    MetaPreview(id: $0.metaID, type: $0.type,
-                                name: $0.name, poster: $0.poster,
-                                background: $0.background,
-                        imdbID: $0.imdbID)
-                }
+                updated[row.id] = store.myListItems.map(listPreview)
             case .smartTopRated:
                 updated[row.id] = store.myListItems
                     .filter { ($0.rating ?? 0) > 0 }
                     .sorted { ($0.rating ?? 0) > ($1.rating ?? 0) }
                     .prefix(20)
-                    .map {
-                        MetaPreview(id: $0.metaID, type: $0.type,
-                                    name: $0.name, poster: $0.poster,
-                                    background: $0.background,
-                        imdbID: $0.imdbID)
-                    }
+                    .map(listPreview)
             case .smartUnwatched:
                 updated[row.id] = store.myListItems.filter { item in
                     !store.isWatched(videoID: item.metaID)
@@ -2582,31 +2846,18 @@ struct HomeView: View {
                             .progress[item.metaID] ?? 0) < 0.05
                         && !store.activeProfile.continueItems
                             .contains { $0.metaID == item.metaID }
-                }.map {
-                    MetaPreview(id: $0.metaID, type: $0.type,
-                                name: $0.name, poster: $0.poster,
-                                background: $0.background,
-                        imdbID: $0.imdbID)
-                }
+                }.map(listPreview)
             case .smartNewThisWeek:
                 let cutoff = Date().addingTimeInterval(-7 * 86400)
                     .timeIntervalSince1970
                 updated[row.id] = store.myListItems
                     .filter { ($0.addedAt ?? 0) >= cutoff }
                     .sorted { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
-                    .map {
-                        MetaPreview(id: $0.metaID, type: $0.type,
-                                    name: $0.name, poster: $0.poster,
-                                    background: $0.background,
-                        imdbID: $0.imdbID)
-                    }
+                    .map(listPreview)
             case .collection:
                 let collection = store.activeProfile.collections
                     .first { $0.id == row.collectionID }
-                updated[row.id] = (collection?.items ?? []).map {
-                    MetaPreview(id: $0.metaID, type: $0.type,
-                                name: $0.name, poster: $0.poster)
-                }
+                updated[row.id] = (collection?.items ?? []).map(listPreview)
             case .catalog:
                 break // fetched in loadCatalogRows
             }
@@ -3053,8 +3304,13 @@ private struct HomePosterRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top,
-                           spacing: WamdaMetrics.itemSpacing) {
+                // Spacing/padding sized for the round-8
+                // larger posters (standard 320x480 via
+                // WamdaMetrics): the focus scale needs
+                // ~16pt each side, so 36 spacing and 28
+                // vertical padding keep the focused poster
+                // unclipped and clear of its neighbours.
+                LazyHStack(alignment: .top, spacing: 36) {
                     ForEach(Array(items.enumerated()),
                             id: \.element.typeScopedID) {
                         index, meta in
@@ -3082,8 +3338,8 @@ private struct HomePosterRow: View {
                                         ZStack(
                                             alignment: .leading) {
                                             Capsule()
-                                                .fill(Color.white
-                                                    .opacity(0.35))
+                                                .fill(Color.black
+                                                    .opacity(0.55))
                                                 .frame(
                                                     width: barWidth)
                                             Capsule()
@@ -3095,7 +3351,7 @@ private struct HomePosterRow: View {
                                                         0), 1))
                                         }
                                         .frame(width: barWidth,
-                                               height: 7)
+                                               height: 10)
                                         .padding(.horizontal, 14)
                                         // Sit on the poster,
                                         // above the optional
@@ -3150,7 +3406,7 @@ private struct HomePosterRow: View {
                          + (isRTL ? leadingChromeInset : 0))
                 // Room for the focus scale so the focused
                 // poster is never clipped by the row.
-                .padding(.vertical, 18)
+                .padding(.vertical, 28)
             }
             .environment(\.layoutDirection, .leftToRight)
             .frame(maxWidth: .infinity)

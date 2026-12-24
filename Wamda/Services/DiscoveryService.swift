@@ -390,6 +390,36 @@ enum DiscoveryService {
     @MainActor
     static func clearTrailerCache() { trailerCache.removeAll() }
 
+    /// TMDB-localized قائمتي previews (see extension at
+    /// the bottom of this file); stored here because
+    /// extensions cannot hold stored properties.
+    @MainActor
+    private static var listMetaCache:
+        [String: (preview: MetaPreview, at: Date)] = [:]
+
+    @MainActor
+    static func clearListMetaCache() { listMetaCache.removeAll() }
+
+    /// A trailer AVPlayer can actually play inline: direct
+    /// http(s) media URL. `isPlayable` alone also accepted
+    /// youtube.com/vimeo watch pages and .html links, which
+    /// AVPlayer fails on silently — the preview "started"
+    /// as a black rectangle. Same rule as DetailView.
+    /// YouTube-only trailers (ytId, or a watch-page URL) are
+    /// never extracted; they simply don't preview.
+    static func isDirectTrailer(_ stream: AddonStream) -> Bool {
+        guard stream.isPlayable, let urlString = stream.url,
+              let url = URL(string: urlString.trimmingCharacters(
+                in: .whitespacesAndNewlines)),
+              let host = url.host?.lowercased() else { return false }
+        if host.contains("youtube.") || host == "youtu.be"
+            || host.contains("vimeo.com") {
+            return false
+        }
+        let path = url.path.lowercased()
+        return !path.hasSuffix(".html") && !path.hasSuffix(".htm")
+    }
+
     /// Direct-URL trailer for a catalog item, via add-on meta.
     /// Cached per session (including misses) so focus movement
     /// doesn't refetch. YouTube-only trailers return nil.
@@ -404,24 +434,43 @@ enum DiscoveryService {
             .prefix(6)
             .map { String(format: "%02x", $0) }.joined()
         let key = "\(preview.type):\(preview.id)"
+            + "|\(preview.resolvedIMDbID ?? "")"
             + "|\(addonFingerprint)"
         if let cached = trailerCache[key],
            Date().timeIntervalSince(cached.at) < 1_800 {
             return cached.stream
         }
         let client = store.addonClient
-        var candidates: [InstalledAddon] = []
+        // Round 8: a قائمتي/Home-local preview often keys the
+        // title by tmdb:… while the meta add-on only declares
+        // tt… prefixes (or vice versa) — querying only
+        // preview.id found no candidate and the preview never
+        // started. Try the IMDb spelling too when known.
+        var candidateIDs = [preview.id]
+        if let imdbID = preview.resolvedIMDbID,
+           imdbID != preview.id {
+            candidateIDs.append(imdbID)
+        }
+        // (add-on, id spelling that add-on accepts), source
+        // add-on first. hasResource checks EVERY meta entry:
+        // resource(named:) returned only the first, so a
+        // manifest listing meta twice (movie/series split)
+        // silently skipped the matching entry.
+        var candidates: [(addon: InstalledAddon, id: String)] = []
         if let source = preview.sourceManifestURL,
            let addon = store.enabledAddons.first(
             where: { $0.manifestURL == source }) {
-            candidates.append(addon)
+            candidates.append((addon, preview.id))
         }
         for addon in store.enabledAddons
         where !candidates.contains(
-            where: { $0.manifestURL == addon.manifestURL }) {
-            if let resource = addon.manifest.resource(named: "meta"),
-               resource.matches(type: preview.type, id: preview.id) {
-                candidates.append(addon)
+            where: { $0.addon.manifestURL == addon.manifestURL }) {
+            if let id = candidateIDs.first(where: {
+                addon.manifest.hasResource(
+                    named: "meta", matchingType: preview.type,
+                    id: $0)
+            }) {
+                candidates.append((addon, id))
             }
         }
         // Bound the fan-out: 100 installed add-ons must not
@@ -433,13 +482,16 @@ enum DiscoveryService {
         let results = await withTaskGroup(
             of: (Int, AddonStream?).self
         ) { group in
-            for (index, addon) in candidates.enumerated() {
+            for (index, candidate) in candidates.enumerated() {
                 group.addTask {
-                    let detail = try? await client.meta(
-                        addon: addon, type: preview.type,
-                        id: preview.id)
+                    // Lightweight single-request meta: the
+                    // full Arabic-retry chain outlived the
+                    // dwell delay (see AddonClient).
+                    let detail = await client.trailerMeta(
+                        addon: candidate.addon,
+                        type: preview.type, id: candidate.id)
                     return (index, detail?.trailerStreams?
-                        .first { $0.isPlayable })
+                        .first { Self.isDirectTrailer($0) })
                 }
             }
             var collected: [(Int, AddonStream?)] = []
@@ -850,6 +902,232 @@ extension DiscoveryService {
             }
         }
         return detail.description
+    }
+}
+
+// MARK: - قائمتي localization (round 8)
+//
+// Root cause of "My List is English-only": list items are
+// frozen at add time (Trakt watchlist items arrive with the
+// English Trakt title, no poster/overview; local adds keep
+// whatever language the source meta had then) and the list
+// screens rendered that stored name verbatim — no TMDB
+// request was ever made for the list, so the user's TMDB
+// key could not help. The rest of the app is Arabic because
+// catalogs/meta are fetched live with the language applied.
+//
+// Fix: display-time enrichment. Stored items stay untouched
+// (user data is never rewritten/deleted here); when a TMDB
+// token exists and the item resolves to a TMDB id (tmdb:…
+// directly, tt…/imdbID via /find), title/overview/artwork
+// are fetched with language=ar-SA (Arabic UI) or en-US and
+// merged over the stored values. No Arabic translation on
+// TMDB -> TMDB returns the original title (kept) and the
+// overview falls back to en-US, then to the stored text.
+// Items with no TMDB mapping keep their stored metadata.
+
+extension DiscoveryService {
+    /// Stored item as a preview, keeping every field the
+    /// list screens used to drop (overview/year/rating/
+    /// genres never reached the card/detail navigation).
+    static func storedPreview(
+        for item: MediaCollection.Item) -> MetaPreview {
+        MetaPreview(
+            id: item.metaID, type: item.type, name: item.name,
+            poster: item.poster, background: item.background,
+            description: item.overview,
+            year: item.year.map(FlexibleInt.init(value:)),
+            imdbRating: item.rating.map(FlexibleDouble.init(value:)),
+            genres: item.genres, imdbID: item.imdbID)
+    }
+
+    /// List items as previews localized to the UI language,
+    /// order preserved. At most 6 TMDB fetches in flight;
+    /// results cached per language for 6 h (titles/overview
+    /// translations change rarely). Without a token this is
+    /// just `storedPreview` — and deliberately uncached, so
+    /// saving a token later takes effect on next appear.
+    @MainActor
+    static func localizedPreviews(
+        for items: [MediaCollection.Item],
+        language: AppLanguage) async -> [MetaPreview] {
+        let capped = Array(items.prefix(300))
+        guard let token = tmdbToken() else {
+            return capped.map(storedPreview(for:))
+        }
+        var results = capped.map(storedPreview(for:))
+        var pending: [Int] = []
+        for (index, item) in capped.enumerated() {
+            let key = listMetaKey(item, language: language)
+            if let cached = listMetaCache[key],
+               Date().timeIntervalSince(cached.at) < 21_600 {
+                results[index] = cached.preview
+            } else {
+                pending.append(index)
+            }
+        }
+        // Bounded fan-out, progressive in batches so a
+        // 300-title list never fires 300 parallel requests.
+        var cursor = 0
+        while cursor < pending.count {
+            if Task.isCancelled { break }
+            let batch = Array(pending[cursor..<min(
+                cursor + 6, pending.count)])
+            cursor += batch.count
+            let fetched = await withTaskGroup(
+                of: (Int, MetaPreview?).self
+            ) { group in
+                for index in batch {
+                    let item = capped[index]
+                    group.addTask {
+                        (index, await localizedPreview(
+                            for: item, language: language,
+                            token: token))
+                    }
+                }
+                var collected: [(Int, MetaPreview?)] = []
+                for await entry in group { collected.append(entry) }
+                return collected
+            }
+            for (index, preview) in fetched {
+                guard let preview else { continue }
+                results[index] = preview
+                listMetaCache[listMetaKey(
+                    capped[index], language: language)] =
+                    (preview, Date())
+            }
+        }
+        if listMetaCache.count > 600 {
+            let oldest = listMetaCache.sorted {
+                $0.value.at < $1.value.at
+            }.prefix(300).map(\.key)
+            for stale in oldest {
+                listMetaCache.removeValue(forKey: stale)
+            }
+        }
+        return results
+    }
+
+    private static func listMetaKey(
+        _ item: MediaCollection.Item,
+        language: AppLanguage) -> String {
+        "\(language.rawValue)|\(item.type.lowercased())"
+            + "|\(item.metaID)|\(item.imdbID ?? "")"
+    }
+
+    /// One item enriched from TMDB, or nil to keep stored.
+    private static func localizedPreview(
+        for item: MediaCollection.Item,
+        language: AppLanguage, token: String) async
+        -> MetaPreview? {
+        let type = item.type.lowercased()
+        let kind: String
+        switch type {
+        case "series", "tv", "show", "tvshow": kind = "tv"
+        case "movie", "film": kind = "movie"
+        // Anime/other namespaces have no safe TMDB kind
+        // guess; keep the stored metadata untouched.
+        default: return nil
+        }
+        // resolveTMDBID keys /find results on "series"
+        // exactly, so pass the canonical spelling, not a
+        // stored "tv"/"show"/"film" variant.
+        let canonicalType = kind == "tv" ? "series" : "movie"
+        var tmdbID = await resolveTMDBID(
+            metaID: item.metaID, type: canonicalType,
+            token: token)
+        if tmdbID == nil, let imdbID = item.imdbID {
+            tmdbID = await resolveTMDBID(
+                metaID: imdbID, type: canonicalType,
+                token: token)
+        }
+        guard let tmdbID else { return nil }
+        let tmdbLanguage = language == .arabic ? "ar-SA" : "en-US"
+        guard let json = await tmdbGET(
+            path: "/\(kind)/\(tmdbID)"
+                + "?append_to_response=external_ids",
+            token: token, language: tmdbLanguage)
+        else { return nil }
+        let stored = storedPreview(for: item)
+        var preview = stored
+        // Title: TMDB localized/original. In Arabic UI a
+        // stored Arabic title (add-on configured for Arabic)
+        // beats a non-Arabic TMDB fallback.
+        if let rawName = (json["title"] as? String)
+            ?? (json["name"] as? String),
+           !rawName.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+            let name = String(rawName.prefix(300))
+            if language != .arabic
+                || L10n.containsArabic(name)
+                || !L10n.containsArabic(stored.name) {
+                preview.name = name
+            }
+        }
+        // Overview: localized; Arabic UI falls back to the
+        // English overview (then stored) when TMDB has no
+        // Arabic synopsis yet — never to a blank story.
+        var overview = (json["overview"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if language == .arabic,
+           overview.map({ !L10n.containsArabic($0) }) ?? true,
+           stored.description.map({
+               !L10n.containsArabic($0)
+           }) ?? true,
+           let english = await tmdbGET(
+                path: "/\(kind)/\(tmdbID)", token: token,
+                language: "en-US"),
+           let englishOverview = (english["overview"]
+                as? String)?.trimmingCharacters(
+                    in: .whitespacesAndNewlines),
+           !englishOverview.isEmpty {
+            overview = englishOverview
+        }
+        if let overview, !overview.isEmpty,
+           language != .arabic
+            || L10n.containsArabic(overview)
+            || (stored.description.map({
+                !L10n.containsArabic($0)
+            }) ?? true) {
+            preview.description = String(overview.prefix(2_000))
+        }
+        // Artwork/year/rating/genres fill or refresh; Trakt
+        // items arrive poster-less, so this is also what
+        // gives them a poster at all.
+        if let poster = imageURL(
+            json["poster_path"] as? String, size: "w500") {
+            preview.poster = poster
+        }
+        if let background = imageURL(
+            json["backdrop_path"] as? String, size: "w780") {
+            preview.background = background
+        }
+        let date = (json["release_date"] as? String)
+            ?? (json["first_air_date"] as? String)
+        if let date, date.count >= 4,
+           let year = Int(date.prefix(4)),
+           (1900...2100).contains(year) {
+            preview.year = FlexibleInt(value: year)
+        }
+        if let vote = (json["vote_average"] as? NSNumber)?
+            .doubleValue, vote > 0, vote <= 10 {
+            preview.imdbRating = FlexibleDouble(value: vote)
+        }
+        if let genres = json["genres"] as? [[String: Any]] {
+            let names = genres.compactMap {
+                $0["name"] as? String
+            }.filter { !$0.isEmpty }.prefix(12)
+            if !names.isEmpty {
+                preview.genres = Array(names)
+            }
+        }
+        if preview.imdbID == nil {
+            let external = json["external_ids"]
+                as? [String: Any]
+            preview.imdbID = (json["imdb_id"] as? String)
+                ?? (external?["imdb_id"] as? String)
+        }
+        return preview
     }
 }
 

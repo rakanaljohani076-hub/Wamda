@@ -236,11 +236,14 @@ enum PosterShape: String, Codable, CaseIterable, Identifiable {
 enum PosterSize: String, Codable, CaseIterable, Identifiable {
     case compact, standard, large
     var id: String { rawValue }
+    /// Portrait poster width. Round 8: noticeably larger at
+    /// every step (was 180/240/320 — standard read small on a
+    /// 1080p TV). WamdaMetrics.portraitWidth mirrors these.
     var width: CGFloat {
         switch self {
-        case .compact: return 180
-        case .standard: return 240
-        case .large: return 320
+        case .compact: return 260
+        case .standard: return 320
+        case .large: return 380
         }
     }
 }

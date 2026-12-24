@@ -2609,6 +2609,9 @@ final class NativePlaybackController: ObservableObject {
     func teardown() {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
+        // Drop our reference too: a stale AVPlayer must never
+        // be re-driven (rate/seek) by a later presentation.
+        player = nil
     }
 
     func seek(to seconds: Double) {
@@ -3038,13 +3041,56 @@ struct NativePlayerView: UIViewControllerRepresentable {
 
 // MARK: - Remux engine (AetherEngine)
 
-/// One AetherEngine for the app's lifetime, per the host guide: reuse it
-/// for every title instead of rebuilding the audio session and display
-/// criteria controller per playback.
+/// One AetherEngine reused for every title, per the host guide,
+/// instead of rebuilding the audio session and display criteria
+/// controller per playback. Reuse is only safe while the instance
+/// is healthy, though: the engine keeps per-instance session state
+/// (remembered per-URL carriage verdicts, loopback server, audio
+/// bridge, display-criteria controller), so an instance wedged by
+/// a failed mid-playback audio-track reload stays wedged for every
+/// later load in the process — every player then fails on links
+/// that played fine before the switch. A poisoned instance is
+/// therefore stopped and replaced with a fresh one (see
+/// markPoisoned / recreateEngine); healthy instances are still
+/// reused exactly as the guide prescribes.
 @MainActor
 final class RemuxEngineHost {
     static let shared = RemuxEngineHost()
-    let engine: AetherEngine?
+    private(set) var engine: AetherEngine?
+    /// True after a load/switch failure left the shared instance
+    /// in a state no later load may inherit. Cleared only by
+    /// recreateEngine().
+    private(set) var isPoisoned = false
+
+    func markPoisoned() { isPoisoned = true }
+
+    /// Stop the current instance (releasing its audio session,
+    /// display criteria and loopback server) and replace it with
+    /// a freshly configured one. Callers that are on screen must
+    /// remount their surface afterwards so publishers rebind to
+    /// the new instance; callers tearing down get a clean engine
+    /// waiting for the next presentation.
+    func recreateEngine() {
+        engine?.stop()
+        engine = Self.makeEngine()
+        isPoisoned = false
+    }
+
+    private static func makeEngine() -> AetherEngine? {
+        do {
+            let engine = try AetherEngine()
+            // Bare AetherPlayerSurface (no AVPlayerViewController), so the
+            // engine activates the audio session itself after the TV's
+            // mode switch, right before play.
+            engine.nativeAudioSessionActivationEnabled = true
+            // Wamda plays no audio of its own; release the session on stop
+            // so a receiver/TV does not hold the last audio frame.
+            engine.deactivatesAudioSessionOnStop = true
+            return engine
+        } catch {
+            return nil
+        }
+    }
     /// Lease: only the presentation that most recently claimed
     /// the shared engine may stop it. An old view disappearing
     /// after a new title claimed the engine must not stop the
@@ -3060,19 +3106,7 @@ final class RemuxEngineHost {
     }
 
     private init() {
-        do {
-            let engine = try AetherEngine()
-            // Bare AetherPlayerSurface (no AVPlayerViewController), so the
-            // engine activates the audio session itself after the TV's
-            // mode switch, right before play.
-            engine.nativeAudioSessionActivationEnabled = true
-            // Wamda plays no audio of its own; release the session on stop
-            // so a receiver/TV does not hold the last audio frame.
-            engine.deactivatesAudioSessionOnStop = true
-            self.engine = engine
-        } catch {
-            self.engine = nil
-        }
+        engine = Self.makeEngine()
     }
 }
 
@@ -3172,13 +3206,65 @@ struct RemuxPlayerView: View {
     @State private var loadCompleted = false
     @State private var engineOwnerID: UUID?
     @State private var seekTask: Task<Void, Never>?
+    // Mid-playback audio switch (selectAudioTrack costs an
+    // internal reload): tracked explicitly so a failed/wedged
+    // reload is recovered in place instead of poisoning the
+    // shared engine for every later playback. One switch at a
+    // time; a second pick while one is in flight is queued
+    // (latest wins) and applied when the first settles.
+    @State private var audioSwitchTargetID: Int?
+    @State private var audioSwitchPreviousID: Int?
+    @State private var audioSwitchStartedAt: Date?
+    /// Playhead/transport at switch start: the reload may reset
+    /// the clock before erroring, and recovery must resume
+    /// where the viewer actually was, paused if they were.
+    @State private var audioSwitchPosition: Double = 0
+    @State private var audioSwitchWasPaused = false
+    @State private var resumePausedAfterRecovery = false
+    @State private var pendingAudioTrackID: Int?
+    @State private var audioSwitchTask: Task<Void, Never>?
+    /// Bounded in-place recovery: at most one fresh-engine
+    /// reload per presentation after a failed switch; a second
+    /// failure falls back to the native engine and leaves a
+    /// recreated shared engine for the next presentation.
+    @State private var audioRecoveryCount = 0
+    @State private var isRecoveringAudioSwitch = false
+    /// Recovery reloads at the switch position, not the
+    /// presentation's original start position.
+    @State private var loadStartOverride: Double?
+    /// The codec preference must not re-select the track whose
+    /// switch just failed, on the recovery load.
+    @State private var suppressAudioPreferenceOnce = false
+    /// Bumped when the shared engine instance is replaced so
+    /// the surface, its publishers and its load task remount
+    /// against the fresh instance.
+    @State private var engineSurfaceGeneration = 0
 
-    private func stopEngineOnce() {
+    private func stopEngineOnce(forSurfaceGeneration generation: Int? = nil) {
+        // A stale surface identity (replaced during audio-switch
+        // recovery) disappearing must not stop the fresh engine
+        // the new identity is loading on.
+        if let generation, generation != engineSurfaceGeneration {
+            return
+        }
         guard !didStopEngine else { return }
         didStopEngine = true
         seekTask?.cancel()
+        audioSwitchTask?.cancel()
+        audioSwitchTask = nil
+        let switchWasInFlight = audioSwitchTargetID != nil
+        audioSwitchTargetID = nil
+        pendingAudioTrackID = nil
         if RemuxEngineHost.shared.isOwner(engineOwnerID) {
-            engine?.stop()
+            if switchWasInFlight
+                || RemuxEngineHost.shared.isPoisoned {
+                // Stopping mid-reload (or after a failure) can
+                // leave the shared instance wedged; hand the
+                // next presentation a fresh engine instead.
+                RemuxEngineHost.shared.recreateEngine()
+            } else {
+                engine?.stop()
+            }
         }
     }
 
@@ -3210,6 +3296,19 @@ struct RemuxPlayerView: View {
                             onPlayingChange(false)
                         }
                         if case .error(let message) = newState {
+                            guard !didStopEngine else { return }
+                            if audioSwitchTargetID != nil {
+                                // The switch reload failed: recover
+                                // in place on a fresh engine at the
+                                // current position instead of
+                                // declaring the whole link dead.
+                                failAudioSwitch()
+                                return
+                            }
+                            // Any other terminal error leaves the
+                            // shared instance suspect: no later
+                            // load may inherit it.
+                            RemuxEngineHost.shared.markPoisoned()
                             loadError = message
                             reportFailureOnce()
                         }
@@ -3312,6 +3411,9 @@ struct RemuxPlayerView: View {
                         else { engine.play() }
                     }
                     .onChange(of: seekNonce) { _ in
+                        // A seek into the switch reload competes
+                        // with the engine's own repositioning.
+                        guard audioSwitchTargetID == nil else { return }
                         cancelScrub()
                         guard seekTarget.isFinite else { return }
                         let upper = duration > 1
@@ -3333,8 +3435,14 @@ struct RemuxPlayerView: View {
                         scrubCommitTask?.cancel()
                         seekTask?.cancel()
                         thumbnailProvider.cancel()
-                        stopEngineOnce()
+                        stopEngineOnce(
+                            forSurfaceGeneration:
+                                engineSurfaceGeneration)
                     }
+                    // Fresh engine instance (audio-switch recovery
+                    // / poisoned predecessor): remount surface,
+                    // publishers and load task against it.
+                    .id(engineSurfaceGeneration)
             }
 
             subtitleOverlay
@@ -3419,10 +3527,27 @@ struct RemuxPlayerView: View {
     // MARK: Loading
 
     private func load(_ engine: AetherEngine) async {
+        // A predecessor presentation poisoned the shared engine
+        // and its teardown never recreated it (e.g. it was no
+        // longer the owner): replace the instance and remount
+        // against the fresh one instead of loading into the
+        // wedged session — that inheritance is what made every
+        // later playback fail after one bad audio switch.
+        if RemuxEngineHost.shared.isPoisoned {
+            loadStartOverride = loadStartOverride ?? startPosition
+            RemuxEngineHost.shared.recreateEngine()
+            loadCompleted = false
+            hasFirstFrame = false
+            loadError = nil
+            didReportFailure = false
+            engineSurfaceGeneration += 1
+            return
+        }
         loadStartedAt = Date()
         lastAdvanceAt = Date()
         do {
-            let start = wamdaClamped(startPosition, 0, 12 * 3600)
+            let start = wamdaClamped(
+                loadStartOverride ?? startPosition, 0, 12 * 3600)
             try await engine.load(
                 url: url,
                 startPosition: start > 1 ? start : 0,
@@ -3440,6 +3565,12 @@ struct RemuxPlayerView: View {
             activeAudioID = engine.activeAudioTrackIndex
             activeSubtitleID = engine.activeSubtitleTrackIndex
             loadCompleted = true
+            loadStartOverride = nil
+            isRecoveringAudioSwitch = false
+            if resumePausedAfterRecovery {
+                resumePausedAfterRecovery = false
+                engine.pause()
+            }
             applyTrackPreferences(engine)
             reportSubtitleTracks()
             let rate = wamdaClamped(speed, 0.5, 2, fallback: 1)
@@ -3450,6 +3581,11 @@ struct RemuxPlayerView: View {
         } catch is CancellationError {
             // A newer load/stop superseded this one — not a failure.
         } catch {
+            // A failed load leaves the shared instance suspect
+            // (half-open session, remembered verdicts); the next
+            // presentation must start from a fresh engine.
+            RemuxEngineHost.shared.markPoisoned()
+            isRecoveringAudioSwitch = false
             loadError = "\(error)"
             reportFailureOnce()
         }
@@ -3459,6 +3595,177 @@ struct RemuxPlayerView: View {
         guard !didReportFailure else { return }
         didReportFailure = true
         onFailure()
+    }
+
+    // MARK: Mid-playback audio switch
+
+    /// Single entry point for every audio-track change after
+    /// load (menu pick and codec preference alike).
+    /// selectAudioTrack reloads the session internally; doing
+    /// it bare — no in-flight tracking, no deadline, no error
+    /// interception — meant a reload that wedged or errored
+    /// left the ONE shared engine instance in that state, and
+    /// every later load (any link, either presentation) failed
+    /// until the app was restarted. Here the switch is
+    /// serialized, watched to a deadline, and a failure
+    /// recovers in place on a fresh engine (failAudioSwitch).
+    private func requestAudioSwitch(
+        _ engine: AetherEngine, trackID: Int
+    ) {
+        guard loadCompleted, !didStopEngine,
+              !isRecoveringAudioSwitch else { return }
+        if audioSwitchTargetID != nil {
+            // Serialize: queue the latest pick; it is applied
+            // once the in-flight reload settles. Firing a
+            // second select into a running reload is exactly
+            // how the session wedges.
+            pendingAudioTrackID = trackID
+            return
+        }
+        guard trackID != engine.activeAudioTrackIndex,
+              audioTracks.contains(where: { $0.id == trackID })
+        else { return }
+        audioSwitchTargetID = trackID
+        audioSwitchPreviousID = engine.activeAudioTrackIndex
+        audioSwitchStartedAt = Date()
+        audioSwitchPosition = currentTime
+        audioSwitchWasPaused = String(describing: engine.state)
+            .contains("paused")
+        // The reload freezes the playhead legitimately; the
+        // stall watchdog must not read that as a hang (it is
+        // also explicitly exempt while a switch is in flight).
+        lastAdvanceAt = Date()
+        engine.selectAudioTrack(index: trackID)
+        audioSwitchTask?.cancel()
+        audioSwitchTask = Task { @MainActor in
+            // Poll for settlement: the active-track publisher
+            // can update optimistically before the reload has
+            // actually landed, so success requires the target
+            // active AND a settled transport state after a
+            // minimum settle window.
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: 500_000_000)
+                guard !Task.isCancelled,
+                      audioSwitchTargetID == trackID,
+                      !didStopEngine else { return }
+                let elapsed = Date().timeIntervalSince(
+                    audioSwitchStartedAt ?? Date())
+                if case .error = engine.state {
+                    failAudioSwitch()
+                    return
+                }
+                let settled = engine.state == .playing
+                    || String(describing: engine.state)
+                        .contains("paused")
+                if elapsed >= 1, settled,
+                   engine.activeAudioTrackIndex == trackID {
+                    finishAudioSwitch(engine)
+                    return
+                }
+                if elapsed >= 3, settled,
+                   engine.activeAudioTrackIndex
+                       == audioSwitchPreviousID {
+                    // Engine rejected the switch and kept the
+                    // old track playing: valid state, no
+                    // recovery needed.
+                    finishAudioSwitch(engine)
+                    return
+                }
+                if elapsed > 45 {
+                    // Reload never settled: treat as wedged
+                    // rather than spinning on a dead session.
+                    failAudioSwitch()
+                    return
+                }
+            }
+        }
+    }
+
+    private func finishAudioSwitch(_ engine: AetherEngine) {
+        audioSwitchTask?.cancel()
+        audioSwitchTask = nil
+        audioSwitchTargetID = nil
+        audioSwitchPreviousID = nil
+        audioSwitchStartedAt = nil
+        audioSwitchWasPaused = false
+        // Re-arm both watchdog deadlines from the settled
+        // switch: the reload may have reset the first-frame
+        // latch, and the original load start is long past.
+        loadStartedAt = Date()
+        lastAdvanceAt = Date()
+        lastAdvanceTime = currentTime
+        if let pending = pendingAudioTrackID {
+            pendingAudioTrackID = nil
+            if pending != engine.activeAudioTrackIndex {
+                requestAudioSwitch(engine, trackID: pending)
+            }
+        }
+    }
+
+    /// A switch reload errored or never settled. Recover in
+    /// place exactly once: stop and replace the shared engine
+    /// instance (clearing its wedged session, remembered
+    /// per-URL verdicts, audio bridge and display-criteria
+    /// state), then reload the same link at the current
+    /// position on the fresh instance. The load-time language
+    /// pick chooses the audio; the codec preference is
+    /// suppressed once so it cannot immediately re-select the
+    /// track whose switch just failed. A second failure gives
+    /// up to the native fallback and still leaves a recreated
+    /// engine behind, so later playbacks are never poisoned.
+    private func failAudioSwitch() {
+        guard !didStopEngine else { return }
+        audioSwitchTask?.cancel()
+        audioSwitchTask = nil
+        audioSwitchTargetID = nil
+        audioSwitchPreviousID = nil
+        audioSwitchStartedAt = nil
+        pendingAudioTrackID = nil
+        guard audioRecoveryCount < 1,
+              !isRecoveringAudioSwitch else {
+            RemuxEngineHost.shared.markPoisoned()
+            loadError = "audio switch failed"
+            reportFailureOnce()
+            return
+        }
+        audioRecoveryCount += 1
+        isRecoveringAudioSwitch = true
+        // Clock may have reset during the failed reload; never
+        // resume materially behind where the switch began.
+        let position = currentTime < audioSwitchPosition - 5
+            ? audioSwitchPosition : currentTime
+        let resumeAt = duration > 1
+            ? min(max(position, 0), duration - 1)
+            : max(position, 0)
+        loadStartOverride = resumeAt
+        resumePausedAfterRecovery = audioSwitchWasPaused
+        audioSwitchWasPaused = false
+        suppressAudioPreferenceOnce = true
+        RemuxEngineHost.shared.recreateEngine()
+        guard RemuxEngineHost.shared.engine != nil else {
+            isRecoveringAudioSwitch = false
+            loadError = "engine unavailable"
+            reportFailureOnce()
+            return
+        }
+        // Per-load state resets for the fresh instance; the
+        // surface remount below rebinds every publisher and
+        // reruns the load task against it.
+        loadCompleted = false
+        hasFirstFrame = false
+        loadError = nil
+        didReportFailure = false
+        state = .idle
+        cues = []
+        audioTracks = []
+        subtitleTracks = []
+        activeAudioID = nil
+        activeSubtitleID = nil
+        loadStartedAt = Date()
+        lastAdvanceAt = Date()
+        lastAdvanceTime = -1
+        engineSurfaceGeneration += 1
     }
 
     /// Hang watchdog: a remux load/stall that never errors
@@ -3475,6 +3782,18 @@ struct RemuxPlayerView: View {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled, !didReportFailure,
                   !didStopEngine, loadError == nil else { return }
+            // An audio-switch reload (or its recovery reload)
+            // legitimately freezes the playhead and may reset
+            // the first-frame latch, while loadStartedAt is the
+            // ORIGINAL load — without this exemption the 45 s
+            // first-frame deadline fired mid-switch and killed
+            // a healthy session. The switch has its own 45 s
+            // settlement deadline (requestAudioSwitch).
+            if audioSwitchTargetID != nil
+                || isRecoveringAudioSwitch {
+                lastAdvanceAt = Date()
+                continue
+            }
             if abs(currentTime - lastAdvanceTime) > 0.5 {
                 lastAdvanceTime = currentTime
                 lastAdvanceAt = Date()
@@ -3640,10 +3959,18 @@ struct RemuxPlayerView: View {
         // Force re-evaluation against THIS title's tracks,
         // whatever the shared engine published before load.
         lastAppliedSubtitleNonce = -1
-        didApplyAudioPreference = false
         didApplySubtitleFormatPreference = false
         applySubtitleSelection(engine)
-        applyAudioPreference(engine, tracks: engine.audioTracks)
+        if suppressAudioPreferenceOnce {
+            // Recovery load after a failed switch: keep the
+            // load-time language pick instead of re-selecting
+            // the track that just wedged the session.
+            suppressAudioPreferenceOnce = false
+            didApplyAudioPreference = true
+        } else {
+            didApplyAudioPreference = false
+            applyAudioPreference(engine, tracks: engine.audioTracks)
+        }
         applySubtitleFormatPreference(
             engine, tracks: engine.subtitleTracks)
     }
@@ -3695,7 +4022,7 @@ struct RemuxPlayerView: View {
         // engine's language pick instead of switching language
         // for a codec.
         if let pick, pick.id != engine.activeAudioTrackIndex {
-            engine.selectAudioTrack(index: pick.id)
+            requestAudioSwitch(engine, trackID: pick.id)
         }
     }
 
@@ -4144,7 +4471,10 @@ struct RemuxPlayerView: View {
             ForEach(audioTracks, id: \.id) { track in
                 Button {
                     onInteraction()
-                    engine?.selectAudioTrack(index: track.id)
+                    if let engine {
+                        requestAudioSwitch(engine,
+                                           trackID: track.id)
+                    }
                 } label: {
                     Label(trackLabel([track], activeID: track.id,
                                      fallback: store.tr(
@@ -4389,6 +4719,11 @@ struct RemuxPlayerView: View {
     /// back to the pre-scrub position in between.
     private func commitScrub() {
         stopScan()
+        // No seek into a running audio-switch reload.
+        guard audioSwitchTargetID == nil else {
+            cancelScrub()
+            return
+        }
         guard let target = scrubTarget, let engine else { return }
         scrubCommitTask?.cancel()
         scrubCommitTask = nil

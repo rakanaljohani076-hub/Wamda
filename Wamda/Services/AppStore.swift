@@ -49,6 +49,7 @@ final class AppStore: ObservableObject {
                 RatingsService.clearCache()
                 TrailerService.clearCache()
                 DiscoveryService.clearTrailerCache()
+                DiscoveryService.clearListMetaCache()
                 homeCatalogItems = []
             }
             // Cinema-mode setting seeds the session flag
@@ -967,15 +968,129 @@ final class AppStore: ObservableObject {
             from: posterFrames[item.metaID], adding: adding)
     }
 
-    /// Union of library + watchlist, deduped (قائمتي grid source).
+    /// Union of library + watchlist, deduped (قائمتي grid
+    /// source). Round 8: duplicates are MERGED, not
+    /// first-wins — the watchlist copy (Trakt: English title,
+    /// no poster/overview) used to shadow the richer Arabic
+    /// library copy of the same title, which is why قائمتي
+    /// read English while the rest of the app was Arabic.
     var myListItems: [MediaCollection.Item] {
-        var seen = Set<String>()
-        var result: [MediaCollection.Item] = []
-        for item in activeProfile.watchlist + activeProfile.library
-        where seen.insert(item.type + "|" + item.metaID).inserted {
-            result.append(item)
+        var order: [String] = []
+        var byKey: [String: MediaCollection.Item] = [:]
+        for item in activeProfile.library
+            + activeProfile.watchlist {
+            let key = item.type + "|" + item.metaID
+            if let existing = byKey[key] {
+                byKey[key] = Self.mergedListItem(
+                    existing, item,
+                    preferArabic: settings.language == .arabic)
+            } else {
+                order.append(key)
+                byKey[key] = item
+            }
         }
-        return result
+        return order.compactMap { byKey[$0] }
+    }
+
+    /// Merge two stored copies of one list title: Arabic
+    /// title/overview win in Arabic UI (and vice versa the
+    /// first copy wins in English UI), missing artwork/
+    /// ids/year/rating/genres fill from either side, the
+    /// earliest addedAt (sort position) is kept. Nothing is
+    /// dropped that either copy carried.
+    static func mergedListItem(
+        _ first: MediaCollection.Item,
+        _ second: MediaCollection.Item,
+        preferArabic: Bool) -> MediaCollection.Item {
+        var merged = first
+        if preferArabic,
+           !L10n.containsArabic(merged.name),
+           L10n.containsArabic(second.name) {
+            merged.name = second.name
+        }
+        if merged.poster == nil { merged.poster = second.poster }
+        if merged.background == nil {
+            merged.background = second.background
+        }
+        let overviewMissing = merged.overview?
+            .trimmingCharacters(in: .whitespaces).isEmpty ?? true
+        let arabicOverviewWins = preferArabic
+            && !(merged.overview.map(L10n.containsArabic)
+                ?? false)
+            && (second.overview.map(L10n.containsArabic)
+                ?? false)
+        if overviewMissing || arabicOverviewWins {
+            merged.overview = second.overview ?? merged.overview
+        }
+        if merged.genres == nil { merged.genres = second.genres }
+        if merged.year == nil { merged.year = second.year }
+        if merged.rating == nil { merged.rating = second.rating }
+        if merged.runtimeMinutes == nil {
+            merged.runtimeMinutes = second.runtimeMinutes
+        }
+        if merged.imdbID == nil { merged.imdbID = second.imdbID }
+        merged.addedAt = [first.addedAt, second.addedAt]
+            .compactMap { $0 }.min()
+        return merged
+    }
+
+    /// Backfill ONLY missing fields of stored list items
+    /// from TMDB-localized previews (poster/background/
+    /// imdbID/year/overview/genres when absent, name only
+    /// when it is still the bare metaID placeholder).
+    /// Existing user data is never overwritten or removed;
+    /// this just gives poster-less Trakt items artwork on
+    /// every surface (Home row, Top Shelf, tonight picker),
+    /// not only the قائمتي grid that enriched them.
+    func backfillListMetadata(from previews: [MetaPreview]) {
+        guard !previews.isEmpty, !isGuestMode else { return }
+        let byKey = Dictionary(
+            previews.map {
+                ($0.type + "|" + $0.id, $0)
+            }, uniquingKeysWith: { first, _ in first })
+        updateActiveProfile { profile in
+            func fill(_ item: inout MediaCollection.Item) {
+                guard let preview = byKey[
+                    item.type + "|" + item.metaID] else { return }
+                if item.poster == nil {
+                    item.poster = preview.poster
+                }
+                if item.background == nil {
+                    item.background = preview.background
+                }
+                if item.imdbID == nil {
+                    item.imdbID = preview.imdbID
+                }
+                if item.year == nil {
+                    item.year = preview.year?.value
+                }
+                if item.genres == nil {
+                    item.genres = preview.genres
+                }
+                if item.overview?
+                    .trimmingCharacters(in: .whitespaces)
+                    .isEmpty ?? true {
+                    item.overview = preview.description
+                }
+                if item.name == item.metaID,
+                   !preview.name.isEmpty {
+                    item.name = preview.name
+                }
+            }
+            for index in profile.library.indices {
+                fill(&profile.library[index])
+            }
+            for index in profile.watchlist.indices {
+                fill(&profile.watchlist[index])
+            }
+            for collection in profile.collections.indices {
+                for index in profile.collections[collection]
+                    .items.indices {
+                    fill(&profile.collections[collection]
+                        .items[index])
+                }
+            }
+        }
     }
 
     func toggleWatchlist(_ item: MediaCollection.Item) {
@@ -1038,10 +1153,17 @@ final class AppStore: ObservableObject {
                     }) {
                     // Fold alias spelling to the remote one,
                     // keeping local poster/name richness.
-                    if profile.watchlist[index].metaID
-                        != item.metaID {
-                        profile.watchlist[index].metaID = item.metaID
-                    }
+                    // Round 8: also fill (never overwrite)
+                    // missing fields from the remote copy, so
+                    // a sparse local entry gains what Trakt
+                    // carried instead of staying bare.
+                    let local = profile.watchlist[index]
+                    var merged = Self.mergedListItem(
+                        local, item,
+                        preferArabic: profile.settings.language
+                            == .arabic)
+                    merged.metaID = item.metaID
+                    profile.watchlist[index] = merged
                 } else {
                     profile.watchlist.append(item)
                 }
@@ -1659,6 +1781,21 @@ final class AppStore: ObservableObject {
                     }
                     return configured.insert(row.id).inserted
                 }
+            // Built-in Continue/My List rows must always have
+            // a config: an old/imported save whose homeRows
+            // predate them (or lost them to tolerant decoding)
+            // left أكمل المشاهدة with data but no row anywhere
+            // that reads configs. A hidden row keeps its
+            // config, so re-adding only ABSENT rows never
+            // un-hides a row the user hid.
+            for builtIn in HomeRowConfig.builtIns().reversed()
+            where builtIn.kind == .continueWatching
+                || builtIn.kind == .library {
+                if configured.insert(builtIn.id).inserted {
+                    profile.settings.homeRows.insert(
+                        builtIn, at: 0)
+                }
+            }
             for addon in enabledAddons {
                 for catalog in addon.manifest.catalogs ?? [] {
                     let requiresExtra = catalog.extra?.contains {
@@ -1739,19 +1876,27 @@ final class AppStore: ObservableObject {
         return result
     }
 
-    /// Progress dicts keep only plausible, recent entries:
-    /// finished/zero fractions, entries with no timestamp, and
-    /// anything untouched for 180 days are dropped; the rest
-    /// are capped newest-first. Unbounded progress was a main
+    /// Progress dicts keep only plausible entries:
+    /// finished/zero fractions are dropped; the rest are
+    /// capped newest-first. Unbounded progress was a main
     /// driver of persistence-budget blowouts.
+    ///
+    /// Round 8 (أكمل المشاهدة vanishing): entries with no
+    /// timestamp (legacy saves, some Trakt pulls) and
+    /// anything untouched for 180 days used to be DELETED
+    /// here — and prunedProfile runs on load and on every
+    /// persistence snapshot, so the deletion was permanent
+    /// and the Continue row emptied itself. Age/missing
+    /// timestamps now only affect cap ordering (oldest and
+    /// unstamped fall off first when over the cap); they
+    /// never erase a title the user is mid-way through.
     static func pruneProgress(of profile: inout Profile) {
         let now = Date().timeIntervalSince1970
-        let cutoff = now - 180 * 24 * 60 * 60
         var kept: [(String, Double, Double)] = []
         for (videoID, fraction) in profile.progress {
             let at = profile.progressUpdatedAt[videoID] ?? 0
             guard fraction.isFinite, fraction > 0,
-                  fraction < 0.95, at >= cutoff,
+                  fraction < 0.95,
                   at <= now + 24 * 60 * 60 else { continue }
             kept.append((videoID, fraction, at))
         }
@@ -1788,15 +1933,18 @@ final class AppStore: ObservableObject {
             profile.settings = sanitizedSettings(input.settings)
             pruneProgress(of: &profile)
             let now = Date().timeIntervalSince1970
+            // Same round-8 rule as pruneProgress: a continue
+            // item is dropped only for implausible progress/
+            // timestamps, never for being old or unstamped
+            // (legacy updatedAt == 0) — that erased أكمل
+            // المشاهدة on load. Order/cap handle staleness.
             profile.continueItems = profile.continueItems
                 .filter {
                     $0.progress.isFinite
                         && $0.progress > 0 && $0.progress < 0.95
                         && $0.updatedAt.isFinite
-                        && $0.updatedAt > 0
                         && $0.updatedAt <= now + 86_400
-                        && now - $0.updatedAt
-                            <= 180 * 24 * 60 * 60
+                        && !$0.metaID.isEmpty
                 }
             profile.personalRatings = profile.personalRatings
                 .filter { (1...5).contains($0.value) }

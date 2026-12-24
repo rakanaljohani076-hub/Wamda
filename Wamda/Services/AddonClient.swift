@@ -241,6 +241,26 @@ struct AddonClient {
         return merged
     }
 
+    /// Single-request meta for trailer lookup (round 8).
+    /// The full `meta(...)` Arabic-retry chain (up to four
+    /// sequential requests, 16 s budget) is right for the
+    /// detail page but made poster-focus preview arrive
+    /// long after the dwell delay — the user had already
+    /// moved on. A trailer URL does not need localized
+    /// fields, so one plain request (Accept-Language still
+    /// rides along via `get`) is enough.
+    func trailerMeta(addon: InstalledAddon, type: String,
+                     id: String) async -> MetaDetail? {
+        let url = resourceURL(
+            addon: addon, resource: "meta", type: type, id: id)
+        let response: MetaResponse? = try? await get(
+            url, timeout: 8, maxBytes: 8_000_000)
+        guard let meta = response?.meta,
+              !meta.id.isEmpty || !meta.name.isEmpty
+        else { return nil }
+        return meta
+    }
+
     /// True while a headline field is present but not Arabic
     /// (name OR description — either missing Arabic is worth a
     /// retry). A description that is simply absent everywhere
