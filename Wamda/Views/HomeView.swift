@@ -2054,9 +2054,11 @@ struct HomeView: View {
     /// of leaving a blank slot.
     @ViewBuilder
     private func heroTitle(_ meta: MetaPreview) -> some View {
-        let logoURL = meta.logo?
+        let logoString = meta.logo?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil }
+        let logoURL = logoString.flatMap {
+            $0.hasPrefix("http") ? URL(string: $0) : nil
+        }
         ZStack(alignment: .bottomLeading) {
             if let logoURL {
                 AsyncImage(url: logoURL) { phase in
