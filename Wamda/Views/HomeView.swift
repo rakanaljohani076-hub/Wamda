@@ -1751,7 +1751,7 @@ struct HomeView: View {
             homeBodyHandler5()
         }
         )
-        .onChange(of: rowItems) {
+        .onChange(of: rowItems) { oldItems, newItems in
             homeRowItemsChanged(oldItems: oldItems, newItems: newItems)
         }
         .onChange(of: recommendations) { _, _ in
@@ -1772,7 +1772,7 @@ struct HomeView: View {
         .onChange(of: store.settings.language) { _, _ in
             homeBodyHandler6()
         }
-        .onChange(of: store.enabledAddons.isEmpty) {
+        .onChange(of: store.enabledAddons.isEmpty) { _, empty in
             homeEnabledAddonsChanged(empty: empty)
         }
         )
@@ -1790,7 +1790,7 @@ struct HomeView: View {
             homeDisappeared()
         }
         )
-        .onChange(of: focus) {
+        .onChange(of: focus) { _, newFocus in
             homeFocusChanged(newFocus: newFocus)
         }
         .onChange(of: displayedHero?.typeScopedID) { _, _ in
@@ -1814,7 +1814,7 @@ struct HomeView: View {
                 focus = nil
             }
         }
-        .onChange(of: focusBlocked) {
+        .onChange(of: focusBlocked) { _, blocked in
             homeFocusBlockedChanged(blocked: blocked)
         }
         )
@@ -1829,7 +1829,7 @@ struct HomeView: View {
             TonightView().environmentObject(store)
         }
         )
-        .onChange(of: showTonight) {
+        .onChange(of: showTonight) { _, shown in
             homeShowTonightChanged(shown: shown)
         }
         .sheet(item: $selectedPlatform) { platform in
@@ -1837,7 +1837,7 @@ struct HomeView: View {
                 .environmentObject(store)
         }
         )
-        .onChange(of: selectedPlatform?.id) {
+        .onChange(of: selectedPlatform?.id) { _, platformID in
             homeSelectedPlatformChanged(platformID: platformID)
         }
     }
