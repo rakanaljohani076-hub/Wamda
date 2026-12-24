@@ -254,6 +254,7 @@ enum PosterSize: String, Codable, CaseIterable, Identifiable {
 /// serif -> Damascus. If a named font is ever missing on a tvOS
 /// build, Font.custom falls back to the system font automatically.
 enum FontChoice: String, Codable, CaseIterable, Identifiable {
+    case readexPro
     case geezaPro, alNile, damascus
     case helveticaNeue, avenirNext, futura
     var id: String { rawValue }
@@ -261,6 +262,7 @@ enum FontChoice: String, Codable, CaseIterable, Identifiable {
     /// PostScript name as installed on tvOS.
     var fontName: String {
         switch self {
+        case .readexPro: return "ReadexPro-Regular"
         case .geezaPro: return "GeezaPro"
         case .alNile: return "AlNile"
         case .damascus: return "Damascus"
@@ -271,6 +273,7 @@ enum FontChoice: String, Codable, CaseIterable, Identifiable {
     }
     var label: String {
         switch self {
+        case .readexPro: return "Readex Pro"
         case .geezaPro: return "Geeza Pro"
         case .alNile: return "Al Nile"
         case .damascus: return "Damascus"
@@ -281,7 +284,7 @@ enum FontChoice: String, Codable, CaseIterable, Identifiable {
     }
     var supportsArabic: Bool {
         switch self {
-        case .geezaPro, .alNile, .damascus: return true
+        case .readexPro, .geezaPro, .alNile, .damascus: return true
         case .helveticaNeue, .avenirNext, .futura: return false
         }
     }
@@ -291,21 +294,53 @@ enum FontChoice: String, Codable, CaseIterable, Identifiable {
     var design: Font.Design { .default }
 
     func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        Font.custom(fontName, size: size).weight(weight)
+        if self == .readexPro {
+            // Real bundled instances (Assets/Fonts, OFL):
+            // light body/synopsis, regular text, medium/
+            // semibold/bold menus, titles and buttons.
+            let name: String
+            switch weight {
+            case .ultraLight, .thin, .light:
+                name = "ReadexPro-Light"
+            case .medium:
+                name = "ReadexPro-Medium"
+            case .semibold:
+                name = "ReadexPro-SemiBold"
+            case .bold, .heavy, .black:
+                name = "ReadexPro-Bold"
+            default:
+                name = "ReadexPro-Regular"
+            }
+            return Font.custom(name, size: size)
+        }
+        return Font.custom(fontName, size: size).weight(weight)
     }
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
-        switch raw {
-        case "system": self = .geezaPro
-        case "rounded": self = .avenirNext
-        case "serif": self = .damascus
-        default: self = FontChoice(rawValue: raw) ?? .geezaPro
+        if raw.hasPrefix("v2:") {
+            self = FontChoice(
+                rawValue: String(raw.dropFirst(3))) ?? .readexPro
+        } else {
+            // Round 9: Readex Pro is the app font. Saved
+            // pre-Readex choices migrate to it once; a later
+            // explicit Settings pick encodes as v2: and sticks.
+            self = .readexPro
         }
     }
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
+        try container.encode("v2:" + rawValue)
+    }
+}
+
+extension Font {
+    /// App text font (Readex Pro, bundled): menus, synopses
+    /// and all app text. SF Symbol images keep .system so
+    /// glyphs render; monospaced code/number sites too.
+    static func readex(size: CGFloat,
+                       weight: Font.Weight = .regular) -> Font {
+        FontChoice.readexPro.font(size: size, weight: weight)
     }
 }
 
@@ -505,7 +540,7 @@ enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     }
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
-        try container.encode(rawValue)
+        try container.encode("v2:" + rawValue)
     }
 }
 
@@ -665,7 +700,7 @@ struct CustomizationSettings: Codable, Hashable {
     /// original), decoded at display size — independent of the
     /// row poster quality above. Default on.
     var detailArtworkMaxQuality: Bool = true
-    var fontChoice: FontChoice = .geezaPro
+    var fontChoice: FontChoice = .readexPro
     var textSize: TextSizeChoice = .standard
     /// Numeric text size 30...200 (%). `textScale` is the value new
     /// code should multiply font sizes by; legacy `textSize` is kept
@@ -678,7 +713,7 @@ struct CustomizationSettings: Codable, Hashable {
     /// Show the title under posters (default off, clean posters).
     var showPosterTitle: Bool = false
     /// Subtitle font (same tvOS font list as the UI font).
-    var subtitleFontChoice: FontChoice = .geezaPro
+    var subtitleFontChoice: FontChoice = .readexPro
     /// Debrid provider for infoHash streams (key in Keychain only).
     var debridProvider: DebridProvider = .none
     /// Automatically resolve infoHash streams via debrid on play.

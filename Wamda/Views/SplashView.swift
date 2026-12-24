@@ -77,7 +77,7 @@ struct SplashView: View {
                 .opacity(lettersShown > 0 ? 1 : 0)
             ForEach(Array(letters.enumerated()), id: \.offset) { index, letter in
                 Text(letter)
-                    .font(.system(size: 160, weight: .bold, design: .rounded))
+                    .font(.readex(size: 160, weight: .bold))
                     .kerning(-2)
                     .foregroundColor(.white)
                     // The W sits tight against the "a".

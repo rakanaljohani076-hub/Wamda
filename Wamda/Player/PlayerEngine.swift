@@ -1271,7 +1271,7 @@ enum BestSubtitlePipeline {
 
     static func parseCues(data: Data) -> [SubtitleCueTiming] {
         let text = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .windowsCP1256)
+            ?? String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.windowsArabic.rawValue))))
             ?? String(data: data, encoding: .isoLatin1)
             ?? ""
         var cues: [SubtitleCueTiming] = []
@@ -1826,12 +1826,12 @@ struct PlayerView: View {
                             titleFontSize: 56)
                     } else {
                         Text(request.title)
-                            .font(.system(size: 44, weight: .heavy))
+                            .font(.readex(size: 44, weight: .heavy))
                             .foregroundColor(.white).lineLimit(1)
                     }
                     if !request.subtitleLine.isEmpty {
                         Text(request.subtitleLine)
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(.readex(size: 24, weight: .semibold))
                             .foregroundColor(.white.opacity(0.85))
                     }
                 }
@@ -1858,7 +1858,7 @@ struct PlayerView: View {
             if let failureMessage, !isExiting {
                 VStack {
                     Text(failureMessage)
-                        .font(.system(size: 27, weight: .semibold))
+                        .font(.readex(size: 27, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 32)
                         .padding(.vertical, 16)
@@ -1875,7 +1875,7 @@ struct PlayerView: View {
                     Button(store.tr("إعادة المحاولة", "Retry")) {
                         retryAfterFailure()
                     }
-                    .font(.system(size: 27, weight: .semibold))
+                    .font(.readex(size: 27, weight: .semibold))
                     .buttonStyle(SnowyGlassFocusButtonStyle(
                         cornerRadius: 14, scale: 1.06))
                     .foregroundColor(.white)
@@ -2449,7 +2449,7 @@ struct PlayerView: View {
                         } label: {
                             Label(skipTitle(segment.kind),
                                   systemImage: "forward.end.fill")
-                                .font(.system(size: 22, weight: .semibold))
+                                .font(.readex(size: 22, weight: .semibold))
                                 .padding(.horizontal, 22)
                                 .padding(.vertical, 10)
                                 .frostedGlass(cornerRadius: 999)
@@ -2777,7 +2777,9 @@ struct PlayerView: View {
             async let fileOK = verifySubtitleFile(chosen)
             async let activeOK = waitForActiveSubtitle(
                 matching: chosen.trackName)
-            return await fileOK && activeOK
+            let fileVerified = await fileOK
+            let activeVerified = await activeOK
+            return fileVerified && activeVerified
         }
 
         if language == "original" {
@@ -2882,7 +2884,9 @@ struct PlayerView: View {
             provisional.subtitle)
         async let activeOK = waitForActiveSubtitle(
             matching: provisional.subtitle.trackName)
-        let provisionalOK = await fileOK && activeOK
+        let fileVerified = await fileOK
+        let activeVerified = await activeOK
+        let provisionalOK = fileVerified && activeVerified
         guard generation == playbackGeneration,
               !Task.isCancelled else { return provisionalOK }
 
@@ -3081,7 +3085,7 @@ struct PlayerView: View {
                     systemImage: subtitleToast
                         ? "checkmark.circle.fill"
                         : "exclamationmark.circle.fill")
-                    .font(.system(size: 27, weight: .semibold))
+                    .font(.readex(size: 27, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 30)
                     .padding(.vertical, 14)
@@ -3183,7 +3187,7 @@ struct PlayerView: View {
             Text(store.tr(
                 "المزامنة تختار أفضل ترجمة: المدمجة أولاً، ثم ملف خارجي مطابق لإصدار الرابط، وتتحقق من توقيته مقابل ملف إنجليزي إن وجد وتضبط الإزاحة تلقائياً — وتتعلم من اختيارك اليدوي.",
                 "Sync picks the best subtitle: embedded first, then the external file matching this release, verifies its timing against an English file when available, auto-applies the offset, and learns from your manual picks."))
-                .font(.system(size: 23))
+                .font(.readex(size: 23))
                 .foregroundColor(.white.opacity(0.7))
         }
     }
@@ -3397,14 +3401,14 @@ struct PlayerView: View {
                     .frame(width: 340, height: 440)
                 VStack(spacing: 8) {
                     Text(request.title)
-                        .font(.system(size: 34, weight: .bold))
+                        .font(.readex(size: 34, weight: .bold))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                     Text(store.tr(
                         "المتبقي \(Self.clockText(remaining)) — ينتهي الساعة \(Self.timeText(finish))",
                         "\(Self.clockText(remaining)) left — finishes at \(Self.timeText(finish))"))
-                        .font(.system(size: 24, weight: .medium))
+                        .font(.readex(size: 24, weight: .medium))
                         .foregroundColor(.white.opacity(0.85))
                 }
                 .padding(.horizontal, 36)
@@ -3432,7 +3436,7 @@ struct PlayerView: View {
                 Text(store.tr(
                     "المتبقي \(Self.clockText(remaining)) • ينتهي الساعة \(Self.timeText(finish))",
                     "\(Self.clockText(remaining)) left • Ends at \(Self.timeText(finish))"))
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.readex(size: 24, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
@@ -3507,7 +3511,7 @@ struct PlayerView: View {
                 } label: {
                     Label(store.tr("أدوات المشغّل", "Player Tools"),
                           systemImage: "slider.horizontal.3")
-                        .font(.system(size: 27, weight: .semibold))
+                        .font(.readex(size: 27, weight: .semibold))
                         .padding(.horizontal, 22)
                         .padding(.vertical, 12)
                         .frostedGlass(cornerRadius: 14)
@@ -3537,7 +3541,7 @@ struct PlayerView: View {
             action()
         } label: {
             Label(title, systemImage: symbol)
-                .font(.system(size: 25, weight: .semibold))
+                .font(.readex(size: 25, weight: .semibold))
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
                 .frostedGlass(cornerRadius: 14)
@@ -3629,7 +3633,7 @@ struct PlayerView: View {
                 Text(store.tr(
                     "بافر عميق، بدون ساعة/إحصائيات، واجهة خافتة — ويرجع كل شي بعد الخروج",
                     "Deep buffer, no clock/stats, dimmed chrome — restored after"))
-                    .font(.system(size: 23))
+                    .font(.readex(size: 23))
                     .foregroundColor(.white.opacity(0.7))
             }
             HStack(spacing: 18) {
@@ -3644,7 +3648,7 @@ struct PlayerView: View {
             }
             if showStats {
                 Text(compactStats)
-                    .font(.system(size: 23, weight: .semibold))
+                    .font(.readex(size: 23, weight: .semibold))
                     .foregroundColor(.white.opacity(0.85))
                     .environment(\.layoutDirection, .leftToRight)
             }
@@ -3652,12 +3656,12 @@ struct PlayerView: View {
                 Text(store.tr(
                     "ملاحظة: ملفات الترجمة الخارجية وإزاحة الصوت/الترجمة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس، وهنا تُختار الترجمة المدمجة. السرعة ومؤقت النوم يشتغلان في الاثنين.",
                     "Note: external subtitle files and audio/subtitle offsets are unavailable in the fast Apple player — they work in the remux player; here the embedded subtitle is selected. Speed and sleep timer work in both."))
-                    .font(.system(size: 23))
+                    .font(.readex(size: 23))
                     .foregroundColor(.white.opacity(0.75))
                     .frame(maxWidth: 1050, alignment: .leading)
             }
         }
-        .font(.system(size: 27))
+        .font(.readex(size: 27))
         .foregroundColor(.white)
         .padding(30)
         .frostedGlass(cornerRadius: 22)
@@ -3712,7 +3716,7 @@ struct PlayerView: View {
     private var statsOverlay: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
-                .font(.system(size: 27, weight: .bold))
+                .font(.readex(size: 27, weight: .bold))
                 .foregroundColor(Color.white)
             if let bitrate = stats.bitrateMbps,
                bitrate.isFinite, bitrate > 0 {
@@ -3773,10 +3777,10 @@ struct PlayerView: View {
                 .font(.system(size: 64))
             Text(store.tr("هذا الرابط غير قابل للتشغيل مباشرة",
                           "This stream has no direct playable URL"))
-                .font(.system(size: 34, weight: .semibold))
+                .font(.readex(size: 34, weight: .semibold))
                 .multilineTextAlignment(.center)
             Button(store.tr("رجوع", "Back")) { dismiss() }
-                .font(.system(size: 28, weight: .semibold))
+                .font(.readex(size: 28, weight: .semibold))
                 .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 16, scale: 1.06))
         }
         .foregroundColor(.white)
@@ -5863,7 +5867,7 @@ struct RemuxPlayerView: View {
                     titleFontSize: 58)
             } else {
                 Text(request.title)
-                    .font(.system(size: 44, weight: .heavy))
+                    .font(.readex(size: 44, weight: .heavy))
                     .foregroundColor(.white)
                     .lineLimit(1).minimumScaleFactor(0.7)
                     .shadow(color: .black.opacity(0.8),
@@ -5871,7 +5875,7 @@ struct RemuxPlayerView: View {
             }
             if !request.subtitleLine.isEmpty {
                 Text(request.subtitleLine)
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.readex(size: 24, weight: .semibold))
                     .foregroundColor(.white.opacity(0.85))
                     .shadow(color: .black.opacity(0.8), radius: 6, y: 1)
             }
@@ -5934,7 +5938,7 @@ struct RemuxPlayerView: View {
                     }
                 }
             }
-            .font(.system(size: 26))
+            .font(.readex(size: 26))
             .foregroundColor(.white)
             .buttonStyle(SnowyGlassFocusButtonStyle(
                 cornerRadius: 14, scale: 1.08))
@@ -5968,7 +5972,7 @@ struct RemuxPlayerView: View {
                 Text(store.tr(
                     "المتبقي \(Self.formatTime(remaining)) • ينتهي الساعة \(Self.clockText(finish))",
                     "\(Self.formatTime(remaining)) left • Ends at \(Self.clockText(finish))"))
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.readex(size: 20, weight: .medium))
                     .foregroundColor(.white.opacity(0.75))
                     .lineLimit(1)
                     .shadow(color: .black.opacity(0.8),
@@ -5980,7 +5984,7 @@ struct RemuxPlayerView: View {
             audioMenu
         }
         .frame(height: PlayerChromeLayout.belowRowHeight)
-        .font(.system(size: 22, weight: .semibold))
+        .font(.readex(size: 22, weight: .semibold))
         .foregroundColor(.white)
         .buttonStyle(SnowyGlassFocusButtonStyle(
             cornerRadius: 999, scale: 1.06))

@@ -28,3 +28,10 @@ reproduce: https://github.com/superuser404notfound/FFmpegBuild/tree/main/LICENSE
 This is a personal, sideloaded build (unsigned IPA signed by the owner with
 Signulous), not an App Store distribution; the attributions above are kept
 regardless.
+
+## Readex Pro font
+
+Bundled app font (Light/Regular/Medium/SemiBold/Bold), from Google Fonts.
+Copyright 2018 The Readex Pro Project Authors, licensed under the SIL
+Open Font License 1.1; full text in `Assets/Fonts/OFL.txt` (also copied
+into the app bundle as `ReadexPro-OFL.txt`).

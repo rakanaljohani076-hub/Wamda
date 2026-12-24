@@ -1446,7 +1446,7 @@ struct SearchView: View {
             // Fixed glyph size: the 200% text-size setting
             // would overflow a 12-across Arabic row.
             Text(key)
-                .font(.system(size: 30, weight: .semibold))
+                .font(.readex(size: 30, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
@@ -1510,8 +1510,7 @@ struct SearchView: View {
                                       weight: .semibold))
                 } else {
                     Text(title ?? "")
-                        .font(.system(size: 26,
-                                      weight: .semibold))
+                        .font(.readex(size: 26, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                 }

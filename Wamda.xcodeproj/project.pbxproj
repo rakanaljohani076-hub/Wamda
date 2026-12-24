@@ -177,6 +177,17 @@
 			shellPath = /bin/sh;
 			shellScript = "# WamdaTopShelf/Info.plist carries literal 1.0/1 (GENERATE_INFOPLIST_FILE=NO), so the extension shipped a stale version while the app moved on. Stamp the built appex with this target's MARKETING_VERSION/CURRENT_PROJECT_VERSION, which are kept in sync with the app target (0.2.8/38). Codemagic packaging verifies the result and fails on mismatch.\nPLIST=\"$BUILT_PRODUCTS_DIR/$INFOPLIST_PATH\"\nif [ -f \"$PLIST\" ]; then\n  /usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString $MARKETING_VERSION\" \"$PLIST\"\n  /usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $CURRENT_PROJECT_VERSION\" \"$PLIST\"\n  echo \"Top Shelf version synced: $MARKETING_VERSION ($CURRENT_PROJECT_VERSION)\"\nelse\n  echo \"warning: Top Shelf Info.plist not found at $PLIST; version not synced\" >&2\nfi\n";
 		};
+		FF0000000000000000000001 /* Embed Readex Pro Fonts */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			name = "Embed Readex Pro Fonts";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# Readex Pro (OFL, Assets/Fonts/OFL.txt) ships as base64 text masters like the app icon, so the repo stays text-only for snapshot pushes. Decode the five weights into the app bundle root, where Info.plist UIAppFonts registers them. Fail the build if any weight is missing instead of silently falling back to the system font.\nset -eu\nDEST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$DEST\"\nfor name in Light Regular Medium SemiBold Bold; do\n  src=\"$SRCROOT/Assets/Fonts/ReadexPro-$name.ttf.b64\"\n  out=\"$DEST/ReadexPro-$name.ttf\"\n  base64 -D -i \"$src\" -o \"$out\"\n  test -s \"$out\"\n  echo \"ReadexPro-$name.ttf embedded ($(stat -f%z \"$out\") bytes)\"\ndone\ncp \"$SRCROOT/Assets/Fonts/OFL.txt\" \"$DEST/ReadexPro-OFL.txt\"\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXNativeTarget section */
@@ -189,6 +200,7 @@
 				AA0000000000000000000005 /* Frameworks */,
 				AA0000000000000000000004 /* Resources */,
 				BB0000000000000000000028 /* Embed App Extensions */,
+				FF0000000000000000000001 /* Embed Readex Pro Fonts */,
 			);
 			buildRules = (
 			);

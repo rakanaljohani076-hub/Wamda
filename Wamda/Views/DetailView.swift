@@ -943,7 +943,7 @@ struct DetailView: View {
             Text(store.tr(
                 "ما قدرنا نجلب تفاصيل هذا العنوان من إضافاتك (الحلقات/الطاقم/التقييمات).",
                 "Could not load this title's details from your add-ons (episodes/cast/ratings)."))
-                .font(.system(size: 27))
+                .font(.readex(size: 27))
                 .foregroundColor(.white)
                 .fixedSize(horizontal: false, vertical: true)
             Button {
@@ -1256,12 +1256,11 @@ struct DetailView: View {
                 HStack(alignment: .top, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(store.tr("المصادر", "Sources"))
-                            .font(.system(size: 26,
-                                          weight: .semibold))
+                            .font(.readex(size: 26, weight: .semibold))
                             .foregroundColor(
                                 Color.white.opacity(0.65))
                         Text(meta.name)
-                            .font(.system(size: 40, weight: .bold))
+                            .font(.readex(size: 40, weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
@@ -1276,8 +1275,7 @@ struct DetailView: View {
                                         "حلقة لم تشاهدها بعد",
                                         "Unwatched episode")
                                     : activeVideo.displayTitle))
-                                .font(.system(size: 27,
-                                              weight: .medium))
+                                .font(.readex(size: 27, weight: .medium))
                                 .foregroundColor(
                                     Color.white.opacity(0.85))
                                 .lineLimit(1)
@@ -1285,8 +1283,7 @@ struct DetailView: View {
                         } else if let year = meta.displayYear,
                                   !year.isEmpty {
                             Text(year)
-                                .font(.system(size: 27,
-                                              weight: .medium))
+                                .font(.readex(size: 27, weight: .medium))
                                 .foregroundColor(
                                     Color.white.opacity(0.85))
                                 .lineLimit(1)
@@ -1295,7 +1292,7 @@ struct DetailView: View {
                             Text(store.tr(
                                 "\(displayedStreams.count) مصدر",
                                 "\(displayedStreams.count) sources"))
-                                .font(.system(size: 24))
+                                .font(.readex(size: 24))
                                 .foregroundColor(
                                     Color.white.opacity(0.6))
                         }
@@ -1581,14 +1578,14 @@ struct DetailView: View {
                         }
                     }
                 }
-                .font(.system(size: 29, weight: .semibold))
+                .font(.readex(size: 29, weight: .semibold))
                 .foregroundColor(Color.white.opacity(0.92))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 1320, alignment: .leading)
             }
             if let secondaryMetaLine {
                 Text(secondaryMetaLine)
-                    .font(.system(size: 27, weight: .medium))
+                    .font(.readex(size: 27, weight: .medium))
                     .foregroundColor(Color.white.opacity(0.75))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1632,7 +1629,7 @@ struct DetailView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(description)
-                            .font(.system(size: 27))
+                            .font(.readex(size: 27))
                             .foregroundColor(
                                 Color.white.opacity(0.92))
                             .lineSpacing(6)
@@ -1674,7 +1671,7 @@ struct DetailView: View {
                 }
             } else {
                 Text(description)
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
                     .foregroundColor(Color.white.opacity(0.92))
                     .lineSpacing(6)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1737,7 +1734,7 @@ struct DetailView: View {
                                              ? store.tr("إخراج",
                                                         "Director")
                                              : role)
-                                            .font(.system(size: 23))
+                                            .font(.readex(size: 23))
                                             .foregroundColor(
                                                 Color.white
                                                     .opacity(0.65))
@@ -1772,7 +1769,7 @@ struct DetailView: View {
                   !cast.isEmpty {
             Text(store.tr("بطولة: ", "Cast: ")
                  + cast.prefix(6).joined(separator: "، "))
-                .font(.system(size: 27))
+                .font(.readex(size: 27))
                 .foregroundColor(Color.white.opacity(0.8))
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1781,7 +1778,7 @@ struct DetailView: View {
             Text(store.tr(
                 "الإضافة ما وفّرت طاقم عمل لهذا العنوان. الصور والأدوار تظهر إذا حفظت توكن TMDB في قسم ربط خدمات التقييم/المزامنة وكان للعنوان معرّف IMDb/TMDB.",
                 "The add-on provided no cast for this title. Photos and roles appear with a TMDB token saved in Rating Services/Sync and an IMDb/TMDB id."))
-                .font(.system(size: 25))
+                .font(.readex(size: 25))
                 .foregroundColor(store.palette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 1240, alignment: .leading)
@@ -1939,7 +1936,7 @@ struct DetailView: View {
                 HStack(spacing: 16) {
                     Text(store.tr("أفضل رابط: \(best.addonName)",
                                   "Best stream: \(best.addonName)"))
-                        .font(.system(size: 24, weight: .medium))
+                        .font(.readex(size: 24, weight: .medium))
                         .foregroundColor(store.palette.secondaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -1948,7 +1945,7 @@ struct DetailView: View {
             } else if isLoadingStreams {
                 Text(store.tr("جارٍ جلب الروابط…",
                               "Loading streams…"))
-                    .font(.system(size: 24))
+                    .font(.readex(size: 24))
                     .foregroundColor(store.palette.secondaryText)
             }
 
@@ -1958,14 +1955,14 @@ struct DetailView: View {
                 Label(store.tr("ترجمة عربية متوفرة",
                                "Arabic subtitles available"),
                       systemImage: "captions.bubble.fill")
-                    .font(.system(size: 24, weight: .medium))
+                    .font(.readex(size: 24, weight: .medium))
                     .foregroundColor(Color.white)
                     .lineLimit(1)
             }
 
             if let actionNote {
                 Text(actionNote)
-                    .font(.system(size: 25))
+                    .font(.readex(size: 25))
                     .foregroundColor(store.palette.secondaryText)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1976,7 +1973,7 @@ struct DetailView: View {
                 HStack(spacing: 14) {
                     if debridResolving { ProgressView() }
                     Text(debridStatus)
-                        .font(.system(size: 25, weight: .medium))
+                        .font(.readex(size: 25, weight: .medium))
                         .foregroundColor(Color.white)
                         .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2414,7 +2411,7 @@ struct DetailView: View {
     private var episodesSection: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text(store.tr("الحلقات", "Episodes"))
-                .font(.system(size: 38, weight: .bold))
+                .font(.readex(size: 38, weight: .bold))
                 .foregroundColor(.white)
             // Seasons selector chips (الموسم 1، الموسم 2…)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -2616,7 +2613,7 @@ struct DetailView: View {
                                        "Unwatched episode")
                          : "\(video.episodeNumber ?? 0). "
                             + video.displayTitle)
-                        .font(.system(size: 30, weight: .semibold))
+                        .font(.readex(size: 30, weight: .semibold))
                         .foregroundColor(store.palette.primaryText)
                         .lineLimit(2)
                         .minimumScaleFactor(0.85)
@@ -2624,7 +2621,7 @@ struct DetailView: View {
                         .frame(width: 480, alignment: .leading)
                     if let finale {
                         Text(finale)
-                            .font(.system(size: 24, weight: .bold))
+                            .font(.readex(size: 24, weight: .bold))
                             .foregroundColor(.black)
                             .lineLimit(1)
                             .padding(.horizontal, 14)
@@ -2637,7 +2634,7 @@ struct DetailView: View {
                     if !hideDetails,
                        let overview = episodeOverview(video) {
                         Text(overview)
-                            .font(.system(size: 24))
+                            .font(.readex(size: 24))
                             .foregroundColor(
                                 store.palette.secondaryText)
                             .lineSpacing(4)
@@ -2649,7 +2646,7 @@ struct DetailView: View {
                     }
                     if let released = video.released {
                         Text(airDateText(released))
-                            .font(.system(size: 24))
+                            .font(.readex(size: 24))
                             .foregroundColor(
                                 store.palette.secondaryText)
                             .lineLimit(1)
@@ -2775,7 +2772,7 @@ struct DetailView: View {
     private var castSection: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text(store.tr("طاقم العمل", "Cast & Crew"))
-                .font(.system(size: 38, weight: .bold))
+                .font(.readex(size: 38, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
             if !castLoaded {
                 ProgressView()
@@ -2783,7 +2780,7 @@ struct DetailView: View {
                 Text(store.tr(
                     "الإضافة ما وفّرت طاقم عمل لهذا العنوان. الصور والأدوار تظهر إذا حفظت توكن TMDB في قسم المزامنة وكان للعنوان معرّف IMDb/TMDB.",
                     "The add-on provided no cast for this title. Photos and roles appear with a TMDB token saved in Sync and an IMDb/TMDB id."))
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
                     .foregroundColor(store.palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 1500, alignment: .leading)
@@ -2808,8 +2805,7 @@ struct DetailView: View {
                                                height: 360)
                                         .cornerRadius(18)
                                     Text(person.name)
-                                        .font(.system(size: 26,
-                                                      weight: .semibold))
+                                        .font(.readex(size: 26, weight: .semibold))
                                         .foregroundColor(
                                             store.palette.primaryText)
                                         .lineLimit(2)
@@ -2822,7 +2818,7 @@ struct DetailView: View {
                                         Text(person.isDirector
                                              ? store.tr("إخراج", "Director")
                                              : role)
-                                            .font(.system(size: 23))
+                                            .font(.readex(size: 23))
                                             .foregroundColor(
                                                 store.palette.secondaryText)
                                             .lineLimit(2)
@@ -2863,12 +2859,12 @@ struct DetailView: View {
         } else if similarLoaded {
             VStack(alignment: .leading, spacing: 12) {
                 Text(store.tr("قد يعجبك أيضًا", "You May Also Like"))
-                    .font(.system(size: 38, weight: .bold))
+                    .font(.readex(size: 38, weight: .bold))
                     .foregroundColor(.white)
                 Text(store.tr(
                     "ما لقينا عناوين مشابهة من إضافاتك لهذا العمل.",
                     "No similar titles found from your add-ons for this title."))
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
                     .foregroundColor(.white.opacity(0.7))
             }
         }
@@ -2881,14 +2877,14 @@ struct DetailView: View {
         let displayed = displayedStreams
         return VStack(alignment: .leading, spacing: 20) {
             Text(store.tr("المصدر — روابط المشاهدة من إضافاتك", "Source — streams from your add-ons"))
-                .font(.system(size: 38, weight: .bold))
+                .font(.readex(size: 38, weight: .bold))
                 .foregroundColor(.white)
                 .lineLimit(2)
                 .minimumScaleFactor(0.85)
 
             if let externalPlayerMessage {
                 Text(externalPlayerMessage)
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
                     .foregroundColor(Color.white)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2899,7 +2895,7 @@ struct DetailView: View {
                 HStack(spacing: 14) {
                     if debridResolving { ProgressView() }
                     Text(debridStatus)
-                        .font(.system(size: 27, weight: .medium))
+                        .font(.readex(size: 27, weight: .medium))
                         .foregroundColor(Color.white)
                         .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2910,7 +2906,7 @@ struct DetailView: View {
             if store.enabledAddons.isEmpty {
                 Text(store.tr("لا توجد إضافات مثبتة بعد.",
                               "No add-ons installed yet."))
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
                     .foregroundColor(store.palette.secondaryText)
             } else if streamGroups.isEmpty {
                 if isLoadingStreams {
@@ -2926,14 +2922,14 @@ struct DetailView: View {
                              : store.tr(
                                 "إضافاتك ما رجّعت روابط لهذا العنوان.",
                                 "Your add-ons returned no streams for this title."))
-                            .font(.system(size: 27))
+                            .font(.readex(size: 27))
                             .foregroundColor(
                                 store.palette.secondaryText)
                             .fixedSize(horizontal: false,
                                        vertical: true)
                         if !streamDiagnostics.isEmpty {
                             Text(streamDiagnostics)
-                                .font(.system(size: 23))
+                                .font(.readex(size: 23))
                                 .foregroundColor(
                                     store.palette
                                         .secondaryText)
@@ -2967,7 +2963,7 @@ struct DetailView: View {
                         Text(store.tr(
                             "جارٍ جلب روابط إضافية من باقي إضافاتك…",
                             "Still loading streams from your other add-ons…"))
-                            .font(.system(size: 25))
+                            .font(.readex(size: 25))
                             .foregroundColor(
                                 store.palette.secondaryText)
                     }
@@ -2975,7 +2971,7 @@ struct DetailView: View {
                 mySettingsCard
                 if let mySettingsNote {
                     Text(mySettingsNote)
-                        .font(.system(size: 27))
+                        .font(.readex(size: 27))
                         .foregroundColor(.white.opacity(0.85))
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: 1500, alignment: .leading)
@@ -3011,7 +3007,7 @@ struct DetailView: View {
                 .focusSection()
                 if let speedTestText {
                     Text(speedTestText)
-                        .font(.system(size: 27))
+                        .font(.readex(size: 27))
                         .foregroundColor(store.palette.secondaryText)
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
@@ -3019,7 +3015,7 @@ struct DetailView: View {
                     Text(store.tr(
                         "ما في روابط تطابق الفلترة الحالية.",
                         "No streams match the current filters."))
-                        .font(.system(size: 27))
+                        .font(.readex(size: 27))
                         .foregroundColor(store.palette.secondaryText)
                 } else {
                     // ONE flat list in displayed order.
@@ -3264,11 +3260,11 @@ struct DetailView: View {
                          ? store.tr("إعداداتي — تشغيل في Infuse",
                                     "My Settings — Play in Infuse")
                          : store.tr("إعداداتي", "My Settings"))
-                        .font(.system(size: 36, weight: .bold))
+                        .font(.readex(size: 36, weight: .bold))
                         .lineLimit(2)
                         .minimumScaleFactor(0.85)
                     Text(mySettingsFilterSummary)
-                        .font(.system(size: 24, weight: .medium))
+                        .font(.readex(size: 24, weight: .medium))
                         .foregroundColor(.white.opacity(0.8))
                         .lineLimit(2)
                         .minimumScaleFactor(0.85)
@@ -3277,8 +3273,7 @@ struct DetailView: View {
                         Text(store.tr(
                             "الرابط المطابق: \(matched.stream.displayName) — \(matched.addonName)",
                             "Matching stream: \(matched.stream.displayName) — \(matched.addonName)"))
-                            .font(.system(size: 25,
-                                          weight: .semibold))
+                            .font(.readex(size: 25, weight: .semibold))
                             .lineLimit(2)
                             .minimumScaleFactor(0.85)
                         badgeRow(matched.info.badges)
@@ -3286,8 +3281,7 @@ struct DetailView: View {
                         Text(store.tr(
                             "لا رابط مطابق حاليًا — اضغط للتفاصيل",
                             "No matching stream right now — press for details"))
-                            .font(.system(size: 25,
-                                          weight: .semibold))
+                            .font(.readex(size: 25, weight: .semibold))
                             .foregroundColor(.white.opacity(0.85))
                             .lineLimit(2)
                             .minimumScaleFactor(0.85)
@@ -3316,7 +3310,7 @@ struct DetailView: View {
             ForEach(Array(badges.prefix(5).enumerated()),
                     id: \.offset) { _, badge in
                 Text(badge)
-                    .font(.system(size: 23, weight: .bold))
+                    .font(.readex(size: 23, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .foregroundColor(.white)
@@ -3425,7 +3419,7 @@ struct DetailView: View {
         // overflowed the sources panel's width.
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 25, weight: .bold))
+                .font(.readex(size: 25, weight: .bold))
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(1)
             HStack(spacing: 14) {
@@ -3726,7 +3720,7 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 streamCardBadges(info)
                 Text(streamServerLine(ranked))
-                    .font(.system(size: 30, weight: .bold))
+                    .font(.readex(size: 30, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -3734,7 +3728,7 @@ struct DetailView: View {
                     // Nothing parsed: fall back to what the
                     // add-on sent so the row is never blank.
                     Text(stream.displayName)
-                        .font(.system(size: 27))
+                        .font(.readex(size: 27))
                         .foregroundColor(.white.opacity(0.92))
                         .multilineTextAlignment(.trailing)
                         .lineLimit(3)
@@ -3743,7 +3737,7 @@ struct DetailView: View {
                     if let description = stream.description,
                        !description.isEmpty {
                         Text(description)
-                            .font(.system(size: 25))
+                            .font(.readex(size: 25))
                             .foregroundColor(.white.opacity(0.85))
                             .multilineTextAlignment(.trailing)
                             .lineLimit(4)
@@ -3755,8 +3749,7 @@ struct DetailView: View {
                         ForEach(Array(lines.enumerated()),
                                 id: \.offset) { _, line in
                             Text(line)
-                                .font(.system(size: 27,
-                                              weight: .medium))
+                                .font(.readex(size: 27, weight: .medium))
                                 .foregroundColor(
                                     .white.opacity(0.95))
                                 .multilineTextAlignment(.trailing)
@@ -3769,7 +3762,7 @@ struct DetailView: View {
                 }
                 if let note = streamCardNote(stream) {
                     Text(note)
-                        .font(.system(size: 24))
+                        .font(.readex(size: 24))
                         .foregroundColor(.white.opacity(0.85))
                         .multilineTextAlignment(.trailing)
                         .lineLimit(2)
@@ -3786,7 +3779,7 @@ struct DetailView: View {
                             RoundedRectangle(cornerRadius: 10)
                                 .fill(Color.black.opacity(0.45)))
                     Text(ranked.addonName)
-                        .font(.system(size: 27, weight: .bold))
+                        .font(.readex(size: 27, weight: .bold))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -4000,7 +3993,7 @@ struct DetailView: View {
                                  bordered: Bool = false)
         -> some View {
         Text(title)
-            .font(.system(size: 23, weight: .bold))
+            .font(.readex(size: 23, weight: .bold))
             .foregroundColor(.white)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
@@ -4495,7 +4488,7 @@ struct DetailPillLabel: View {
 
     var body: some View {
         Label(title, systemImage: symbol)
-            .font(.system(size: 27, weight: .semibold))
+            .font(.readex(size: 27, weight: .semibold))
             .foregroundColor(.white)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
@@ -4519,7 +4512,7 @@ struct SeasonChipLabel: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 28, weight: .semibold))
+            .font(.readex(size: 28, weight: .semibold))
             .foregroundColor(isSelected ? .black : .white)
             .lineLimit(1)
             .minimumScaleFactor(0.85)

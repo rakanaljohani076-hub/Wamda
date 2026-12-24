@@ -31,7 +31,7 @@ struct ProfileSwitcherView: View {
             VStack(spacing: 12) {
                 Text(store.tr("اختر ملفًا آخر",
                               "Choose Another Profile"))
-                    .font(.system(size: 52, weight: .bold))
+                    .font(.readex(size: 52, weight: .bold))
                     .foregroundColor(store.palette.primaryText)
                 HStack(spacing: 14) {
                     ProfileAvatarView(
@@ -39,7 +39,7 @@ struct ProfileSwitcherView: View {
                     Text(store.tr(
                         "الملف الحالي: \(store.activeProfile.name)",
                         "Current profile: \(store.activeProfile.name)"))
-                        .font(.system(size: 27, weight: .medium))
+                        .font(.readex(size: 27, weight: .medium))
                         .foregroundColor(store.palette.secondaryText)
                 }
             }
@@ -48,7 +48,7 @@ struct ProfileSwitcherView: View {
                 Text(store.tr(
                     "ما في ملفات ثانية بعد — أضف ملفًا جديدًا من الإعدادات ← الملفات الشخصية.",
                     "No other profiles yet — add one in Settings > Profiles."))
-                    .font(.system(size: 28))
+                    .font(.readex(size: 28))
                     .foregroundColor(store.palette.secondaryText)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 900)
@@ -72,7 +72,7 @@ struct ProfileSwitcherView: View {
                 dismiss()
             }
             .focused($focusedProfileID, equals: "cancel")
-                .font(.system(size: 28, weight: .semibold))
+                .font(.readex(size: 28, weight: .semibold))
                 .foregroundColor(store.palette.primaryText)
                 .padding(.horizontal, 36)
                 .padding(.vertical, 16)
@@ -110,7 +110,7 @@ struct ProfileSwitcherView: View {
             VStack(spacing: 14) {
                 ProfileAvatarView(avatar: profile.avatar, size: 150)
                 Text(profile.name)
-                    .font(.system(size: 30, weight: .semibold))
+                    .font(.readex(size: 30, weight: .semibold))
                 HStack(spacing: 10) {
                     if profile.isKidsProfile {
                         Label(store.tr("أطفال", "Kids"),

@@ -95,7 +95,7 @@ struct CalendarView: View {
                 Text(store.tr(
                     "حلقات أعمالك اللي تتابعها خلال ٣٠ يومًا، من تقويم Trakt وتواريخ إصدار الحلقات في إضافاتك.",
                     "Episodes of shows you follow in the next 30 days, from your Trakt calendar and episode release dates in your add-ons."))
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
                     .foregroundColor(store.palette.secondaryText)
 
                 if loadedOnce && !result.traktConnected {
@@ -128,7 +128,7 @@ struct CalendarView: View {
                     ForEach(groupedDays) { group in
                         VStack(alignment: .leading, spacing: 16) {
                             Text(group.title)
-                                .font(.system(size: 36, weight: .bold))
+                                .font(.readex(size: 36, weight: .bold))
                                 .foregroundColor(Color.white)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
@@ -165,7 +165,7 @@ struct CalendarView: View {
                 .font(.system(size: 34, weight: .semibold))
                 .foregroundColor(Color.white)
             Text(text)
-                .font(.system(size: 27))
+                .font(.readex(size: 27))
                 .foregroundColor(store.palette.primaryText)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -185,20 +185,20 @@ struct CalendarView: View {
                     .cornerRadius(12)
                 VStack(alignment: .leading, spacing: 8) {
                     Text(entry.showName)
-                        .font(.system(size: 34, weight: .semibold))
+                        .font(.readex(size: 34, weight: .semibold))
                         .foregroundColor(store.palette.primaryText)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if !entry.episodeLabel.isEmpty {
                         Text(entry.episodeLabel)
-                            .font(.system(size: 27))
+                            .font(.readex(size: 27))
                             .foregroundColor(
                                 store.palette.secondaryText)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
                     Text(timeText(entry.airDate) + " • " + entry.source)
-                        .font(.system(size: 24))
+                        .font(.readex(size: 24))
                         .foregroundColor(store.palette.secondaryText)
                         .lineLimit(1)
                 }
@@ -497,8 +497,7 @@ struct StatsView: View {
                         let genre = topGenres[genreIndex]
                         HStack(spacing: 24) {
                             Text(genre.name)
-                                .font(.system(size: 30,
-                                              weight: .semibold))
+                                .font(.readex(size: 30, weight: .semibold))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
                                 .frame(width: 380, alignment: .leading)
@@ -509,7 +508,7 @@ struct StatsView: View {
                                 .tint(Color.white)
                                 .frame(maxWidth: .infinity)
                             Text(String(format: "%.1f h", genre.hours))
-                                .font(.system(size: 28))
+                                .font(.readex(size: 28))
                                 .foregroundColor(
                                     store.palette.secondaryText)
                                 .lineLimit(1)
@@ -533,7 +532,7 @@ struct StatsView: View {
                     Text(store.tr(
                         "إحصائيات Trakt ما تظهر في ملف الأطفال لأنها تشمل حساب Trakt كامل.",
                         "Trakt stats are hidden in the kids profile because they cover the whole Trakt account."))
-                        .font(.system(size: 28))
+                        .font(.readex(size: 28))
                         .foregroundColor(store.palette.secondaryText)
                 } else if store.trakt.isConnected {
                     sectionTitle("Trakt")
@@ -563,13 +562,13 @@ struct StatsView: View {
                         Text(store.tr(
                             "أرقام Trakt تشمل مشاهداتك في Infuse والتطبيقات المرتبطة بعد.",
                             "Trakt numbers include your Infuse and other connected-app viewing too."))
-                            .font(.system(size: 27))
+                            .font(.readex(size: 27))
                             .foregroundColor(store.palette.secondaryText)
                     } else if traktStatsLoaded {
                         Text(store.tr(
                             "ما قدرنا نجيب إحصائيات Trakt هالمرة — تأكد من الربط في قسم المزامنة وارجع هنا.",
                             "Couldn't load Trakt stats this time — check the link in Sync and come back."))
-                            .font(.system(size: 27))
+                            .font(.readex(size: 27))
                             .foregroundColor(store.palette.secondaryText)
                     } else {
                         ProgressView()
@@ -581,7 +580,7 @@ struct StatsView: View {
                     Text(store.tr(
                         "اربط Trakt من قسم المزامنة عشان تشوف إحصائياتك الكاملة بما فيها مشاهدات Infuse.",
                         "Connect Trakt in the Sync section for full stats including Infuse viewing."))
-                        .font(.system(size: 28))
+                        .font(.readex(size: 28))
                         .foregroundColor(store.palette.secondaryText)
                 }
 
@@ -589,7 +588,7 @@ struct StatsView: View {
                     Text(store.tr(
                         "لسا ما في جلسات مشاهدة مسجلة في Wamda — شغّل شيئًا وبتظهر إحصائياتك هنا.",
                         "No viewing sessions recorded in Wamda yet — play something and your stats will appear here."))
-                        .font(.system(size: 28))
+                        .font(.readex(size: 28))
                         .foregroundColor(store.palette.secondaryText)
                 }
             }
@@ -627,7 +626,7 @@ struct StatsView: View {
     @MainActor
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 38, weight: .bold))
+            .font(.readex(size: 38, weight: .bold))
             .foregroundColor(Color.white)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
@@ -637,13 +636,12 @@ struct StatsView: View {
     private func statCard(title: String, value: String) -> some View {
         VStack(spacing: 12) {
             Text(value)
-                .font(.system(size: 68, weight: .bold,
-                              design: .rounded))
+                .font(.readex(size: 68, weight: .bold))
                 .foregroundColor(Color.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
             Text(title)
-                .font(.system(size: 27, weight: .medium))
+                .font(.readex(size: 27, weight: .medium))
                 .foregroundColor(store.palette.secondaryText)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)

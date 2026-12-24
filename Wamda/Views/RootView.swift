@@ -2377,7 +2377,7 @@ private struct AttemptLimitedPINView: View {
                 .foregroundColor(Color.white)
             Text(store.tr(challenge.titleArabic,
                           challenge.titleEnglish))
-                .font(.system(size: 52, weight: .bold))
+                .font(.readex(size: 52, weight: .bold))
                 .foregroundColor(store.palette.primaryText)
                 .multilineTextAlignment(.center)
             HStack(spacing: 20) {
@@ -2394,13 +2394,13 @@ private struct AttemptLimitedPINView: View {
                     "محاولات كثيرة خاطئة — جرّب بعد \(lockSecondsRemaining) ثانية",
                     "Too many wrong attempts — try again in \(lockSecondsRemaining)s"))
                     .foregroundColor(.red)
-                    .font(.system(size: 27, weight: .semibold))
+                    .font(.readex(size: 27, weight: .semibold))
             } else if showError {
                 Text(store.tr(
                     "الرقم السري غير صحيح، جرّب مرة ثانية",
                     "Incorrect PIN, try again"))
                     .foregroundColor(.red)
-                    .font(.system(size: 27))
+                    .font(.readex(size: 27))
             }
             VStack(spacing: 18) {
                 ForEach([[1, 2, 3], [4, 5, 6], [7, 8, 9]],
@@ -2438,7 +2438,7 @@ private struct AttemptLimitedPINView: View {
                     .focused($focusedDigit, equals: "cancel")
                 }
             }
-            .font(.system(size: 34, weight: .semibold))
+            .font(.readex(size: 34, weight: .semibold))
             .foregroundColor(store.palette.primaryText)
             .buttonStyle(WamdaScaleFocusButtonStyle(
                 scale: 1.06, cornerRadius: 18))

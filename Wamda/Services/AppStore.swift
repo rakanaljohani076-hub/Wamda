@@ -1643,6 +1643,7 @@ final class AppStore: ObservableObject {
         // manual unmark must not resurrect the eye.
         let manualOffRecords =
             loadManualWatchedOff()[targetProfileID] ?? [:]
+        var aliasesToClearManualOff: [[String]] = []
         updateProfile(id: targetProfileID) { profile in
             var watchedSet = Set(profile.watchedVideoIDs)
             var continueByVideoID: [String: ContinueItem] = [:]
@@ -1699,9 +1700,7 @@ final class AppStore: ObservableObject {
                     guard let at, at > manualOffAt else {
                         return
                     }
-                    self.clearManualWatchedOff(
-                        aliases: aliases,
-                        profileID: targetProfileID)
+                    aliasesToClearManualOff.append(aliases)
                 }
                 for alias in aliases where alias != videoID {
                     watchedSet.remove(alias)
@@ -1783,6 +1782,10 @@ final class AppStore: ObservableObject {
                     .sorted { $0.updatedAt > $1.updatedAt }
                     .prefix(100))
             Self.pruneProgress(of: &profile)
+        }
+        for aliases in aliasesToClearManualOff {
+            clearManualWatchedOff(
+                aliases: aliases, profileID: targetProfileID)
         }
         if (profileID ?? activeProfileID) == activeProfileID {
             publishTopShelf()

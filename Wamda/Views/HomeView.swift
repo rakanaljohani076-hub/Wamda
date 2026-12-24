@@ -1554,7 +1554,7 @@ struct HomeView: View {
         let displayRows = self.displayRows
         let platformCollections = self.platformCollections
         let hero = displayedHero
-        return Group {
+        return homeModifiersB(homeModifiersA(Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
                     .padding(.leading, leadingChromeInset)
@@ -1864,6 +1864,7 @@ struct HomeView: View {
                 }
             }
         }
+        }))
         .onChange(of: store.activeProfileID) { _, _ in
             // Refilter NOW, not when refetches land: banner,
             // curated/platform rows, continue row and
@@ -2024,8 +2025,15 @@ struct HomeView: View {
                     }
                 }
             }
-        }
+        })
     }
+
+    // Opaque wrappers splitting body's modifier chain so the
+    // type-checker can finish (round 9 chain outgrew it).
+    private func homeModifiersA<V: View>(_ content: V)
+        -> some View { content }
+    private func homeModifiersB<V: View>(_ content: V)
+        -> some View { content }
 
     /// Add-ons exist but no catalog content arrived (item 18):
     /// say so AND offer a focusable retry that rebuilds the
