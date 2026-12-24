@@ -1718,10 +1718,7 @@ struct HomeView: View {
         // Resolve once per body pass from caches; body runs
         return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(homeRootContent
         .task(id: catalogLoadSignature) {
-            refreshVisibleRows()
-            loadLocalRows()
-            guard !deferHeavyLoad else { return }
-            await loadCatalogRows()
+            await homeBodyHandler1()
         }
         .task(id: localRowsSignature) {
             loadLocalRows()
@@ -1738,82 +1735,20 @@ struct HomeView: View {
         // onChange alone would miss).
         )
         .task(id: displayedHero?.typeScopedID) {
-            if let hero = displayedHero {
-                recordBannerSeen(hero)
-            }
-            await loadHeroLogoIfNeeded()
+            await homeBodyHandler2()
         }
         .task(id: listLocalizationSignature) {
             await localizeListRows()
         }
         .task(id: "\(rotationPaused)|\(heroManualToken)") {
-            // Rotate the hero every ~6 seconds while focus is
-            // outside Home content; the task restarts whenever
-            // focus enters/leaves or a manual move resets it.
-            guard !rotationPaused else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 6_000_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.8)) {
-                    heroIndex += 1
-                }
-            }
+            await homeBodyHandler3()
         }
         .task(id: deferHeavyLoad) {
-            guard !deferHeavyLoad else { return }
-            // Refresh Trakt progress (incl. Infuse) when entering Home;
-            // throttled inside TraktService.
-            await store.trakt.pullSync()
-            loadLocalRows()
-            await loadRecommendations()
+            await homeBodyHandler4()
         }
         )
         .onAppear {
-            homeVisible = true
-            // Local rows first: refreshRowsNow's curated
-            // pass reads them, and Continue Watching must
-            // be under the banner on the first frame back.
-            loadLocalRows()
-            refreshRowsNow()
-            // Detail-return restore: land back on the exact
-            // poster/banner that was opened (focus scrolls
-            // the page and the row back to it). Once only —
-            // ordinary appears never move focus.
-            if awaitingReturn {
-                awaitingReturn = false
-                if let target = validatedRestoreTarget() {
-                    focus = target
-                    // Same dropped-assignment hazard as the
-                    // launch claim (pop transition settling):
-                    // re-assert once if focus fell to nil,
-                    // never if the user already moved it.
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.3) {
-                        // Never yank focus back from chrome
-                        // or the launch picker if they claimed
-                        // it during the pop transition.
-                        if focus == nil, homeVisible,
-                           !chromeOwnsFocus, !focusBlocked {
-                            focus = validatedRestoreTarget()
-                                ?? target
-                        }
-                    }
-                }
-            }
-            // Returning to Home with add-ons installed but no
-            // catalog content (item 18): regenerate the rows
-            // instead of sitting on the empty message forever.
-            // Throttled so detail-page returns don't refetch.
-            if catalogsLoadedOnce, !store.enabledAddons.isEmpty,
-               !isLoadingCatalogs,
-               visibleRows.contains(where: {
-                   $0.kind == .catalog
-                       && (rowItems[$0.id] ?? []).isEmpty
-               }),
-               Date().timeIntervalSince(lastCatalogAttempt) > 30 {
-                reloadToken += 1
-            }
-            claimInitialFocusIfNeeded()
+            homeBodyHandler5()
         }
         )
         .onChange(of: rowItems) { oldItems, newItems in
@@ -1847,12 +1782,7 @@ struct HomeView: View {
         }
         )
         .onChange(of: store.settings.language) { _, _ in
-            refreshRowsNow()
-            // Recommendations are language-resolved too.
-            recommendations = []
-            recommendationsLoaded = false
-            recommendationsGeneration += 1
-            Task { await loadRecommendations() }
+            homeBodyHandler6()
         }
         .onChange(of: store.enabledAddons.isEmpty) { _, empty in
             refreshVisibleRows()
@@ -1874,54 +1804,17 @@ struct HomeView: View {
         }
         )
         .onChange(of: store.activeProfileID) { _, _ in
-            // Refilter NOW, not when refetches land: banner,
-            // curated/platform rows, continue row and
-            // recommendations were built for the previous
-            // profile (adult banner/rows sat over a kids
-            // profile until catalogs returned).
-            heroIndex = 0
-            recommendations = []
-            recommendationsLoaded = false
-            recommendationsGeneration += 1
-            platformExtraItems = [:]
-            // TMDB content is profile-scoped too (kids
-            // profiles must never inherit the adult
-            // platform/banner pool); the TMDB task
-            // reloads from cache for the new profile.
-            tmdbPlatforms = [:]
-            tmdbHeroItems = []
-            selectedPlatform = nil
-            showTonight = false
-            loadLocalRows()
-            refreshRowsNow()
-            if let lastHomeFocus,
-               validatedRestoreTarget() == nil {
-                self.lastHomeFocus = nil
-            }
-            // New profile gets its own recommendations; the
-            // old in-flight load is generation-superseded.
-            Task { await loadRecommendations() }
+            homeBodyHandler7()
         }
         )
         .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
-            tmdbPlatforms = [:]
-            tmdbHeroItems = []
-            loadLocalRows()
-            refreshRowsNow()
+            homeBodyHandler8()
         }
         .onChange(of: store.settings.kidsMaxCertification) { _, _ in
             refreshRowsNow()
         }
         .onDisappear {
-            // Pushed page (or section switch, which destroys
-            // this view anyway): remember where focus was.
-            homeVisible = false
-            awaitingReturn = lastHomeFocus != nil
-            // The detail page / next section gets its chrome
-            // back; returning to a deep Home row re-fades it
-            // via the focus/scroll reports.
-            chromeFaded = false
-            stopPreview()
+            homeBodyHandler9()
         }
         )
         .onChange(of: focus) { _, newFocus in
@@ -1949,22 +1842,7 @@ struct HomeView: View {
             }
         }
         .onChange(of: displayedHero?.typeScopedID) { _, _ in
-            // Next launch rotates unseen titles first.
-            if let hero = displayedHero {
-                recordBannerSeen(hero)
-            }
-            claimInitialFocusIfNeeded()
-            // Hero swapped under a resting banner focus
-            // (catalog/recommendation arrival replacing the
-            // candidate): the pending preview's guard
-            // (displayedHero == scheduled item) then failed
-            // and NOTHING rescheduled for the new title, so
-            // the trailer preview stayed dead until focus
-            // left and returned. Restart the dwell for the
-            // title now on the banner.
-            if focus == .banner, let hero = displayedHero {
-                schedulePreview(for: hero)
-            }
+            homeBodyHandler10()
         }
         )
         .onChange(of: catalogsLoadedOnce) { _, _ in
@@ -2045,6 +1923,165 @@ struct HomeView: View {
 
     // Opaque wrappers splitting body's modifier chain so the
     // type-checker can finish (round 9 chain outgrew it).
+
+    private func homeBodyHandler1() async {
+            refreshVisibleRows()
+            loadLocalRows()
+            guard !deferHeavyLoad else { return }
+            await loadCatalogRows()
+            }
+
+    private func homeBodyHandler2() async {
+            if let hero = displayedHero {
+                recordBannerSeen(hero)
+            }
+            await loadHeroLogoIfNeeded()
+            }
+
+    private func homeBodyHandler3() async {
+            // Rotate the hero every ~6 seconds while focus is
+            // outside Home content; the task restarts whenever
+            // focus enters/leaves or a manual move resets it.
+            guard !rotationPaused else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.8)) {
+                    heroIndex += 1
+                }
+            }
+            }
+
+    private func homeBodyHandler4() async {
+            guard !deferHeavyLoad else { return }
+            // Refresh Trakt progress (incl. Infuse) when entering Home;
+            // throttled inside TraktService.
+            await store.trakt.pullSync()
+            loadLocalRows()
+            await loadRecommendations()
+            }
+
+    private func homeBodyHandler5() {
+            homeVisible = true
+            // Local rows first: refreshRowsNow's curated
+            // pass reads them, and Continue Watching must
+            // be under the banner on the first frame back.
+            loadLocalRows()
+            refreshRowsNow()
+            // Detail-return restore: land back on the exact
+            // poster/banner that was opened (focus scrolls
+            // the page and the row back to it). Once only —
+            // ordinary appears never move focus.
+            if awaitingReturn {
+                awaitingReturn = false
+                if let target = validatedRestoreTarget() {
+                    focus = target
+                    // Same dropped-assignment hazard as the
+                    // launch claim (pop transition settling):
+                    // re-assert once if focus fell to nil,
+                    // never if the user already moved it.
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.3) {
+                        // Never yank focus back from chrome
+                        // or the launch picker if they claimed
+                        // it during the pop transition.
+                        if focus == nil, homeVisible,
+                           !chromeOwnsFocus, !focusBlocked {
+                            focus = validatedRestoreTarget()
+                                ?? target
+                        }
+                    }
+                }
+            }
+            // Returning to Home with add-ons installed but no
+            // catalog content (item 18): regenerate the rows
+            // instead of sitting on the empty message forever.
+            // Throttled so detail-page returns don't refetch.
+            if catalogsLoadedOnce, !store.enabledAddons.isEmpty,
+               !isLoadingCatalogs,
+               visibleRows.contains(where: {
+                   $0.kind == .catalog
+                       && (rowItems[$0.id] ?? []).isEmpty
+               }),
+               Date().timeIntervalSince(lastCatalogAttempt) > 30 {
+                reloadToken += 1
+            }
+            claimInitialFocusIfNeeded()
+            }
+
+    private func homeBodyHandler6() {            refreshRowsNow()
+            // Recommendations are language-resolved too.
+            recommendations = []
+            recommendationsLoaded = false
+            recommendationsGeneration += 1
+            Task { await loadRecommendations() }
+            }
+
+    private func homeBodyHandler7() {            // Refilter NOW, not when refetches land: banner,
+            // curated/platform rows, continue row and
+            // recommendations were built for the previous
+            // profile (adult banner/rows sat over a kids
+            // profile until catalogs returned).
+            heroIndex = 0
+            recommendations = []
+            recommendationsLoaded = false
+            recommendationsGeneration += 1
+            platformExtraItems = [:]
+            // TMDB content is profile-scoped too (kids
+            // profiles must never inherit the adult
+            // platform/banner pool); the TMDB task
+            // reloads from cache for the new profile.
+            tmdbPlatforms = [:]
+            tmdbHeroItems = []
+            selectedPlatform = nil
+            showTonight = false
+            loadLocalRows()
+            refreshRowsNow()
+            if let lastHomeFocus,
+               validatedRestoreTarget() == nil {
+                self.lastHomeFocus = nil
+            }
+            // New profile gets its own recommendations; the
+            // old in-flight load is generation-superseded.
+            Task { await loadRecommendations() }
+            }
+
+    private func homeBodyHandler8() {            tmdbPlatforms = [:]
+            tmdbHeroItems = []
+            loadLocalRows()
+            refreshRowsNow()
+            }
+
+    private func homeBodyHandler9() {
+            // Pushed page (or section switch, which destroys
+            // this view anyway): remember where focus was.
+            homeVisible = false
+            awaitingReturn = lastHomeFocus != nil
+            // The detail page / next section gets its chrome
+            // back; returning to a deep Home row re-fades it
+            // via the focus/scroll reports.
+            chromeFaded = false
+            stopPreview()
+            }
+
+    private func homeBodyHandler10() {            // Next launch rotates unseen titles first.
+            if let hero = displayedHero {
+                recordBannerSeen(hero)
+            }
+            claimInitialFocusIfNeeded()
+            // Hero swapped under a resting banner focus
+            // (catalog/recommendation arrival replacing the
+            // candidate): the pending preview's guard
+            // (displayedHero == scheduled item) then failed
+            // and NOTHING rescheduled for the new title, so
+            // the trailer preview stayed dead until focus
+            // left and returned. Restart the dwell for the
+            // title now on the banner.
+            if focus == .banner, let hero = displayedHero {
+                schedulePreview(for: hero)
+            }
+            }
+
     private func homeModifiersA<V: View>(_ content: V)
         -> some View { content }
     private func homeModifiersB<V: View>(_ content: V)
