@@ -1864,7 +1864,7 @@ struct HomeView: View {
                 }
             }
         }
-        }))
+        )
         .onChange(of: store.activeProfileID) { _, _ in
             // Refilter NOW, not when refetches land: banner,
             // curated/platform rows, continue row and
