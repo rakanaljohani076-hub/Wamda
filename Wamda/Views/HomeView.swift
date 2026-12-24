@@ -1554,7 +1554,7 @@ struct HomeView: View {
         let displayRows = self.displayRows
         let platformCollections = self.platformCollections
         let hero = displayedHero
-        return homeModifiersB(homeModifiersA(Group {
+        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
                     .padding(.leading, leadingChromeInset)
@@ -1957,12 +1957,14 @@ struct HomeView: View {
                 schedulePreview(for: hero)
             }
         }
+        )
         .onChange(of: catalogsLoadedOnce) { _, _ in
             claimInitialFocusIfNeeded()
         }
         .onChange(of: displayRows.count) { _, _ in
             claimInitialFocusIfNeeded()
         }
+        )
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaResignHomeFocus)) { _ in
             // Chrome / launch picker took focus. Marking
@@ -1983,6 +1985,7 @@ struct HomeView: View {
                 stopPreview()
             }
         }
+        )
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaFocusHomeBanner)) { _ in
             // Splash finished on Home: banner focus now, or
@@ -1993,6 +1996,7 @@ struct HomeView: View {
         .sheet(isPresented: $showTonight) {
             TonightView().environmentObject(store)
         }
+        )
         .onChange(of: showTonight) { _, shown in
             // Sheet dismissal can drop focus to nil; land
             // back on Tonight instead of stranding arrows.
@@ -2011,6 +2015,7 @@ struct HomeView: View {
             PlatformSeriesSheet(platform: platform)
                 .environmentObject(store)
         }
+        )
         .onChange(of: selectedPlatform?.id) { _, platformID in
             if platformID == nil, focus == nil, homeVisible,
                !chromeOwnsFocus,
