@@ -1554,7 +1554,7 @@ struct HomeView: View {
         let displayRows = self.displayRows
         let platformCollections = self.platformCollections
         let hero = displayedHero
-        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(Group {
+        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(Group {
             if store.enabledAddons.isEmpty {
                 onboardingCard
                     .padding(.leading, leadingChromeInset)
@@ -1732,6 +1732,7 @@ struct HomeView: View {
         // (and record it as seen for the next launch —
         // the task also runs for the first title, which
         // onChange alone would miss).
+        )
         .task(id: displayedHero?.typeScopedID) {
             if let hero = displayedHero {
                 recordBannerSeen(hero)
@@ -1762,6 +1763,7 @@ struct HomeView: View {
             loadLocalRows()
             await loadRecommendations()
         }
+        )
         .onAppear {
             homeVisible = true
             // Local rows first: refreshRowsNow's curated
@@ -1809,6 +1811,7 @@ struct HomeView: View {
             }
             claimInitialFocusIfNeeded()
         }
+        )
         .onChange(of: rowItems) { oldItems, newItems in
             // Local-row writes (Continue/My List) do not
             // change the catalog pool; only catalog arrivals
@@ -1838,6 +1841,7 @@ struct HomeView: View {
             refreshVisibleRows()
             loadLocalRows()
         }
+        )
         .onChange(of: store.settings.language) { _, _ in
             refreshRowsNow()
             // Recommendations are language-resolved too.
@@ -1894,6 +1898,7 @@ struct HomeView: View {
             // old in-flight load is generation-superseded.
             Task { await loadRecommendations() }
         }
+        )
         .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
             tmdbPlatforms = [:]
             tmdbHeroItems = []
