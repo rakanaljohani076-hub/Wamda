@@ -342,6 +342,12 @@ extension Font {
                        weight: Font.Weight = .regular) -> Font {
         FontChoice.readexPro.font(size: size, weight: weight)
     }
+
+    /// Brand logo font (Reem Kufi SemiBold, bundled OFL):
+    /// the «ومضة» wordmark only — splash, nav, icon identity.
+    static func kufi(size: CGFloat) -> Font {
+        .custom("Reem Kufi", size: size)
+    }
 }
 
 enum TextSizeChoice: String, Codable, CaseIterable, Identifiable {
@@ -872,10 +878,11 @@ struct CustomizationSettings: Codable, Hashable {
     /// Optional on-screen clock (top corner overlay).
     var showClock: Bool = true
     var clockPosition: ClockPosition = .right
-    /// Launch splash: Wamda letters appear sequentially with a
-    /// glass shimmer (skippable with any remote press).
+    /// Launch splash: cinematic first-person castle-door
+    /// opening ending in the «ومضة» Kufi logo (skippable
+    /// with any remote press).
     var splashEnabled: Bool = true
-    /// Play the approved splash sound (door creak + cinematic hit).
+    /// Play the splash sounds (castle door + staff strike).
     var splashSoundEnabled: Bool = true
 
     // Discovery extras (cast/similar/ratings/subtitle indicator are

@@ -1453,8 +1453,8 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showClock)).labelsHidden()
             }
             row("شاشة الافتتاحية", "Launch Splash",
-                description: ("حروف Wamda تظهر متتالية بهدوء عند تشغيل التطبيق، وأي ضغطة ريموت تتخطاها.",
-                              "Wamda letters fade in sequentially on launch; any remote press skips it.")) {
+                description: ("افتتاحية سينمائية: باب قلعة ينفتح على سجاد أحمر وأعمال، ثم شعار ومضة. أي ضغطة ريموت تتخطاها.",
+                              "Cinematic opening: a castle door opens onto a red carpet and titles, ending in the Wamda logo. Any remote press skips it.")) {
                 Toggle("", isOn: bind(\.splashEnabled)).labelsHidden()
             }
             if store.settings.splashEnabled {

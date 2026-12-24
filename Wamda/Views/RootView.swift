@@ -1107,9 +1107,13 @@ struct RootView: View {
         // and the spacers absorb any extra label width before
         // a word could ever be squeezed.
         HStack(spacing: 14) {
-            // Model 2 (Rakan, 2026-12-23): NO logo at the
-            // far left; slim pill, profile as a separate
-            // circle right of the pill, clock far right.
+            // «ومضة» Kufi logo top-left (Rakan, 2026-12-24),
+            // inside the reserved chrome zone; slim pill,
+            // profile circle right of the pill, clock far
+            // right. Fixed width so the pill never shifts.
+            WamdaLogoView(size: 40)
+                .frame(width: 150, alignment: .leading)
+                .allowsHitTesting(false)
             Spacer(minLength: 8)
             topPill
             profileCircle

@@ -339,63 +339,31 @@ enum WamdaMetrics {
 
 // MARK: - App logo (ONE lockup everywhere)
 //
-// Golden doorway (بوابة الضوء) + bold Wamda — the same mark as
-// the home-screen icon master (Assets/icon-wide.jpg.b64).
+// «ومضة» in Reem Kufi — the same wordmark as the black
+// home-screen icon master (Assets/icon-wide.jpg.b64).
 // Top bar / sidebar / minimal bar, About, and the screensaver
 // fallback all render THIS view; the splash animates the same
 // doorway. It used to be hand-drawn per screen (and missing in
 // About), so a logo change never reached every screen.
 struct WamdaLogoView: View {
-    /// Wordmark font size; the mark scales with it.
+    /// Wordmark font size.
     var size: CGFloat = 44
     var showWordmark: Bool = true
 
     var body: some View {
-        HStack(spacing: size * 0.32) {
-            ZStack {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: size * 0.55,
-                    bottomLeadingRadius: size * 0.14,
-                    bottomTrailingRadius: size * 0.14,
-                    topTrailingRadius: size * 0.55,
-                    style: .continuous)
-                    .fill(LinearGradient(
-                        colors: [Color(red: 0.98, green: 0.80,
-                                       blue: 0.35),
-                                 Color(red: 0.85, green: 0.55,
-                                       blue: 0.12)],
-                        startPoint: .top, endPoint: .bottom))
-                UnevenRoundedRectangle(
-                    topLeadingRadius: size * 0.39,
-                    bottomLeadingRadius: size * 0.09,
-                    bottomTrailingRadius: size * 0.09,
-                    topTrailingRadius: size * 0.39,
-                    style: .continuous)
-                    .fill(Color(red: 0.10, green: 0.07, blue: 0.02))
-                    .padding(size * 0.14)
-                Image(systemName: "play.fill")
-                    .font(.system(size: size * 0.45,
-                                  weight: .bold))
-                    .foregroundColor(Color(red: 1.0, green: 0.85,
-                                           blue: 0.45))
-                    .offset(x: size * 0.05)
-            }
-            .frame(width: size * 1.05, height: size * 1.32)
-            .shadow(color: Color(red: 0.95, green: 0.70,
-                                 blue: 0.20).opacity(0.45),
-                    radius: size * 0.27, y: size * 0.07)
-            if showWordmark {
-                Text("Wamda")
-                    .font(.system(size: size, weight: .bold))
-                    .tracking(0.5)
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-        }
-        .fixedSize()
-        .environment(\.layoutDirection, .leftToRight)
-        .accessibilityLabel("Wamda")
+        // «ومضة» in Reem Kufi, soft off-white — the ONE brand
+        // lockup (nav top-left, sidebar, minimal bar, About,
+        // screensaver fallback, splash finale). Matches the
+        // black app icon master.
+        Text("ومضة")
+            .font(.kufi(size: size))
+            .foregroundColor(Color(red: 0.85, green: 0.86,
+                                   blue: 0.89))
+            .lineLimit(1)
+            .fixedSize()
+            .shadow(color: .black.opacity(0.45),
+                    radius: size * 0.18, y: size * 0.04)
+            .accessibilityLabel("ومضة")
     }
 }
 

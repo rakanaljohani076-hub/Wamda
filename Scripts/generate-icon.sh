@@ -8,14 +8,8 @@
 # fails here instead of silently shipping a white placeholder icon.
 #
 # Masters (text-only repo): Assets/icon-wide.jpg.b64 (1280x768).
-# The wide master is the FULL arched بوابة الضوء doorway (arch and
-# floor visible), recomposed 2026-12-22 from the agreed square master
-# Assets/icon-square.jpg.b64 by fitting it to frame height and
-# extending the stone walls sideways. The previous wide master was a
-# zoomed centre crop (arch cut off) and, unchanged since 2026-12-20,
-# is why the home-screen logo looked identical across updates while
-# only the in-app lockup changed: generation was faithfully
-# rebuilding the same old image every time, not a device cache.
+# Round 12 identity: pure black with «ومضة» in white Reem Kufi
+# centred (Rakan, 2026-12-24), replacing the golden doorway.
 # Catalog layout is the standard Xcode tvOS template:
 #   AppIcon.brandassets/Contents.json        (no scale at top level)
 #   App Icon.imagestack/Layer N.imagestacklayer/Content.imageset/
@@ -103,8 +97,8 @@ rm -f "$BRAND/App Icon.imagestack/Layer 1.imagestacklayer/layer.png" \
       "$BRAND/App Icon - Large.imagestack/Layer 2.imagestacklayer/layer.png"
 
 # App Icon (home screen): 400x240 @1x + 800x480 @2x, both layers.
-# (The doorway scene cannot be split into back/front art, so the two
-# layers duplicate the same opaque image, as before.)
+# (Flat black wordmark: both layers duplicate the same
+# opaque image.)
 sips -s format png -z 240 400 "$TMP/icon-wide.jpg" --out "$TMP/small.png" >/dev/null
 sips -s format png -z 480 800 "$TMP/icon-wide.jpg" --out "$TMP/small@2x.png" >/dev/null
 

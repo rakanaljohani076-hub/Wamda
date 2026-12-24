@@ -1,208 +1,670 @@
 import SwiftUI
 import AVFoundation
 
-/// Launch splash (simplified 2026-12-22): plain black screen,
-/// the white letters W-a-m-d-a fade in one after another
-/// (opacity only, no glow / shimmer / zoom), with a small
-/// golden door beside the W that visibly swings open on its
-/// hinge in sync with the door creak (~1.35 s into the sound),
-/// then a plain fade into Home. ~4 s, skippable with any
-/// remote press. Sound is Rakan's approved door creak +
-/// cinematic hit/choir, embedded base64 so the project stays
-/// text-only. Toggles live in Appearance settings
-/// (`splashEnabled` / `splashSoundEnabled`).
+/// Launch splash (round 12, Rakan's approved scenario):
+/// first-person cinematic entry — black, a castle door
+/// opens with its creak onto a red carpet between walls of
+/// cinematic works; the camera looks right, then left,
+/// then advances as the Iron Throne grows ahead; a staff
+/// strike thuds, a soft flash (ومضة) dissolves the scene
+/// to black, and «ومضة» in Reem Kufi fades in faint and
+/// blurred, clarifies, holds, then dissolves into Home.
+/// Every move is eased/keyframed (no linear slides, no
+/// hard cuts — entry, flash, logo and exit all blend).
+/// ~6 s, any remote press skips with a quick fade.
+/// Toggles: `splashEnabled` / `splashSoundEnabled`.
 struct SplashView: View {
     let soundEnabled: Bool
     let onFinished: () -> Void
 
-    @State private var lettersShown = 0
-    /// Door swing: 0 = closed, 1 = fully open.
-    @State private var doorOpen: CGFloat = 0
-    @State private var faded = false
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
+
+    // Camera/scene state, all driven by the timeline below.
+    @State private var doorOpen: CGFloat = 0     // 0 shut, 1 open
+    @State private var entered: CGFloat = 0      // dolly-in amount
+    @State private var lookX: CGFloat = 0        // -1 left … 1 right
+    @State private var advance: CGFloat = 0      // toward throne
+    @State private var flash: CGFloat = 0        // soft flash peak
+    @State private var sceneOpacity: CGFloat = 1
+    @State private var logoOpacity: CGFloat = 0
+    @State private var logoBlur: CGFloat = 14
+    @State private var logoScale: CGFloat = 0.94
+    @State private var exitOpacity: CGFloat = 1
+
     @State private var player: AVAudioPlayer?
+    @State private var thudPlayer: AVAudioPlayer?
     @State private var finished = false
-    /// onAppear can fire again (overlay re-mount); the
-    /// timeline/sound must start exactly once, never stack
-    /// a second player or a second set of timers.
     @State private var started = false
     @State private var timelineStarted = false
     @FocusState private var focused: Bool
 
-    private let letters = ["W", "a", "m", "d", "a"]
+    /// Film easing: slow attack, long settle — never linear.
+    private func film(_ duration: Double) -> Animation {
+        .timingCurve(0.22, 0.61, 0.21, 1.0, duration: duration)
+    }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            wordmark
-                .opacity(faded ? 0 : 1)
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                scene(size: geo.size)
+                    .opacity(sceneOpacity)
+                // Soft flash: warm white, capped well below
+                // blinding; it is the dissolve, not a strobe.
+                Color(red: 1, green: 0.97, blue: 0.92)
+                    .opacity(flash * 0.55)
+                logo
+            }
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
+            .clipped()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .opacity(exitOpacity)
         .contentShape(Rectangle())
-        // Skip on any remote press without a full-screen
-        // Button (which drew a focus highlight over the
-        // whole splash): the splash itself is focusable,
-        // with the focus effect disabled so nothing shows.
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
-        .onMoveCommand { _ in finish() }
-        .onExitCommand { finish() }
-        .onPlayPauseCommand { finish() }
-        .onTapGesture { finish() }
+        .onMoveCommand { _ in skip() }
+        .onExitCommand { skip() }
+        .onPlayPauseCommand { skip() }
+        .onTapGesture { skip() }
         .onAppear {
             guard !started else { return }
             started = true
             focused = true
-            playSound()
+            if soundEnabled { playDoorSound() }
         }
-        // One cancellable timeline task: skipping or the
-        // overlay leaving the tree cancels every pending
-        // step. The old DispatchQueue.asyncAfter chain kept
-        // firing into a torn-down splash (and stacked a
-        // second chain if onAppear re-fired).
-        .task {
-            await runTimeline()
-        }
+        .task { await runTimeline() }
         .onDisappear {
-            player?.stop()
-            player = nil
+            player?.stop(); player = nil
+            thudPlayer?.stop(); thudPlayer = nil
         }
-        .accessibilityLabel("Wamda")
+        .accessibilityLabel("ومضة")
     }
 
-    private var wordmark: some View {
-        HStack(spacing: 0) {
-            door
-                .padding(.trailing, 22)
-                .opacity(lettersShown > 0 ? 1 : 0)
-            ForEach(Array(letters.enumerated()), id: \.offset) { index, letter in
-                Text(letter)
-                    .font(.readex(size: 160, weight: .bold))
-                    .kerning(-2)
-                    .foregroundColor(.white)
-                    // The W sits tight against the "a".
-                    .padding(.trailing, index == 0 ? -20 : 0)
-                    .opacity(index < lettersShown ? 1 : 0)
-            }
+    // MARK: - Scene layers (parallax depth, back to front)
+
+    private func scene(size: CGSize) -> some View {
+        let w = size.width, h = size.height
+        // Camera: pan shifts near layers more than far ones;
+        // dolly/advance scale the whole hall gently.
+        let camScale = 1 + entered * 0.10 + advance * 0.16
+        return ZStack {
+            hallBackdrop(size: size)
+            throne(size: size)
+                .offset(x: -lookX * w * 0.018,
+                        y: h * 0.02 - advance * h * 0.015)
+                .scaleEffect(0.72 + advance * 0.42)
+                .opacity(0.25 + advance * 0.75)
+            carpet(size: size)
+                .offset(x: -lookX * w * 0.030)
+                .scaleEffect(1 + entered * 0.06
+                             + advance * 0.22,
+                             anchor: .bottom)
+            posterWall(size: size, side: -1)
+                .offset(x: -lookX * w * 0.055)
+            posterWall(size: size, side: 1)
+                .offset(x: -lookX * w * 0.055)
+            vignette(size: size)
+            doors(size: size)
         }
-        .environment(\.layoutDirection, .leftToRight)
+        .scaleEffect(camScale)
+        .offset(x: -lookX * w * 0.012)
+        .blur(radius: flash * 6)
     }
 
-    /// Small golden door beside the W: dark leaf with a play
-    /// triangle and handle, hinged on its leading edge. As
-    /// `doorOpen` goes 0 -> 1 the leaf swings toward the
-    /// viewer and the warm light inside is revealed.
-    private var door: some View {
+    private func hallBackdrop(size: CGSize) -> some View {
         ZStack {
-            // Warm interior revealed as the leaf swings away.
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(LinearGradient(
-                    colors: [Color(red: 1, green: 0.94, blue: 0.78),
-                             Color(red: 1, green: 0.72, blue: 0.28)],
-                    startPoint: .leading, endPoint: .trailing))
-                .frame(width: 58, height: 102)
-                .opacity(doorOpen)
-            // Door frame, always visible.
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color(red: 1, green: 0.72, blue: 0.28),
-                        lineWidth: 5)
-                .frame(width: 62, height: 106)
-            // The door leaf, hinged on its leading edge.
-            ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(Color(red: 0.10, green: 0.07, blue: 0.04))
-                Image(systemName: "play.fill")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundColor(Color(red: 1, green: 0.76, blue: 0.32))
-                Circle()
-                    .fill(Color(red: 1, green: 0.78, blue: 0.36))
-                    .frame(width: 8, height: 8)
-                    .offset(x: 19)
+            LinearGradient(
+                colors: [Color(red: 0.05, green: 0.05,
+                               blue: 0.07),
+                         Color(red: 0.10, green: 0.09,
+                               blue: 0.10),
+                         Color.black],
+                startPoint: .top, endPoint: .bottom)
+            // Cold light behind the throne.
+            RadialGradient(
+                colors: [Color(red: 0.55, green: 0.62,
+                               blue: 0.75).opacity(0.35),
+                         .clear],
+                center: .center,
+                startRadius: 40,
+                endRadius: size.width * 0.42)
+                .offset(y: -size.height * 0.08)
+            // Torch glows on both walls.
+            ForEach([-1, 1], id: \.self) { side in
+                RadialGradient(
+                    colors: [Color(red: 1, green: 0.62,
+                                   blue: 0.25).opacity(0.30),
+                             .clear],
+                    center: .center, startRadius: 10,
+                    endRadius: size.width * 0.20)
+                    .offset(x: CGFloat(side) * size.width * 0.36,
+                            y: -size.height * 0.16)
             }
-            .frame(width: 56, height: 100)
-            .rotation3DEffect(
-                .degrees(-78 * doorOpen),
-                axis: (x: 0, y: 1, z: 0),
-                anchor: .leading,
-                perspective: 0.5)
         }
-        .frame(width: 62, height: 106)
+        .frame(width: size.width, height: size.height)
     }
+
+    /// Iron Throne silhouette: fan of sword blades over a
+    /// seat block, iron-dark with a cold rim from behind.
+    private func throne(size: CGSize) -> some View {
+        let tw = size.width * 0.30
+        let th = size.height * 0.62
+        return ZStack {
+            ThroneShape()
+                .fill(LinearGradient(
+                    colors: [Color(red: 0.16, green: 0.18,
+                                   blue: 0.22),
+                             Color(red: 0.04, green: 0.04,
+                                   blue: 0.06)],
+                    startPoint: .top, endPoint: .bottom))
+                .shadow(color: Color(red: 0.6, green: 0.7,
+                                     blue: 0.9).opacity(0.35),
+                        radius: 26)
+            ThroneShape()
+                .stroke(Color.white.opacity(0.14),
+                        lineWidth: 1.5)
+        }
+        .frame(width: tw, height: th)
+        .offset(y: -size.height * 0.04)
+    }
+
+    /// Red carpet in perspective, from the door threshold
+    /// to the throne steps, with gold edge lines.
+    private func carpet(size: CGSize) -> some View {
+        ZStack {
+            CarpetShape()
+                .fill(LinearGradient(
+                    colors: [Color(red: 0.42, green: 0.03,
+                                   blue: 0.06),
+                             Color(red: 0.66, green: 0.07,
+                                   blue: 0.11),
+                             Color(red: 0.35, green: 0.02,
+                                   blue: 0.05)],
+                    startPoint: .top, endPoint: .bottom))
+            CarpetShape(inset: 0.06)
+                .stroke(Color(red: 0.85, green: 0.66,
+                              blue: 0.30).opacity(0.55),
+                        lineWidth: 3)
+        }
+        .frame(width: size.width * 0.62,
+               height: size.height * 0.52)
+        .offset(y: size.height * 0.30)
+    }
+
+    /// One side wall of real poster artwork in perspective.
+    /// Falls back to drawn cinematic cards when no catalog
+    /// artwork has loaded yet (first launch / offline).
+    private func posterWall(size: CGSize,
+                            side: Int) -> some View {
+        let posters = posterURLs
+        let cardW = size.width * 0.115
+        let cardH = cardW * 1.5
+        return HStack(spacing: size.width * 0.018) {
+            ForEach(0..<3, id: \.self) { i in
+                posterCard(url: posters.indices.contains(
+                               side < 0 ? i : i + 3)
+                               ? posters[side < 0 ? i : i + 3]
+                               : nil,
+                           index: side < 0 ? i : i + 3)
+                    .frame(width: cardW, height: cardH)
+                    .scaleEffect(1 - CGFloat(i) * 0.10)
+                    .opacity(1 - CGFloat(i) * 0.16)
+            }
+        }
+        .rotation3DEffect(
+            .degrees(Double(side) * -38),
+            axis: (x: 0, y: 1, z: 0),
+            anchor: side < 0 ? .leading : .trailing,
+            perspective: 0.55)
+        .offset(x: CGFloat(side) * size.width * 0.415,
+                y: -size.height * 0.045)
+        .opacity(doorOpen)
+    }
+
+    @ViewBuilder
+    private func posterCard(url: String?,
+                            index: Int) -> some View {
+        if let url {
+            PosterImage(urlString: url, title: "",
+                        maxPixelSize: 500)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(
+                    cornerRadius: 10, style: .continuous)
+                    .stroke(Color.white.opacity(0.16),
+                            lineWidth: 1))
+                .shadow(color: .black.opacity(0.6),
+                        radius: 16, y: 8)
+        } else {
+            // Bundled fallback: moody gradient card with a
+            // film glyph — never blank, never white.
+            let hues: [(Color, Color)] = [
+                (Color(red: 0.16, green: 0.20, blue: 0.38),
+                 Color(red: 0.03, green: 0.04, blue: 0.10)),
+                (Color(red: 0.38, green: 0.12, blue: 0.14),
+                 Color(red: 0.08, green: 0.02, blue: 0.04)),
+                (Color(red: 0.12, green: 0.30, blue: 0.28),
+                 Color(red: 0.02, green: 0.07, blue: 0.07)),
+                (Color(red: 0.34, green: 0.26, blue: 0.10),
+                 Color(red: 0.08, green: 0.05, blue: 0.02)),
+                (Color(red: 0.24, green: 0.14, blue: 0.36),
+                 Color(red: 0.05, green: 0.03, blue: 0.09)),
+                (Color(red: 0.10, green: 0.16, blue: 0.30),
+                 Color(red: 0.02, green: 0.04, blue: 0.08)),
+            ]
+            let pair = hues[index % hues.count]
+            ZStack {
+                LinearGradient(colors: [pair.0, pair.1],
+                               startPoint: .top,
+                               endPoint: .bottom)
+                Image(systemName: "film")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundColor(.white.opacity(0.35))
+            }
+            .clipShape(RoundedRectangle(
+                cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(
+                cornerRadius: 10, style: .continuous)
+                .stroke(Color.white.opacity(0.14),
+                        lineWidth: 1))
+            .shadow(color: .black.opacity(0.6),
+                    radius: 16, y: 8)
+        }
+    }
+
+    /// Real artwork already in memory (home catalog, then
+    /// My List); empty on a cold first launch.
+    private var posterURLs: [String] {
+        var seen = Set<String>()
+        var urls: [String] = []
+        for item in store.homeCatalogItems {
+            if let poster = item.poster,
+               seen.insert(poster).inserted {
+                urls.append(poster)
+            }
+            if urls.count >= 6 { return urls }
+        }
+        for item in store.myListItems {
+            if let poster = item.poster,
+               seen.insert(poster).inserted {
+                urls.append(poster)
+            }
+            if urls.count >= 6 { break }
+        }
+        return urls
+    }
+
+    private func vignette(size: CGSize) -> some View {
+        RadialGradient(
+            colors: [.clear, Color.black.opacity(0.72)],
+            center: .center,
+            startRadius: size.width * 0.30,
+            endRadius: size.width * 0.72)
+            .frame(width: size.width, height: size.height)
+            .allowsHitTesting(false)
+    }
+
+    /// Castle double doors, hinged at the outer edges,
+    /// swinging toward the viewer as they open; warm hall
+    /// light spills through the widening centre gap.
+    private func doors(size: CGSize) -> some View {
+        ZStack {
+            // Light spill through the gap.
+            Rectangle()
+                .fill(LinearGradient(
+                    colors: [Color(red: 1, green: 0.85,
+                                   blue: 0.55).opacity(0.0),
+                             Color(red: 1, green: 0.80,
+                                   blue: 0.45)
+                                .opacity(0.35 * doorOpen),
+                             Color(red: 1, green: 0.85,
+                                   blue: 0.55).opacity(0.0)],
+                    startPoint: .leading, endPoint: .trailing))
+                .frame(width: size.width * 0.30,
+                       height: size.height)
+                .blur(radius: 30)
+                .opacity(1 - doorOpen * 0.55)
+            doorLeaf(size: size, side: -1)
+            doorLeaf(size: size, side: 1)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func doorLeaf(size: CGSize,
+                          side: Int) -> some View {
+        let leafW = size.width * 0.505
+        return ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.13, green: 0.10,
+                               blue: 0.07),
+                         Color(red: 0.07, green: 0.05,
+                               blue: 0.04),
+                         Color(red: 0.11, green: 0.08,
+                               blue: 0.06)],
+                startPoint: .leading, endPoint: .trailing)
+            // Vertical planks.
+            HStack(spacing: 0) {
+                ForEach(0..<5, id: \.self) { _ in
+                    Rectangle()
+                        .fill(Color.black.opacity(0.35))
+                        .frame(width: 2)
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, leafW * 0.08)
+            // Iron bands.
+            VStack(spacing: size.height * 0.30) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Rectangle()
+                        .fill(Color(red: 0.16, green: 0.16,
+                                    blue: 0.18))
+                        .frame(height: 14)
+                        .overlay(Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(height: 2),
+                                 alignment: .top)
+                }
+            }
+            // Ring handle near the centre gap.
+            Circle()
+                .stroke(Color(red: 0.55, green: 0.48,
+                              blue: 0.32), lineWidth: 7)
+                .frame(width: 54, height: 54)
+                .offset(x: CGFloat(-side) * leafW * 0.36)
+                .shadow(color: .black.opacity(0.7),
+                        radius: 6, y: 4)
+        }
+        .frame(width: leafW, height: size.height * 1.02)
+        .rotation3DEffect(
+            .degrees(Double(side) * -82 * Double(doorOpen)),
+            axis: (x: 0, y: 1, z: 0),
+            anchor: side < 0 ? .leading : .trailing,
+            perspective: 0.45)
+        .offset(x: CGFloat(side) * size.width * 0.25)
+        .opacity(doorOpen >= 0.98 ? 0 : 1)
+    }
+
+    /// «ومضة» finale: faint, blurred, soft off-white with
+    /// a gentle glow — clarifies slowly, never bright.
+    private var logo: some View {
+        Text("ومضة")
+            .font(.kufi(size: 170))
+            .foregroundColor(Color(red: 0.85, green: 0.86,
+                                   blue: 0.89))
+            .shadow(color: Color(red: 0.85, green: 0.87,
+                                 blue: 0.92).opacity(0.35),
+                    radius: 42)
+            .blur(radius: logoBlur)
+            .scaleEffect(logoScale)
+            .opacity(logoOpacity)
+    }
+
+    // MARK: - Timeline (directed, eased, no hard cuts)
 
     @MainActor
     private func runTimeline() async {
         guard !timelineStarted else { return }
         timelineStarted = true
-        // Letters fade in one after another, opacity only:
-        // each over 0.65 s, staggered 0.35 s, easeInOut so
-        // the appearance is gradual with no stutter. The
-        // door swings at 1.35 s (with the creak), fade at
-        // 3.55 s, finish at 4.05 s — same timing as before,
-        // now sequential sleeps in one cancellable task.
-        try? await Task.sleep(nanoseconds: 300000000)
-        guard !Task.isCancelled, !finished else { return }
-        withAnimation(.easeInOut(duration: 0.65)) {
-            lettersShown = 1
+        if reduceMotion {
+            // Calm variant: logo only, gentle fades.
+            sceneOpacity = 0
+            withAnimation(film(1.1)) {
+                logoOpacity = 0.9; logoBlur = 0
+                logoScale = 1
+            }
+            try? await Task.sleep(nanoseconds: 1_700_000_000)
+            guard !Task.isCancelled, !finished else { return }
+            await dissolveOut()
+            return
         }
-        try? await Task.sleep(nanoseconds: 350000000)
+        // 0.00–0.55 black hold; door creak starts faintly.
+        try? await Task.sleep(nanoseconds: 550_000_000)
         guard !Task.isCancelled, !finished else { return }
-        withAnimation(.easeInOut(duration: 0.65)) {
-            lettersShown = 2
-        }
-        try? await Task.sleep(nanoseconds: 350000000)
+        // Doors swing open on their hinges (creak swells)
+        // while the camera begins its dolly through them.
+        withAnimation(film(1.55)) { doorOpen = 1 }
+        withAnimation(film(2.1)) { entered = 1 }
+        try? await Task.sleep(nanoseconds: 1_750_000_000)
         guard !Task.isCancelled, !finished else { return }
-        withAnimation(.easeInOut(duration: 0.65)) {
-            lettersShown = 3
-        }
-        try? await Task.sleep(nanoseconds: 350000000)
+        // Look RIGHT at the works: pan, brief hold.
+        withAnimation(film(0.85)) { lookX = 1 }
+        try? await Task.sleep(nanoseconds: 1_100_000_000)
         guard !Task.isCancelled, !finished else { return }
-        // The door swings open with the creak, which starts
-        // faintly at ~1.4 s in the recording and swells from
-        // ~1.8 s: one smooth hinge swing over the creak.
-        withAnimation(.easeInOut(duration: 1.5)) {
-            doorOpen = 1
-        }
-        withAnimation(.easeInOut(duration: 0.65)) {
-            lettersShown = 4
-        }
-        try? await Task.sleep(nanoseconds: 350000000)
+        // Pan across to the LEFT wall, hold.
+        withAnimation(film(1.05)) { lookX = -1 }
+        try? await Task.sleep(nanoseconds: 1_250_000_000)
         guard !Task.isCancelled, !finished else { return }
-        withAnimation(.easeInOut(duration: 0.65)) {
-            lettersShown = 5
-        }
-        try? await Task.sleep(nanoseconds: 1850000000)
+        // Return centre and advance: throne grows ahead,
+        // carpet and walls parallax past the camera.
+        withAnimation(film(0.9)) { lookX = 0 }
+        withAnimation(film(1.35)) { advance = 1 }
+        try? await Task.sleep(nanoseconds: 1_300_000_000)
         guard !Task.isCancelled, !finished else { return }
-        // Plain fade out at the end — no zoom.
-        withAnimation(.easeInOut(duration: 0.45)) {
-            faded = true
-        }
-        try? await Task.sleep(nanoseconds: 500000000)
+        // Staff strike: deep thud, then the soft flash it
+        // causes dissolves the scene fast to black.
+        if soundEnabled { playStaffThud() }
+        try? await Task.sleep(nanoseconds: 140_000_000)
         guard !Task.isCancelled, !finished else { return }
+        withAnimation(.easeOut(duration: 0.16)) {
+            flash = 1
+        }
+        withAnimation(film(0.55)) { sceneOpacity = 0 }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !Task.isCancelled, !finished else { return }
+        withAnimation(film(0.7)) { flash = 0 }
+        // Logo emerges faint + blurred, clarifies slowly.
+        withAnimation(film(1.25)) {
+            logoOpacity = 0.92
+            logoBlur = 0
+            logoScale = 1
+        }
+        try? await Task.sleep(nanoseconds: 1_650_000_000)
+        guard !Task.isCancelled, !finished else { return }
+        await dissolveOut()
+    }
+
+    /// Cinematic exit: logo dissolves while the whole
+    /// splash fades, revealing Home already mounted
+    /// beneath — a blend, never a cut.
+    @MainActor
+    private func dissolveOut() async {
+        withAnimation(film(0.65)) {
+            logoOpacity = 0
+            logoScale = 1.04
+            logoBlur = 5
+            exitOpacity = 0
+        }
+        try? await Task.sleep(nanoseconds: 680_000_000)
+        guard !finished else { return }
         finish()
     }
 
-    private func playSound() {
-        // Never stack players: one splash, one player.
-        guard player == nil, soundEnabled,
-              let data = Data(base64Encoded: SplashSound.base64),
-              let audioPlayer = try? AVAudioPlayer(data: data) else {
-            return
+    private func skip() {
+        guard !finished else { return }
+        // Even a skip blends out quickly, no hard cut.
+        withAnimation(.easeOut(duration: 0.28)) {
+            exitOpacity = 0
         }
-        player = audioPlayer
-        audioPlayer.play()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            finish()
+        }
     }
 
     private func finish() {
         guard !finished else { return }
         finished = true
-        player?.stop()
-        player = nil
-        // Resign splash focus BEFORE handing off, so the
-        // «من يشاهد؟» picker (RootView) is the single focus
-        // owner from its first frame — a still-focused
-        // splash tearing down used to fight the next claim.
+        player?.stop(); player = nil
+        thudPlayer?.stop(); thudPlayer = nil
         focused = false
         onFinished()
+    }
+
+    // MARK: - Sound
+
+    private func playDoorSound() {
+        guard player == nil,
+              let data = Data(base64Encoded: SplashSound.base64),
+              let audioPlayer = try? AVAudioPlayer(data: data)
+        else { return }
+        player = audioPlayer
+        audioPlayer.play()
+    }
+
+    /// Staff strike (دقة عصا): synthesized deep thud —
+    /// low sine body + stone noise + hall echoes, stereo
+    /// widened for a surround feel. No external asset.
+    private func playStaffThud() {
+        guard thudPlayer == nil,
+              let data = StaffThud.wavData(),
+              let audioPlayer = try? AVAudioPlayer(data: data)
+        else { return }
+        thudPlayer = audioPlayer
+        audioPlayer.volume = 1
+        audioPlayer.play()
+    }
+}
+
+/// Throne silhouette path: blade fan + seat + base steps.
+private struct ThroneShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let w = rect.width, h = rect.height
+        // Sword blades fanning from the seat back.
+        let blades = 13
+        for i in 0..<blades {
+            let t = CGFloat(i) / CGFloat(blades - 1)
+            let baseX = rect.minX + w * (0.16 + 0.68 * t)
+            let tipX = rect.minX + w * (0.02 + 0.96 * t)
+            let tipY = rect.minY + h * (0.30
+                - 0.30 * sin(t * .pi))
+            let half = w * 0.016
+            p.move(to: CGPoint(x: baseX - half,
+                               y: rect.minY + h * 0.62))
+            p.addLine(to: CGPoint(x: tipX,
+                                  y: tipY))
+            p.addLine(to: CGPoint(x: baseX + half,
+                                  y: rect.minY + h * 0.62))
+            p.closeSubpath()
+        }
+        // Seat block + armrests.
+        p.addRoundedRect(
+            in: CGRect(x: rect.minX + w * 0.22,
+                       y: rect.minY + h * 0.58,
+                       width: w * 0.56, height: h * 0.20),
+            cornerSize: CGSize(width: 8, height: 8))
+        p.addRect(CGRect(x: rect.minX + w * 0.14,
+                         y: rect.minY + h * 0.66,
+                         width: w * 0.10, height: h * 0.16))
+        p.addRect(CGRect(x: rect.minX + w * 0.76,
+                         y: rect.minY + h * 0.66,
+                         width: w * 0.10, height: h * 0.16))
+        // Base steps.
+        p.addRect(CGRect(x: rect.minX + w * 0.10,
+                         y: rect.minY + h * 0.82,
+                         width: w * 0.80, height: h * 0.07))
+        p.addRect(CGRect(x: rect.minX + w * 0.02,
+                         y: rect.minY + h * 0.91,
+                         width: w * 0.96, height: h * 0.09))
+        return p
+    }
+}
+
+/// Perspective carpet trapezoid (narrow at throne, wide
+/// at the viewer's feet).
+private struct CarpetShape: Shape {
+    var inset: CGFloat = 0
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let topHalf = rect.width * (0.13 - inset * 0.4)
+        let botHalf = rect.width * (0.5 - inset)
+        let cx = rect.midX
+        p.move(to: CGPoint(x: cx - topHalf, y: rect.minY))
+        p.addLine(to: CGPoint(x: cx + topHalf,
+                              y: rect.minY))
+        p.addLine(to: CGPoint(x: cx + botHalf,
+                              y: rect.maxY))
+        p.addLine(to: CGPoint(x: cx - botHalf,
+                              y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Synthesized staff-strike WAV (stereo, 44.1 kHz):
+/// 52 Hz + 36 Hz body with fast attack and long decay,
+/// a short stone-noise crack, and two hall echoes panned
+/// opposite for surround width.
+private enum StaffThud {
+    static func wavData() -> Data? {
+        let sampleRate = 44100.0
+        let duration = 1.6
+        let frames = Int(sampleRate * duration)
+        var samples = [Float](repeating: 0, count: frames * 2)
+        var noiseState: UInt32 = 22222
+        func noise() -> Float {
+            noiseState = noiseState &* 1664525 &+ 1013904223
+            return Float(Int32(bitPattern: noiseState))
+                / Float(Int32.max)
+        }
+        var lowpass: Float = 0
+        for i in 0..<frames {
+            let t = Double(i) / sampleRate
+            let attack = min(1.0, t / 0.006)
+            let body = sin(2 * Double.pi * 52 * t)
+                * exp(-t * 5.2)
+                + 0.7 * sin(2 * Double.pi * 36 * t)
+                * exp(-t * 3.4)
+            lowpass += 0.08 * (noise() - lowpass)
+            let crack = Double(lowpass) * exp(-t * 55) * 1.6
+            var mono = (body * 0.85 + crack) * attack
+            // Hall echoes, opposite pans.
+            let echo1 = 0.28
+            let echo2 = 0.52
+            var left = mono
+            var right = mono
+            if t > echo1 {
+                let e = sin(2 * Double.pi * 48 * (t - echo1))
+                    * exp(-(t - echo1) * 6) * 0.30
+                right += e
+            }
+            if t > echo2 {
+                let e = sin(2 * Double.pi * 44 * (t - echo2))
+                    * exp(-(t - echo2) * 6) * 0.18
+                left += e
+            }
+            mono = max(-1, min(1, mono))
+            samples[i * 2] = Float(max(-1, min(1, left)) * 0.9)
+            samples[i * 2 + 1] = Float(max(-1, min(1, right)) * 0.9)
+        }
+        // Minimal WAV container (16-bit PCM stereo).
+        var data = Data()
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        let dataBytes = frames * 2 * 2
+        data.append(contentsOf: Array("RIFF".utf8))
+        appendLE(UInt32(36 + dataBytes))
+        data.append(contentsOf: Array("WAVEfmt ".utf8))
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))            // PCM
+        appendLE(UInt16(2))            // stereo
+        appendLE(UInt32(44100))
+        appendLE(UInt32(44100 * 4))    // byte rate
+        appendLE(UInt16(4))            // block align
+        appendLE(UInt16(16))           // bits
+        data.append(contentsOf: Array("data".utf8))
+        appendLE(UInt32(dataBytes))
+        for s in samples {
+            appendLE(Int16(max(-1, min(1, s)) * 32767))
+        }
+        return data
     }
 }
 

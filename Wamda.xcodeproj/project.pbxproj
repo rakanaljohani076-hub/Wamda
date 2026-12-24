@@ -183,10 +183,10 @@
 			buildActionMask = 2147483647;
 			files = (
 			);
-			name = "Embed Readex Pro Fonts";
+			name = "Embed App Fonts";
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# Readex Pro (OFL, Assets/Fonts/OFL.txt) ships as base64 text masters like the app icon, so the repo stays text-only for snapshot pushes. Decode the five weights into the app bundle root, where Info.plist UIAppFonts registers them. Fail the build if any weight is missing instead of silently falling back to the system font.\nset -eu\nDEST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$DEST\"\nfor name in Light Regular Medium SemiBold Bold; do\n  src=\"$SRCROOT/Assets/Fonts/ReadexPro-$name.ttf.b64\"\n  out=\"$DEST/ReadexPro-$name.ttf\"\n  base64 -D -i \"$src\" -o \"$out\"\n  test -s \"$out\"\n  echo \"ReadexPro-$name.ttf embedded ($(stat -f%z \"$out\") bytes)\"\ndone\ncp \"$SRCROOT/Assets/Fonts/OFL.txt\" \"$DEST/ReadexPro-OFL.txt\"\n";
+			shellScript = "# Readex Pro (OFL, Assets/Fonts/OFL.txt) ships as base64 text masters like the app icon, so the repo stays text-only for snapshot pushes. Decode the five weights into the app bundle root, where Info.plist UIAppFonts registers them. Fail the build if any weight is missing instead of silently falling back to the system font.\nset -eu\nDEST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$DEST\"\nfor name in Light Regular Medium SemiBold Bold; do\n  src=\"$SRCROOT/Assets/Fonts/ReadexPro-$name.ttf.b64\"\n  out=\"$DEST/ReadexPro-$name.ttf\"\n  base64 -D -i \"$src\" -o \"$out\"\n  test -s \"$out\"\n  echo \"ReadexPro-$name.ttf embedded ($(stat -f%z \"$out\") bytes)\"\ndone\ncp \"$SRCROOT/Assets/Fonts/OFL.txt\" \"$DEST/ReadexPro-OFL.txt\"\nbase64 -D -i \"$SRCROOT/Assets/Fonts/ReemKufi-SemiBold.ttf.b64\" -o \"$DEST/ReemKufi-SemiBold.ttf\"\ntest -s \"$DEST/ReemKufi-SemiBold.ttf\"\necho \"ReemKufi-SemiBold.ttf embedded ($(stat -f%z \"$DEST/ReemKufi-SemiBold.ttf\") bytes)\"\ncp \"$SRCROOT/Assets/Fonts/ReemKufi-OFL.txt\" \"$DEST/ReemKufi-OFL.txt\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
