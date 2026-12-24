@@ -1716,7 +1716,7 @@ struct HomeView: View {
 
     var body: some View {
         // Resolve once per body pass from caches; body runs
-        return homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersA(homeModifiersB(homeModifiersA(homeRootContent
+        return AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(AnyView(homeRootContent
         .task(id: catalogLoadSignature) {
             await homeBodyHandler1()
         }
