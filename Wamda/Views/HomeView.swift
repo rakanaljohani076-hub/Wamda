@@ -2490,7 +2490,7 @@ struct HomeView: View {
                 .environment(\.layoutDirection,
                              store.settings.language
                                 .layoutDirection)
-                .frame(maxWidth: 980,
+                .frame(width: 980,
                        height: HeroZone.meta,
                        alignment: .leading)
             heroSynopsis(meta)
@@ -2535,7 +2535,7 @@ struct HomeView: View {
                 Color.clear
             }
         }
-        .frame(maxWidth: 880, height: HeroZone.synopsis,
+        .frame(width: 880, height: HeroZone.synopsis,
                alignment: .topLeading)
         .clipped()
     }
@@ -2641,7 +2641,7 @@ struct HomeView: View {
                 heroTitleText(meta)
             }
         }
-        .frame(maxWidth: 980, height: HeroZone.logo,
+        .frame(width: 980, height: HeroZone.logo,
                alignment: .bottomLeading)
         .clipped()
         .accessibilityLabel(meta.name)
