@@ -1914,6 +1914,7 @@ struct HomeView: View {
             chromeFaded = false
             stopPreview()
         }
+        )
         .onChange(of: focus) { _, newFocus in
             if let newFocus {
                 let wasChromeOwned = chromeOwnsFocus
@@ -2025,7 +2026,7 @@ struct HomeView: View {
                     }
                 }
             }
-        })
+        }
     }
 
     // Opaque wrappers splitting body's modifier chain so the

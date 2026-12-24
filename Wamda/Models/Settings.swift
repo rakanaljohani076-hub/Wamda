@@ -540,7 +540,7 @@ enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     }
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
-        try container.encode("v2:" + rawValue)
+        try container.encode(rawValue)
     }
 }
 
