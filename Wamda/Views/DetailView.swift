@@ -65,6 +65,22 @@ struct DetailView: View {
     @State private var ratings: [TitleRating] = []
     @State private var trailerPreviewActive = false
     @State private var trailerFocusTask: Task<Void, Never>?
+    /// Direct trailer found by the round-9 expanded search
+    /// (other meta add-ons / TMDB Vimeo / standalone
+    /// "<title> Trailer" / iTunes preview clip), kept so the
+    /// muted hover preview and a later press reuse it instead
+    /// of re-searching. `expandedTrailerSearched` memoises a
+    /// completed search (incl. a miss) for this page visit;
+    /// a Debrid-only candidate is kept unresolved — resolving
+    /// it (possibly adding a torrent) only happens on an
+    /// explicit trailer press, never on hover.
+    @State private var discoveredTrailer: AddonStream?
+    @State private var discoveredTrailerIsPreviewClip = false
+    @State private var discoveredDebridTrailer: AddonStream?
+    @State private var discoveredYouTubeTrailerID: String?
+    @State private var expandedTrailerSearched = false
+    /// Very long synopsis expanded by the remote (item 10).
+    @State private var synopsisExpanded = false
     /// Generation tokens + cancellable handles for every
     /// unstructured task this page spawns. A completion whose
     /// generation/profile/episode no longer matches is
@@ -163,8 +179,15 @@ struct DetailView: View {
         guard stream.isPlayable, let urlString = stream.url,
               let url = URL(string: urlString),
               let host = url.host?.lowercased() else { return false }
+        // Watch-page hosts are never direct media; a Vimeo
+        // file host (…vimeocdn.com) is. Extracted YouTube
+        // file hosts (googlevideo.com) are rejected too —
+        // Wamda never plays extracted YouTube streams.
         if host.contains("youtube.") || host == "youtu.be"
-            || host.contains("vimeo.com") {
+            || host == "googlevideo.com"
+            || host.hasSuffix(".googlevideo.com")
+            || host == "vimeo.com"
+            || host.hasSuffix(".vimeo.com") {
             return false
         }
         let path = url.path.lowercased()
@@ -192,9 +215,15 @@ struct DetailView: View {
     private var debridTrailer: AddonStream? {
         detail?.trailerStreams?.first { $0.isDebridResolvable }
     }
+    /// Meta direct trailer, else the expanded search's find.
+    private var effectiveDirectTrailer: AddonStream? {
+        directTrailer ?? discoveredTrailer
+    }
     private var hasTrailer: Bool {
-        directTrailer != nil || debridTrailer != nil
+        effectiveDirectTrailer != nil || debridTrailer != nil
+            || discoveredDebridTrailer != nil
             || youtubeTrailerID != nil
+            || discoveredYouTubeTrailerID != nil
     }
 
     private var rankedStreams: [RankedStream] { cachedRanked }
@@ -525,18 +554,39 @@ struct DetailView: View {
     /// whenever Trakt/Infuse had written under the canonical
     /// form and the metadata add-on keyed videos differently.
     private func episodeKeys(_ video: MetaVideo) -> [String] {
-        var keys = [video.id]
-        let requestID = video.streamRequestID(
-            imdbID: detail?.resolvedIMDbID
-                ?? preview.resolvedIMDbID)
-        if !keys.contains(requestID) { keys.append(requestID) }
-        if let canonical = TraktIdentity.parse(
-            videoID: requestID, metaID: preview.id,
-            type: preview.type)?.localVideoID,
-           !keys.contains(canonical) {
-            keys.append(canonical)
+        let imdbID = detail?.resolvedIMDbID
+            ?? preview.resolvedIMDbID
+        let requestID = video.streamRequestID(imdbID: imdbID)
+        var keys = [video.id, requestID]
+        // Fold every tt/tmdb spelling of this episode: the
+        // player/Trakt may have stored watched/progress under
+        // tt…:S:E while this meta keys videos tmdb:…:S:E (or
+        // the reverse), and reading only video.id left the
+        // eye off for episodes actually watched (item 7).
+        let metaIDs = [preview.id, detail?.id, imdbID]
+            .compactMap { $0 }
+        for metaID in metaIDs {
+            for baseID in [video.id, requestID] {
+                if let identity = TraktIdentity.parse(
+                    videoID: baseID, metaID: metaID,
+                    type: "series") {
+                    keys += identity.allLocalVideoIDs
+                }
+            }
         }
-        return keys
+        // Bare title id + coordinates, for namespaces
+        // TraktIdentity cannot parse (and for a video id
+        // that carries no S:E suffix of its own).
+        if let season = video.season,
+           let episode = video.episodeNumber {
+            for base in metaIDs {
+                keys.append("\(base):\(season):\(episode)")
+            }
+        }
+        var seen: Set<String> = []
+        return keys.filter {
+            !$0.isEmpty && seen.insert($0).inserted
+        }
     }
 
     private func episodeProgress(_ video: MetaVideo) -> Double {
@@ -554,16 +604,28 @@ struct DetailView: View {
         return best
     }
 
-    /// Movie identity aliases (preview id + Trakt canonical).
+    /// Movie identity aliases: preview/detail ids, the IMDb
+    /// id, and both Trakt spellings (tt… and tmdb:…) folded
+    /// together, so a watched mark stored under either
+    /// spelling shows the eye (item 7).
     private var movieKeys: [String] {
-        var keys = [preview.id]
-        if let canonical = TraktIdentity.parse(
-            videoID: preview.id, metaID: preview.id,
-            type: preview.type)?.localVideoID,
-           !keys.contains(canonical) {
-            keys.append(canonical)
+        let imdbID = detail?.resolvedIMDbID
+            ?? preview.resolvedIMDbID
+        var keys = [preview.id, detail?.id, imdbID]
+            .compactMap { $0 }
+        for videoID in keys {
+            for metaID in keys where metaID != videoID {
+                if let identity = TraktIdentity.parse(
+                    videoID: videoID, metaID: metaID,
+                    type: "movie") {
+                    keys += identity.allLocalVideoIDs
+                }
+            }
         }
-        return keys
+        var seen: Set<String> = []
+        return keys.filter {
+            !$0.isEmpty && seen.insert($0).inserted
+        }
     }
 
     private func movieProgress() -> Double {
@@ -577,28 +639,72 @@ struct DetailView: View {
         return best
     }
 
-    private func isEpisodeWatched(_ video: MetaVideo) -> Bool {
-        episodeKeys(video).contains {
-            store.isWatched(videoID: $0)
+    // MARK: Watched eye + manual off (item 7)
+    //
+    // Automatic marking (player threshold / next-episode
+    // advance) lives in PlayerEngine/AppStore. The detail
+    // page's half: reflect the stored IDs under every alias
+    // spelling, and respect a manual eye-off — AppStore
+    // records manual unmarks (setWatched source .manual)
+    // and auto-marking must never undo them; the eye here
+    // also stays off if a Trakt pull re-added the mark
+    // underneath a manual off.
+    private func isManualWatchedOff(keys: [String],
+                                    type: String) -> Bool {
+        keys.contains {
+            store.isAutoWatchedSuppressed(
+                videoID: $0, metaID: preview.id, type: type)
         }
     }
 
+    private func isEpisodeWatched(_ video: MetaVideo) -> Bool {
+        let keys = episodeKeys(video)
+        return keys.contains { store.isWatched(videoID: $0) }
+            && !isManualWatchedOff(keys: keys, type: "series")
+    }
+
     private func toggleEpisodeWatched(_ video: MetaVideo) {
+        let keys = episodeKeys(video)
         if isEpisodeWatched(video) {
-            // Clear every alias, or the mark resurrects from
-            // the canonical key on the next render.
-            for key in episodeKeys(video)
-            where store.isWatched(videoID: key) {
+            // Manual off under the video id AND every stored
+            // alias spelling, so neither the canonical key
+            // nor the next auto-mark resurrects the eye.
+            store.setWatched(
+                videoID: video.id, watched: false,
+                metaID: preview.id, type: preview.type)
+            for key in keys where key != video.id
+                && store.isWatched(videoID: key) {
+                store.setWatched(
+                    videoID: key, watched: false,
+                    metaID: preview.id, type: preview.type)
+            }
+        } else {
+            // Manual mark: clears AppStore's manual-off
+            // record for these aliases and stores the
+            // canonical spelling.
+            store.setWatched(
+                videoID: video.id, watched: true,
+                metaID: preview.id, type: preview.type)
+        }
+        refreshDefaultEpisode()
+    }
+
+    private func toggleMovieWatched() {
+        if activeWatched {
+            store.setWatched(
+                videoID: preview.id, watched: false,
+                metaID: preview.id, type: preview.type)
+            for key in movieKeys where key != preview.id
+                && store.isWatched(videoID: key) {
                 store.setWatched(
                     videoID: key, watched: false,
                     metaID: preview.id, type: preview.type)
             }
         } else {
             store.setWatched(
-                videoID: video.id, watched: true,
+                videoID: preview.id, watched: true,
                 metaID: preview.id, type: preview.type)
         }
-        refreshDefaultEpisode()
     }
 
     /// Default episode: the one in progress, else the first
@@ -637,7 +743,8 @@ struct DetailView: View {
         if let activeVideo { return isEpisodeWatched(activeVideo) }
         return movieKeys.contains {
             store.isWatched(videoID: $0)
-        }
+        } && !isManualWatchedOff(keys: movieKeys,
+                                       type: "movie")
     }
 
     /// Series-ness before episodes load too (type says series
@@ -1012,6 +1119,12 @@ struct DetailView: View {
             playInFlight = false
             trailerGeneration += 1
             trailerSearchTask?.cancel()
+            discoveredTrailer = nil
+            discoveredTrailerIsPreviewClip = false
+            discoveredDebridTrailer = nil
+            discoveredYouTubeTrailerID = nil
+            expandedTrailerSearched = false
+            synopsisExpanded = false
             speedGeneration += 1
             speedTask?.cancel()
             speedTesting = false
@@ -1272,7 +1385,8 @@ struct DetailView: View {
                         maxPixelSize: 3840,
                         contentMode: .fit)
                 .ignoresSafeArea()
-            if trailerPreviewActive, let trailer = directTrailer,
+            if trailerPreviewActive,
+               let trailer = effectiveDirectTrailer,
                let url = trailer.url.flatMap(URL.init(string:)) {
                 TrailerPreviewView(url: url,
                                    headers: trailer.requestHeaders)
@@ -1487,22 +1601,85 @@ struct DetailView: View {
                 RatingsChipsRow(ratings: ratings)
             }
 
-            if let description = preferredDescription,
-               !description.isEmpty {
-                Text(description)
-                    .font(.system(size: 27))
-                    .foregroundColor(Color.white.opacity(0.92))
-                    .lineSpacing(6)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 1240, alignment: .leading)
-            }
+            synopsisView
 
             headerCastRow
 
             // Icon action row closes the header (play, trailer,
             // source, list, watched, like, dislike).
             actions
+        }
+    }
+
+    /// Full synopsis, never truncated (item 10): short and
+    /// medium overviews render complete and non-focusable,
+    /// expanding the header so cast/buttons reflow below
+    /// with no overlap. A very long overview (≳8 lines)
+    /// starts at 5 lines as a focusable button — the remote
+    /// reaches it above the cast row, select expands it to
+    /// the complete text (page scrolls, everything below
+    /// reflows), select again folds it back. Focus order is
+    /// unchanged for short synopses: no extra stop is added.
+    @ViewBuilder
+    private var synopsisView: some View {
+        if let description = preferredDescription,
+           !description.isEmpty {
+            if description.count > 620 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        synopsisExpanded.toggle()
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(description)
+                            .font(.system(size: 27))
+                            .foregroundColor(
+                                Color.white.opacity(0.92))
+                            .lineSpacing(6)
+                            .lineLimit(synopsisExpanded
+                                       ? nil : 5)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        HStack(spacing: 8) {
+                            Text(store.tr(
+                                synopsisExpanded
+                                    ? "طيّ القصة"
+                                    : "قراءة القصة كاملة",
+                                synopsisExpanded
+                                    ? "Show less"
+                                    : "Read the full synopsis"))
+                            Image(systemName: synopsisExpanded
+                                  ? "chevron.up"
+                                  : "chevron.down")
+                        }
+                        .font(.system(size: 24,
+                                      weight: .semibold))
+                        .foregroundColor(
+                            Color.white.opacity(0.75))
+                    }
+                    .padding(14)
+                    .frame(maxWidth: 1240, alignment: .leading)
+                }
+                .buttonStyle(SnowyGlassFocusButtonStyle(
+                    cornerRadius: 18, scale: 1.0))
+                .accessibilityLabel(store.tr(
+                    synopsisExpanded
+                        ? "طيّ القصة" : "قراءة القصة كاملة",
+                    synopsisExpanded
+                        ? "Show less synopsis"
+                        : "Read the full synopsis"))
+                .onChange(of: description) { _, _ in
+                    synopsisExpanded = false
+                }
+            } else {
+                Text(description)
+                    .font(.system(size: 27))
+                    .foregroundColor(Color.white.opacity(0.92))
+                    .lineSpacing(6)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1240, alignment: .leading)
+            }
         }
     }
 
@@ -1703,18 +1880,8 @@ struct DetailView: View {
                         // episode and the eye looks un-toggled.
                         selectedVideoID = activeVideo.id
                         toggleEpisodeWatched(activeVideo)
-                    } else if activeWatched {
-                        for key in movieKeys
-                        where store.isWatched(videoID: key) {
-                            store.setWatched(
-                                videoID: key, watched: false,
-                                metaID: preview.id,
-                                type: preview.type)
-                        }
                     } else {
-                        store.setWatched(
-                            videoID: preview.id, watched: true,
-                            metaID: preview.id, type: preview.type)
+                        toggleMovieWatched()
                     }
                 } label: {
                     DetailIconLabel(
@@ -1847,7 +2014,7 @@ struct DetailView: View {
         }
         // Trailer metadata arriving while focus already rests
         // on the button must still start the preview.
-        .onChange(of: directTrailer?.url) { _, _ in
+        .onChange(of: effectiveDirectTrailer?.url) { _, _ in
             if focusedAction == .trailer {
                 scheduleTrailerPreview()
             } else if trailerPreviewActive {
@@ -1858,34 +2025,171 @@ struct DetailView: View {
 
     /// The trailer plays IN-APP only, never by redirecting
     /// out (Rakan's rule: no YouTube app / link, ever).
-    /// Route order: (1) direct stream from this title's meta
-    /// trailerStreams, (2) direct stream from ANY other
-    /// add-on's meta (searched here, best quality wins —
-    /// TrailerService's first-playable pick could be a
-    /// YouTube watch URL masking a later add-on's direct
-    /// trailer), (3) TrailerService (cached add-on direct,
-    /// then TMDB), (4) a torrent-hash trailer resolved via
-    /// Debrid. All play fullscreen in Wamda's own player.
-    /// Only if every route ends at a YouTube id does the page
-    /// say so: tvOS has no WebKit/WKWebView embed, and
-    /// extracting the stream would break YouTube's terms, so
-    /// there is no lawful in-app route for a YouTube-only
-    /// trailer.
+    /// Route order (round 9 item 6): (1) direct stream from
+    /// this title's meta trailerStreams, (2) direct stream
+    /// from ANY other add-on's meta, (3) TrailerService
+    /// (cached add-on direct, then all TMDB videos incl.
+    /// directly playable Vimeo), (4) standalone
+    /// "<title> Trailer" search across catalog/stream/Debrid
+    /// add-ons, (5) a torrent-hash trailer resolved via
+    /// Debrid, (6) Apple/iTunes 30-second preview clip as
+    /// the last resort. All play fullscreen in Wamda's own
+    /// player; the muted hover preview uses the same direct
+    /// finds (never a Debrid resolve on hover). Only if
+    /// every route ends at a YouTube id does the page say
+    /// so: tvOS has no WebKit/WKWebView embed, and
+    /// extracting the stream would break YouTube's terms.
     private func scheduleTrailerPreview() {
         trailerFocusTask?.cancel()
         guard let delay = store.settings
                 .trailerPreviewDelay.seconds,
-              directTrailer != nil, playback == nil else {
+              playback == nil else {
             return
         }
+        // No direct trailer known yet and the expanded search
+        // already ran this visit: hovering again must not
+        // re-hammer every add-on for a known miss.
+        if effectiveDirectTrailer == nil
+            && expandedTrailerSearched {
+            return
+        }
+        let generation = trailerGeneration
+        let profileID = store.activeProfileID
         trailerFocusTask = Task { @MainActor in
             try? await Task.sleep(
                 nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled,
                   focusedAction == .trailer,
                   playback == nil else { return }
+            if effectiveDirectTrailer != nil {
+                withAnimation { trailerPreviewActive = true }
+                return
+            }
+            // Round 9: hover preview also uses the expanded
+            // direct sources (other meta add-ons, TMDB Vimeo,
+            // standalone "<title> Trailer", iTunes clip when
+            // no Debrid candidate exists). A Debrid-only
+            // trailer is NOT resolved on hover — that can add
+            // a torrent to the user's account; it resolves on
+            // an explicit press instead.
+            let found = await searchExpandedTrailer(
+                includeITunesPreview: true)
+            guard !Task.isCancelled,
+                  generation == trailerGeneration,
+                  profileID == store.activeProfileID,
+                  focusedAction == .trailer,
+                  playback == nil,
+                  found.direct != nil else { return }
             withAnimation { trailerPreviewActive = true }
         }
+    }
+
+    /// Expanded direct-trailer search shared by the press
+    /// and the hover preview. Route order: (2) every meta
+    /// add-on's trailerStreams, (3) TrailerService (cached
+    /// add-on direct, then all TMDB videos incl. directly
+    /// playable Vimeo), (4) standalone "<title> Trailer"
+    /// search across catalog/stream/Debrid add-ons, and —
+    /// only when `includeITunesPreview` and no Debrid
+    /// candidate exists — (6) Apple's 30-second preview
+    /// clip. Results are memoised on the page
+    /// (discoveredTrailer / discoveredDebridTrailer /
+    /// discoveredYouTubeTrailerID) so preview and press
+    /// share one search. Never extracts a YouTube stream,
+    /// never redirects out.
+    @MainActor
+    private func searchExpandedTrailer(
+        includeITunesPreview: Bool
+    ) async -> (direct: AddonStream?, debrid: AddonStream?,
+                youtubeID: String?, isPreviewClip: Bool) {
+        if expandedTrailerSearched {
+            return (discoveredTrailer,
+                    discoveredDebridTrailer
+                        ?? debridTrailer,
+                    discoveredYouTubeTrailerID
+                        ?? youtubeTrailerID,
+                    discoveredTrailerIsPreviewClip)
+        }
+        // (2) Every meta add-on's trailerStreams, direct
+        // only, best stated quality.
+        let searched = await searchTrailerStreamsAcrossAddons()
+        if Task.isCancelled {
+            return (nil, nil, nil, false)
+        }
+        var debrid = debridTrailer ?? searched.debrid
+        var youtubeID = searched.youtubeID ?? youtubeTrailerID
+        if let found = searched.direct {
+            rememberExpandedTrailer(
+                direct: found, debrid: debrid,
+                youtubeID: youtubeID, isPreviewClip: false)
+            return (found, debrid, youtubeID, false)
+        }
+        // (3) TrailerService: cached add-on direct, then all
+        // TMDB videos (Vimeo direct wins; YouTube is proof
+        // only).
+        let info = await TrailerService
+            .trailer(for: preview, store: store)
+        if Task.isCancelled {
+            return (nil, nil, nil, false)
+        }
+        if let found = info?.directStream,
+           Self.isDirectTrailer(found) {
+            rememberExpandedTrailer(
+                direct: found, debrid: debrid,
+                youtubeID: youtubeID, isPreviewClip: false)
+            return (found, debrid, youtubeID, false)
+        }
+        if youtubeID == nil { youtubeID = info?.youtubeID }
+        // (4) Standalone "<title> Trailer" title search.
+        let standalone = await TrailerService.standaloneTrailer(
+            titles: [meta.name, preview.name, detail?.name]
+                .compactMap { $0 },
+            year: meta.yearValue, type: preview.type,
+            excludingID: preview.id, store: store)
+        if Task.isCancelled {
+            return (nil, nil, nil, false)
+        }
+        if debrid == nil { debrid = standalone.debrid }
+        if youtubeID == nil {
+            youtubeID = standalone.youtubeID
+        }
+        if let found = standalone.direct,
+           Self.isDirectTrailer(found) {
+            rememberExpandedTrailer(
+                direct: found, debrid: debrid,
+                youtubeID: youtubeID, isPreviewClip: false)
+            return (found, debrid, youtubeID, false)
+        }
+        // (6) Apple/iTunes 30-second preview clip — last
+        // resort, and never ahead of a resolvable Debrid
+        // trailer (a full trailer beats a 30 s clip; the
+        // press path resolves Debrid first, then asks here).
+        if includeITunesPreview, debrid == nil,
+           let clip = await TrailerService.iTunesPreview(
+               titles: [meta.name, preview.name, detail?.name]
+                   .compactMap { $0 },
+               year: meta.yearValue, type: preview.type),
+           Self.isDirectTrailer(clip) {
+            rememberExpandedTrailer(
+                direct: clip, debrid: debrid,
+                youtubeID: youtubeID, isPreviewClip: true)
+            return (clip, debrid, youtubeID, true)
+        }
+        rememberExpandedTrailer(
+            direct: nil, debrid: debrid,
+            youtubeID: youtubeID, isPreviewClip: false)
+        return (nil, debrid, youtubeID, false)
+    }
+
+    private func rememberExpandedTrailer(
+        direct: AddonStream?, debrid: AddonStream?,
+        youtubeID: String?, isPreviewClip: Bool
+    ) {
+        discoveredTrailer = direct
+        discoveredTrailerIsPreviewClip = isPreviewClip
+        discoveredDebridTrailer = debrid
+        discoveredYouTubeTrailerID = youtubeID
+        expandedTrailerSearched = true
     }
 
     private func playTrailerInApp() {
@@ -1898,13 +2202,16 @@ struct DetailView: View {
         // Double-press / already-playing guard.
         guard playback == nil, trailerSearchTask == nil
         else { return }
-        if let trailer = directTrailer {
-            presentTrailer(trailer)
+        if let trailer = effectiveDirectTrailer {
+            presentTrailer(
+                trailer,
+                isPreviewClip: directTrailer == nil
+                    && discoveredTrailerIsPreviewClip)
             return
         }
         actionNote = store.tr(
-            "جارٍ البحث عن إعلان يشتغل داخل التطبيق عند إضافاتك…",
-            "Looking for a trailer that plays in-app from your add-ons…")
+            "جارٍ البحث عن إعلان يشتغل داخل التطبيق عند إضافاتك وTMDB…",
+            "Looking for a trailer that plays in-app from your add-ons and TMDB…")
         trailerGeneration += 1
         let generation = trailerGeneration
         let profileID = store.activeProfileID
@@ -1919,29 +2226,22 @@ struct DetailView: View {
                     && profileID == store.activeProfileID
                     && playback == nil
             }
-            // (2) Every meta add-on's trailerStreams, direct
-            // only, best stated quality.
-            let searched = await searchTrailerStreamsAcrossAddons()
+            // Routes (2)–(4): meta add-ons, TMDB/Vimeo,
+            // standalone "<title> Trailer" search.
+            let found = await searchExpandedTrailer(
+                includeITunesPreview: false)
             guard stillCurrent() else { return }
-            if let found = searched.direct {
+            if let direct = found.direct {
                 actionNote = nil
-                presentTrailer(found)
+                presentTrailer(
+                    direct,
+                    isPreviewClip: found.isPreviewClip)
                 return
             }
-            // (3) TrailerService: cached add-on direct, then
-            // TMDB (YouTube keys only there).
-            let info = await TrailerService
-                .trailer(for: preview, store: store)
-            guard stillCurrent() else { return }
-            if let found = info?.directStream,
-               Self.isDirectTrailer(found) {
-                actionNote = nil
-                presentTrailer(found)
-                return
-            }
-            // (4) Torrent-hash trailer via the user's Debrid,
+            // (5) Torrent-hash trailer via the user's Debrid,
             // exactly like a stream row.
-            if let hashTrailer = debridTrailer ?? searched.debrid {
+            var debridNote: String?
+            if let hashTrailer = found.debrid {
                 if let resolved = await debridResolved(
                     hashTrailer,
                     contextID: preview.id + "-trailer") {
@@ -1952,27 +2252,47 @@ struct DetailView: View {
                     return
                 }
                 guard stillCurrent() else { return }
-                // debridResolved already explained (no provider /
-                // no key / uncached confirm) — surface that
-                // instead of the YouTube note: it is actionable.
-                if let debridStatus {
+                // Uncached-confirm is awaiting a second press:
+                // surface it and stop, so the confirming press
+                // still gets the full trailer. Other Debrid
+                // failures (no provider/key, resolve error)
+                // fall through to the iTunes last resort; the
+                // actionable Debrid note is shown if that also
+                // finds nothing.
+                if pendingUncachedKey != nil {
                     actionNote = debridStatus
                     return
                 }
+                debridNote = debridStatus
             }
-            if info?.youtubeID != nil
-                || searched.youtubeID != nil
-                || youtubeTrailerID != nil {
-                // YouTube-only after searching every add-on:
+            // (6) Apple/iTunes preview clip, last resort.
+            if let clip = await TrailerService.iTunesPreview(
+                   titles: [meta.name, preview.name,
+                            detail?.name].compactMap { $0 },
+                   year: meta.yearValue, type: preview.type),
+               Self.isDirectTrailer(clip) {
+                guard stillCurrent() else { return }
+                rememberExpandedTrailer(
+                    direct: clip, debrid: found.debrid,
+                    youtubeID: found.youtubeID,
+                    isPreviewClip: true)
+                presentTrailer(clip, isPreviewClip: true)
+                return
+            }
+            guard stillCurrent() else { return }
+            if let debridNote {
+                actionNote = debridNote
+            } else if found.youtubeID != nil {
+                // YouTube-only after searching every route:
                 // honest note, NO redirect out to the YouTube
                 // app or a watch link, ever.
                 actionNote = store.tr(
-                    "بحثنا عند إضافاتك وما لقينا إعلانًا مباشرًا؛ المتوفر على يوتيوب فقط، ولا يمكن تشغيله داخل التطبيق (tvOS ما فيه مشغّل يوتيوب مضمّن، واستخراج رابطه يخالف شروط يوتيوب).",
-                    "We searched your add-ons and found no direct trailer; it is only on YouTube and cannot play inside the app (tvOS has no embedded YouTube player, and extracting its stream would break YouTube's terms).")
+                    "بحثنا عند إضافاتك (بما فيها بحث «\(meta.name) Trailer») وفي TMDB وApple وما لقينا إعلانًا مباشرًا؛ المتوفر على يوتيوب فقط، ولا يمكن تشغيله داخل التطبيق (tvOS ما فيه مشغّل يوتيوب مضمّن، واستخراج رابطه يخالف شروط يوتيوب).",
+                    "We searched your add-ons (including a \"\(meta.name) Trailer\" title search), TMDB and Apple and found no direct trailer; it is only on YouTube and cannot play inside the app (tvOS has no embedded YouTube player, and extracting its stream would break YouTube's terms).")
             } else {
                 actionNote = store.tr(
-                    "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB.",
-                    "No trailer found from your add-ons or TMDB.")
+                    "ما لقينا إعلانًا لهذا العمل عند إضافاتك ولا TMDB ولا Apple، بعد بحث كل الطرق.",
+                    "No trailer found from your add-ons, TMDB or Apple, after searching every route.")
             }
         }
     }
@@ -2029,17 +2349,31 @@ struct DetailView: View {
                 all.first { $0.ytId != nil }?.ytId)
     }
 
-    private func presentTrailer(_ stream: AddonStream) {
+    private func presentTrailer(
+        _ stream: AddonStream, isPreviewClip: Bool = false
+    ) {
         guard playback == nil else { return }
         stopTrailerPreview()
         closeSourcesPanelForPlayback()
+        if isPreviewClip {
+            // Honest labelling: Apple's clip is a 30-second
+            // preview of the title, not the full trailer.
+            // The note is waiting on the page when the player
+            // closes; the player title says it too.
+            actionNote = store.tr(
+                "ما لقينا إعلانًا كاملًا يشتغل داخل التطبيق، فهذا مقطع معاينة ٣٠ ثانية من Apple بجودة منخفضة.",
+                "No full in-app trailer was found, so this is Apple's 30-second low-resolution preview clip.")
+        }
         playback = PlaybackRequest(
             stream: stream,
-            title: meta.name + store.tr(" — الإعلان",
-                                        " — Trailer"),
+            title: meta.name + (isPreviewClip
+                ? store.tr(" — معاينة Apple (٣٠ ثانية)",
+                           " — Apple preview (30s)")
+                : store.tr(" — الإعلان", " — Trailer")),
             type: preview.type,
             videoID: preview.id + "-trailer",
             metaID: preview.id, poster: meta.poster,
+            logo: meta.logo, backdrop: meta.background,
             isTrailer: true)
     }
 
@@ -3236,6 +3570,10 @@ struct DetailView: View {
             return parts.joined(separator: " • ")
         }()
         let poster = meta.poster
+        // Loading-screen / pause-overlay artwork (items 4+5),
+        // snapshotted with the rest of the episode state.
+        let logo = meta.logo
+        let backdrop = meta.background
         let genres = meta.genres ?? []
         let hasNext = nextVideo != nil
         let hasPrevious = previousVideo != nil
@@ -3349,6 +3687,7 @@ struct DetailView: View {
                     videoID: videoID,
                     metaID: preview.id,
                     poster: poster,
+                    logo: logo, backdrop: backdrop,
                     resumeSeconds: resume,
                     subtitles: subtitleList,
                     genres: genres,

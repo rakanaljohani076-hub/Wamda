@@ -53,8 +53,10 @@ enum ArtworkURL {
     /// Query-param sizing: ?width=300 / &w=300 …
     nonisolated(unsafe) private static let querySizeRegex = try? NSRegularExpression(
         pattern: #"([?&](?:width|w)=)\d+"#)
+    // Includes /logo/<size>/ (clearlogo): DetailView used to
+    // bump that segment by hand because this regex missed it.
     nonisolated(unsafe) private static let metahubRegex = try? NSRegularExpression(
-        pattern: #"/(poster|background)/(small|medium|large)/"#)
+        pattern: #"/(poster|background|logo)/(small|medium|large)/"#)
     // Generic /wNNN/ segment only — never "original": on an
     // unknown host the w500 variant of an /original/ file may
     // not exist, and rewriting it 404s a working poster.
@@ -157,6 +159,30 @@ enum ArtworkURL {
             in: result, regex: genericRegex,
             with: "/\(genericTarget)/")
         return result
+    }
+
+    /// Highest backdrop variant the source offers, ignoring
+    /// the user's poster-quality setting (round 9, items
+    /// 12/13: home banner + screensaver must never upscale a
+    /// w780 backdrop full-screen). TMDB -> `original`,
+    /// Metahub background -> `large`, Amazon/Google/query
+    /// sizing -> 2000-2560px, unknown hosts -> w1280 (their
+    /// `original` variant may not exist; see `upgraded`).
+    /// Decode size is the caller's cap (PosterImage
+    /// maxPixelSize), so requesting original does not retain
+    /// a full-size bitmap. Nil/empty pass through.
+    static func highestBackdrop(_ urlString: String?) -> String? {
+        upgraded(urlString, quality: .uhd4k, kind: .backdrop)
+    }
+
+    /// Highest clearlogo variant worth requesting: TMDB
+    /// w1280 (round-8 sizing — `original` logos are often
+    /// multi-MB PNGs for a ~700pt slot), Metahub logo ->
+    /// `large`. Callers that still hand-bump Metahub
+    /// /logo/small|medium/ keep working; this makes the
+    /// hand-bump unnecessary. Nil/empty pass through.
+    static func highestLogo(_ urlString: String?) -> String? {
+        upgraded(urlString, quality: .high, kind: .backdrop)
     }
 
     private static func replaceSegment(in text: String,

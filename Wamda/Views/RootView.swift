@@ -950,7 +950,7 @@ struct RootView: View {
         // there the capsule drops below it (60 + 76 + 20)
         // instead of overlapping them.
         switch store.settings.navigationStyle {
-        case .topBar: return 36
+        case .topBar: return 28
         case .sidebar: return 40
         case .none: return 156
         }
@@ -983,9 +983,9 @@ struct RootView: View {
         guard !isBannerSection else { return 0 }
         switch store.settings.navigationStyle {
         case .sidebar: return 0
-        // 36 top margin + 64 slim bar + 32 gap (topBar);
+        // 28 top margin + 56 slim bar + 32 gap (topBar);
         // minimal keeps its taller inset.
-        case .topBar: return 132
+        case .topBar: return 116
         case .none: return 168
         }
     }
@@ -1121,9 +1121,9 @@ struct RootView: View {
                 width: store.settings.showClock ? 180 : 0,
                 height: 1)
         }
-        .frame(minHeight: 64)
+        .frame(minHeight: 56)
         .padding(.horizontal, 60)
-        .padding(.top, 36)
+        .padding(.top, 28)
         .environment(\.layoutDirection, .leftToRight)
         .focusSection()
     }
@@ -1139,7 +1139,7 @@ struct RootView: View {
             // styles keep their own addonsButton.
         }
         .padding(.horizontal, 8)
-        .frame(minHeight: 64)
+        .frame(minHeight: 56)
         // The pill takes its full intrinsic width before the
         // spacers/wordmark/clock reserve give way, and is
         // never squeezed: labels stay complete words.
@@ -1240,7 +1240,7 @@ struct RootView: View {
     /// UI uses the full percent. Labels are fixed-size
     /// (never truncated).
     private var pillFontSize: CGFloat {
-        24 * min(max(store.settings.textScale, 0.9), 1.02)
+        21 * min(max(store.settings.textScale, 0.9), 1.02)
     }
 
     private var minimalBar: some View {
@@ -1689,7 +1689,7 @@ struct NavPillLabel: View {
     let design: FontChoice
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Image(systemName: symbol)
                 .font(.system(size: fontSize * 0.9,
                               weight: .semibold))
@@ -1705,8 +1705,8 @@ struct NavPillLabel: View {
                 .layoutPriority(1)
         }
         .foregroundColor(.white)
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
         // Frosted snowy glass focus (item 8): focused item
         // gets a translucent white glass fill + bright
         // white border + glow (scale comes from the button

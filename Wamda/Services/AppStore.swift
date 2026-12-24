@@ -155,6 +155,16 @@ final class AppStore: ObservableObject {
     /// meta ID, reported by PosterCard / the detail header.
     /// Same non-published rationale as above.
     private var posterFrames: [String: CGRect] = [:]
+    /// Manual watched-off records (round 9, item 7):
+    /// profileID -> videoID alias -> epoch seconds of the
+    /// manual unmark. Nil until first use (lazy load from
+    /// UserDefaults). Lives outside `Profile` because that
+    /// model is not part of this change; keyed by profile
+    /// id so profiles never suppress each other's auto-
+    /// marks, and removed with the profile in
+    /// `deleteProfile`. Not part of profile export/import.
+    private var manualWatchedOffByProfile:
+        [String: [String: Double]]?
 
     func noteMyListNavFrame(_ frame: CGRect) {
         guard frame.width > 0, frame.height > 0 else { return }
@@ -175,14 +185,21 @@ final class AppStore: ObservableObject {
 
     /// Publish loaded catalog items for the screensaver. No-op when
     /// unchanged, so Home reloads don't churn observers.
+    /// Item 13: this is the ONE funnel both Home
+    /// (`publishCatalogItems`) and Discover feed, so the
+    /// screensaver pool filter lives here — utility/junk
+    /// catalog entries («Delete All Files»), non-movie/series
+    /// types, invented ids, and poster-only items never enter
+    /// the pool, and preferred titles (year/overview/rating
+    /// present) sort ahead of sparse ones before the cap.
+    /// Kids filtering stays with the callers (Home/Discover
+    /// already apply it); this filter is orthogonal.
     func publishHomeCatalogItems(_ items: [MetaPreview]) {
-        var seen = Set<String>()
-        let capped = Array(items.filter {
-            seen.insert($0.id).inserted
-        }.prefix(80))
-        guard capped.map(\.id) != homeCatalogItems.map(\.id) else {
-            return
-        }
+        let capped = ScreensaverPool.filtered(items, limit: 80)
+        // Full compare, not ids only: the same id arriving
+        // later with a real backdrop/metadata must replace
+        // the sparse copy (id-only compare kept it stale).
+        guard capped != homeCatalogItems else { return }
         homeCatalogItems = capped
     }
 
@@ -243,6 +260,9 @@ final class AppStore: ObservableObject {
         /// is what must survive, so it lives in its own small
         /// key that can never blow the tvOS defaults budget.
         static let addonRefs = "wamda.addonRefs"
+        /// Manual watched-off records (item 7), JSON
+        /// [profileID: [videoID: epoch]]. Stable key.
+        static let manualWatchedOff = "wamda.manualWatchedOff.v1"
         static let schemaVersion = "wamda.persistenceSchemaVersion"
         // File copies. tvOS has NO writable Documents directory
         // and every local file is purgeable, so files are a
@@ -782,6 +802,13 @@ final class AppStore: ObservableObject {
             ProfileSecurity.removePIN(profileID: id)
             UserDefaults.standard.removeObject(
                 forKey: "wamda.trakt.lastSync." + id)
+            // Manual watched-off records die with the
+            // profile (item 7); a recycled profile id must
+            // not inherit another profile's suppressions.
+            var manualOff = loadManualWatchedOff()
+            if manualOff.removeValue(forKey: id) != nil {
+                saveManualWatchedOff(manualOff)
+            }
         }
         publishTopShelf(force: true)
     }
@@ -807,28 +834,130 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Who is changing watched state (item 7). Manual eye
+    /// toggles are the user's explicit word: a manual
+    /// unmark is recorded and automatic marking (player
+    /// threshold / next-episode advance) must never undo
+    /// it; a manual mark clears that record. Automatic
+    /// changes only ever mark, and only when not
+    /// suppressed.
+    enum WatchedMarkSource {
+        case manual, automatic
+    }
+
     func isWatched(videoID: String) -> Bool {
         activeProfile.watchedVideoIDs.contains(videoID)
     }
 
+    /// Alias-aware watched check (item 7): true when ANY
+    /// tt/tmdb spelling of this title/episode is marked.
+    /// Episode cards should use this (with the title's
+    /// metaID + type) instead of the exact-id check, which
+    /// missed marks stored under the other namespace.
+    /// DetailView's episodeKeys loop keeps working; this
+    /// is the one-call form of the same folding.
+    func isWatched(videoID: String, metaID: String?,
+                   type: String) -> Bool {
+        let aliases = Self.watchedAliases(
+            videoID: videoID, metaID: metaID, type: type)
+        return aliases.contains {
+            activeProfile.watchedVideoIDs.contains($0)
+        }
+    }
+
+    /// True when the user manually unmarked this
+    /// title/episode and automatic marking must stay off
+    /// for it (item 7). The player (threshold + next-
+    /// episode auto-mark) checks this — or simply calls
+    /// `autoMarkWatched`, which checks it internally.
+    /// Alias-aware: a manual unmark under either the tt or
+    /// tmdb spelling suppresses both.
+    func isAutoWatchedSuppressed(videoID: String,
+                                 metaID: String? = nil,
+                                 type: String = "movie") -> Bool {
+        manualWatchedOffAt(
+            aliases: Self.watchedAliases(
+                videoID: videoID, metaID: metaID, type: type),
+            profileID: activeProfileID) != nil
+    }
+
+    /// Automatic watched mark (item 7): player threshold /
+    /// advancing to the next episode. No-op (returns
+    /// false) when the user manually unmarked this
+    /// title/episode — that manual off is respected until
+    /// the user marks it again by hand. Otherwise marks
+    /// exactly like `setWatched(..., source: .automatic)`:
+    /// alias folding, continue-watching/progress cleared,
+    /// Trakt pushed once on change. Callers should pick a
+    /// threshold where losing the resume point is correct
+    /// (credits/next-episode), not mid-title.
+    @discardableResult
+    func autoMarkWatched(videoID: String,
+                         metaID: String? = nil,
+                         type: String = "movie") -> Bool {
+        guard !isAutoWatchedSuppressed(
+            videoID: videoID, metaID: metaID, type: type)
+        else { return false }
+        setWatched(videoID: videoID, watched: true,
+                   metaID: metaID, type: type,
+                   source: .automatic)
+        return isWatched(videoID: videoID, metaID: metaID,
+                         type: type)
+    }
+
+    /// Every local spelling of one title/episode: the id
+    /// as passed plus the tt/tmdb aliases TraktIdentity
+    /// derives when metaID supplies the other namespace.
+    private static func watchedAliases(
+        videoID: String, metaID: String?,
+        type: String) -> [String] {
+        var aliases = TraktIdentity.parse(
+            videoID: videoID, metaID: metaID, type: type)?
+            .allLocalVideoIDs ?? []
+        if !aliases.contains(videoID) {
+            aliases.append(videoID)
+        }
+        return aliases
+    }
+
     func setWatched(videoID: String, watched: Bool,
-                    metaID: String? = nil, type: String = "movie") {
+                    metaID: String? = nil, type: String = "movie",
+                    source: WatchedMarkSource = .manual) {
         guard !isGuestMode else { return }
+        // Automatic changes only mark, and never override
+        // a manual unmark (item 7). An automatic unmark
+        // would also wrongly record a manual-off, so it is
+        // dropped entirely.
+        if source == .automatic {
+            guard watched,
+                  !isAutoWatchedSuppressed(
+                    videoID: videoID, metaID: metaID,
+                    type: type)
+            else { return }
+        }
         let identity = TraktIdentity.parse(
             videoID: videoID, metaID: metaID, type: type)
         // Fold tt/tmdb alias spellings of the same episode/
         // movie into one watched entry.
-        let aliases = identity?.allLocalVideoIDs ?? [videoID]
+        let aliases = Self.watchedAliases(
+            videoID: videoID, metaID: metaID, type: type)
         let wasWatched = aliases.contains {
             activeProfile.watchedVideoIDs.contains($0)
         }
+        // Store ONE canonical spelling (IMDb-preferred,
+        // matching Trakt pull's localVideoID) instead of
+        // whichever alias the caller happened to pass, so
+        // exact-id readers (Home/Discovery isWatched) and
+        // alias-aware readers agree. Unmappable ids keep
+        // the caller's spelling.
+        let storedID = identity?.localVideoID ?? videoID
         updateActiveProfile { profile in
             if watched {
                 profile.watchedVideoIDs.removeAll {
-                    aliases.contains($0) && $0 != videoID
+                    aliases.contains($0) && $0 != storedID
                 }
-                if !profile.watchedVideoIDs.contains(videoID) {
-                    profile.watchedVideoIDs.append(videoID)
+                if !profile.watchedVideoIDs.contains(storedID) {
+                    profile.watchedVideoIDs.append(storedID)
                 }
                 // Finished titles leave continue-watching.
                 profile.continueItems.removeAll {
@@ -845,6 +974,21 @@ final class AppStore: ObservableObject {
                 }
             }
         }
+        // Manual-off bookkeeping (item 7), after the state
+        // change so a failed profile write cannot leave a
+        // suppression for a mark that never landed:
+        // manual unmark records every alias; manual mark
+        // clears the record. Automatic marks were already
+        // gated above and leave records untouched.
+        if source == .manual {
+            if watched {
+                clearManualWatchedOff(aliases: aliases,
+                                      profileID: activeProfileID)
+            } else {
+                recordManualWatchedOff(aliases: aliases,
+                                       profileID: activeProfileID)
+            }
+        }
         // Push mark AND unmark once (not on every progress
         // tick). Unmarks previously never reached Trakt, so
         // the next pull resurrected them.
@@ -852,6 +996,80 @@ final class AppStore: ObservableObject {
             trakt.pushWatched(identity: identity, watched: watched)
         }
         publishTopShelf()
+    }
+
+    // MARK: Manual watched-off persistence (item 7)
+
+    private func loadManualWatchedOff()
+        -> [String: [String: Double]] {
+        if let manualWatchedOffByProfile {
+            return manualWatchedOffByProfile
+        }
+        var loaded: [String: [String: Double]] = [:]
+        if let data = defaults.data(
+            forKey: Keys.manualWatchedOff),
+           let decoded = try? JSONDecoder().decode(
+            [String: [String: Double]].self, from: data) {
+            loaded = decoded
+        }
+        manualWatchedOffByProfile = loaded
+        return loaded
+    }
+
+    private func saveManualWatchedOff(
+        _ value: [String: [String: Double]]) {
+        manualWatchedOffByProfile = value
+        if value.isEmpty {
+            defaults.removeObject(forKey: Keys.manualWatchedOff)
+        } else if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: Keys.manualWatchedOff)
+        }
+    }
+
+    /// Newest manual-unmark time across these aliases for
+    /// one profile, or nil when not suppressed.
+    private func manualWatchedOffAt(
+        aliases: [String], profileID: String) -> Double? {
+        let records = loadManualWatchedOff()[profileID] ?? [:]
+        return aliases.compactMap { records[$0] }.max()
+    }
+
+    private func recordManualWatchedOff(
+        aliases: [String], profileID: String) {
+        var all = loadManualWatchedOff()
+        var records = all[profileID] ?? [:]
+        let now = Date().timeIntervalSince1970
+        for alias in aliases { records[alias] = now }
+        // Bounded: a suppression list is small by nature;
+        // drop the oldest beyond the cap rather than grow
+        // UserDefaults without limit.
+        if records.count > 2_000 {
+            let kept = records.sorted { $0.value > $1.value }
+                .prefix(2_000)
+            records = Dictionary(
+                uniqueKeysWithValues: kept.map {
+                    ($0.key, $0.value)
+                })
+        }
+        all[profileID] = records
+        saveManualWatchedOff(all)
+    }
+
+    private func clearManualWatchedOff(
+        aliases: [String], profileID: String) {
+        var all = loadManualWatchedOff()
+        guard var records = all[profileID],
+              aliases.contains(where: { records[$0] != nil })
+        else { return }
+        for alias in aliases {
+            records.removeValue(forKey: alias)
+        }
+        if records.isEmpty {
+            all.removeValue(forKey: profileID)
+        } else {
+            all[profileID] = records
+        }
+        saveManualWatchedOff(all)
     }
 
     func setProgress(videoID: String, fraction: Double,
@@ -1419,7 +1637,13 @@ final class AppStore: ObservableObject {
                         watchedMovies: [[String: Any]],
                         watchedShows: [[String: Any]],
                         profileID: String? = nil) {
-        updateProfile(id: profileID ?? activeProfileID) { profile in
+        let targetProfileID = profileID ?? activeProfileID
+        // Manual watched-off snapshot for this pull (item
+        // 7): a Trakt watched mark older than the user's
+        // manual unmark must not resurrect the eye.
+        let manualOffRecords =
+            loadManualWatchedOff()[targetProfileID] ?? [:]
+        updateProfile(id: targetProfileID) { profile in
             var watchedSet = Set(profile.watchedVideoIDs)
             var continueByVideoID: [String: ContinueItem] = [:]
             for item in profile.continueItems {
@@ -1464,6 +1688,21 @@ final class AppStore: ObservableObject {
                               at: Double?) {
                 let videoID = identity.localVideoID
                 let aliases = identity.allLocalVideoIDs
+                // Item 7: respect a manual unmark. Only a
+                // watch NEWER than the unmark (rewatched on
+                // Trakt/Infuse afterwards) re-marks, and it
+                // clears the suppression; an older/undated
+                // mark is the pre-unmark history resurfacing.
+                if let manualOffAt = aliases.compactMap({
+                    manualOffRecords[$0]
+                }).max() {
+                    guard let at, at > manualOffAt else {
+                        return
+                    }
+                    self.clearManualWatchedOff(
+                        aliases: aliases,
+                        profileID: targetProfileID)
+                }
                 for alias in aliases where alias != videoID {
                     watchedSet.remove(alias)
                 }

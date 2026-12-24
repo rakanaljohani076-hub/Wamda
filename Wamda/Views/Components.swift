@@ -27,6 +27,210 @@ extension Array where Element == MetaPreview {
     }
 }
 
+// MARK: - Screensaver pool filter (round 9, item 13)
+//
+// The screensaver rotates catalog items full-screen, so its
+// pool must contain ONLY real movie/series titles with a
+// proper landscape backdrop. Add-on/Debrid catalogs inject
+// utility entries («Delete All Files» and kin) that used to
+// reach the rotation because the only checks were "has
+// background or poster". Two tiers:
+//
+// - `isEligible` (hard rules, never relaxed): canonical
+//   type movie/series, a real metadata id (tt…/tmdb:… and
+//   the anime/tvdb namespaces the app already recognises,
+//   or a valid separate imdb_id), a non-utility name, and
+//   a real backdrop — present, http(s), not the poster
+//   reused, not a Metahub /poster/ (portrait) URL. Poster-
+//   only titles are excluded: a portrait poster stretched
+//   full-screen is exactly the low-quality look item 13
+//   removes.
+// - `isPreferred`: eligible AND at least one metadata
+//   signal (year, non-trivial overview, or rating). Junk
+//   entries carry none of the three; a sparse-but-real
+//   catalog item may carry none either, so preference only
+//   ORDERS the pool — `ScreensaverPostersView` falls back
+//   to eligible-but-unpreferred items when fewer than four
+//   preferred slides exist, instead of showing nothing.
+//   The hard rules are never part of that fallback.
+//
+// Applied at publish time in
+// `AppStore.publishHomeCatalogItems` (the one funnel Home
+// and Discover both feed) and again at slide construction
+// in `ScreensaverPostersView` (covers My List items, which
+// never pass through publish). Home's banner keeps its own
+// stricter `isBannerWorthy` (synopsis required, no anime);
+// this filter deliberately does not exclude anime and does
+// not require a synopsis, so real titles are not starved
+// out of a large rotation pool.
+enum ScreensaverPool {
+    /// Preferred slides below this count trigger the
+    /// eligible-only fallback in the screensaver view.
+    static let minimumPreferredSlides = 4
+
+    static func isEligible(_ item: MetaPreview) -> Bool {
+        isEligible(id: item.id, type: item.type,
+                   name: item.name, background: item.background,
+                   poster: item.poster,
+                   imdbID: item.resolvedIMDbID)
+    }
+
+    static func isPreferred(_ item: MetaPreview) -> Bool {
+        guard isEligible(item) else { return false }
+        return hasMetadataSignal(
+            year: item.yearValue,
+            overview: item.description,
+            rating: item.imdbRating?.value)
+    }
+
+    static func isEligible(_ item: MediaCollection.Item) -> Bool {
+        isEligible(id: item.metaID, type: item.type,
+                   name: item.name, background: item.background,
+                   poster: item.poster,
+                   imdbID: normalizedIMDbID(item.imdbID))
+    }
+
+    static func isPreferred(_ item: MediaCollection.Item) -> Bool {
+        guard isEligible(item) else { return false }
+        return hasMetadataSignal(year: item.year,
+                                 overview: item.overview,
+                                 rating: item.rating)
+    }
+
+    /// Eligible catalog items, preferred first (stable
+    /// within each tier), de-duplicated by type-scoped id,
+    /// capped. This is what `publishHomeCatalogItems`
+    /// stores, so the cap cannot fill with sparse entries
+    /// while preferred titles sit beyond it.
+    static func filtered(_ items: [MetaPreview],
+                         limit: Int = 80) -> [MetaPreview] {
+        var seen = Set<String>()
+        var preferred: [MetaPreview] = []
+        var eligible: [MetaPreview] = []
+        for item in items
+        where seen.insert(item.typeScopedID).inserted {
+            if isPreferred(item) {
+                preferred.append(item)
+            } else if isEligible(item) {
+                eligible.append(item)
+            }
+        }
+        return Array((preferred + eligible).prefix(limit))
+    }
+
+    // MARK: Hard rules
+
+    private static func isEligible(id: String, type: String,
+                                   name: String,
+                                   background: String?,
+                                   poster: String?,
+                                   imdbID: String?) -> Bool {
+        let canonical = AddonResource.canonicalType(type)
+        guard canonical == "movie" || canonical == "series"
+        else { return false }
+        // Strict tt form (7-10 digits, TraktIdentity's rule):
+        // the loose normalizedIMDbID also accepts tt123.
+        let validIMDbID = imdbID.flatMap {
+            TraktIdentity.normalizedIMDb($0)
+        }
+        guard isRealTitleID(id) || validIMDbID != nil else {
+            return false
+        }
+        let trimmedName = name.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              !isUtilityName(trimmedName) else { return false }
+        guard let backdrop = background?.trimmingCharacters(
+                in: .whitespacesAndNewlines),
+              !backdrop.isEmpty,
+              let url = URL(string: backdrop),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty
+        else { return false }
+        // The poster reused as its own background is a
+        // portrait image, not a backdrop.
+        if let poster = poster?.trimmingCharacters(
+            in: .whitespacesAndNewlines),
+           !poster.isEmpty, poster == backdrop {
+            return false
+        }
+        // Metahub serves portrait art under /poster/<size>/;
+        // a background pointing there is portrait whatever
+        // the add-on called it. (TMDB poster/backdrop URLs
+        // are indistinguishable by path, so no rule there.)
+        let loweredPath = url.path.lowercased()
+        if loweredPath.contains("/poster/") { return false }
+        return true
+    }
+
+    /// Real metadata namespaces only. Debrid/file catalogs
+    /// key utility entries by invented ids («delete-all»,
+    /// «rd:…», uuids); those never pass. Episode-form ids
+    /// (tt…:S:E) reduce to their title id.
+    private static func isRealTitleID(_ raw: String) -> Bool {
+        let id = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        if let imdb = normalizedIMDbID(id),
+           TraktIdentity.normalizedIMDb(imdb) != nil {
+            return true
+        }
+        for prefix in ["tmdb:", "tvdb:", "kitsu:", "mal:",
+                       "anilist:"] where id.hasPrefix(prefix) {
+            let rest = id.dropFirst(prefix.count)
+            // Allow a trailing :season:episode on series ids.
+            let head = rest.split(separator: ":").first
+                .map(String.init) ?? ""
+            if !head.isEmpty, head.allSatisfy(\.isNumber) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Utility-entry names. Phrase/exact matching, not bare
+    /// substrings: real titles called «Trash» or «Delete»
+    /// must survive, while «Delete All Files» must not.
+    private static func isUtilityName(_ name: String) -> Bool {
+        let lowered = name.lowercased()
+        let exact: Set<String> = [
+            "delete", "remove", "trash", "files", "settings",
+            "configure", "configuration", "login", "logout",
+            "حذف", "المهملات", "الملفات", "الإعدادات",
+            "اعدادات",
+        ]
+        if exact.contains(lowered) { return true }
+        let phrases = [
+            "delete all", "delete file", "remove all",
+            "remove file", "all files", "my files",
+            "file manager", "clear cache", "clear all",
+            "empty trash", "trash folder", "recycle bin",
+            "configure", "configuration", "settings",
+            "log in", "login", "sign in", "sign out",
+            "logout", "install add", "uninstall",
+            "refresh catalog", "reset all", "debrid",
+            "حذف كل", "حذف جميع", "كل الملفات",
+            "سلة المهملات", "مسح الكل", "إعدادات",
+            "تسجيل الدخول", "تسجيل الخروج", "تحديث الإضافة",
+        ]
+        return phrases.contains { lowered.contains($0) }
+    }
+
+    private static func hasMetadataSignal(
+        year: Int?, overview: String?,
+        rating: Double?) -> Bool {
+        if let year, (1880...2100).contains(year) {
+            return true
+        }
+        if let rating, rating.isFinite, rating > 0 {
+            return true
+        }
+        let text = overview?.trimmingCharacters(
+            in: .whitespacesAndNewlines) ?? ""
+        return text.count >= 20
+    }
+}
+
 // MARK: - Typography (text-size percent + chosen font, app-wide)
 //
 // Single helper every view in Root/Home/Browse/Components uses so
@@ -743,6 +947,40 @@ struct PosterCard: View {
     let meta: MetaPreview
     /// True in poster rows: widen to landscape while focused.
     var morphsOnFocus: Bool = false
+    /// Title beneath the poster (round 9, item 8: home rows
+    /// show portrait posters WITH titles under them, Nuvio-
+    /// style). Nil (default) follows the user's
+    /// `showPosterTitle` setting — existing call sites are
+    /// unchanged. Home rows pass `true` to force the title
+    /// regardless of that setting; grids that must stay
+    /// clean pass `false`.
+    var showsTitleBelow: Bool? = nil
+    /// Optional second line under the title (e.g. year •
+    /// rating), only rendered when the title shows. Nil
+    /// keeps the exact round-8 title block height.
+    var titleBelowSubtitle: String? = nil
+    /// Artwork shape override (item 8: home rows are
+    /// portrait even when the global poster shape is
+    /// landscape). Nil follows `settings.posterShape`.
+    var shapeOverride: PosterShape? = nil
+
+    /// Height of the title block under the poster, so
+    /// callers overlaying the card's bottom edge (Home
+    /// continue-watching progress bar) can offset by the
+    /// real value instead of hardcoding 76 × textScale.
+    /// Includes the 12pt VStack spacing above the title.
+    /// Zero when no title shows.
+    static func titleBlockHeight(
+        settings: CustomizationSettings,
+        showsTitle: Bool,
+        hasSubtitle: Bool = false) -> CGFloat {
+        guard showsTitle else { return 0 }
+        var height = 12 + 76 * min(settings.textScale, 1.6)
+        if hasSubtitle {
+            height += 4 + 34 * min(settings.textScale, 1.6)
+        }
+        return height
+    }
     /// Muted trailer preview state (round 8). Root cause of
     /// "enabled in Settings but never plays on a poster":
     /// the dwell timer existed ONLY on the Home/Discover
@@ -760,14 +998,19 @@ struct PosterCard: View {
     @State private var previewTask: Task<Void, Never>?
 
     private var showPosterTitle: Bool {
-        store.settings.showPosterTitle
+        showsTitleBelow ?? store.settings.showPosterTitle
     }
 
+    private var effectiveShape: PosterShape {
+        shapeOverride ?? store.settings.posterShape
+    }
     private var baseWidth: CGFloat {
-        WamdaMetrics.posterWidth(store.settings)
+        let portrait = WamdaMetrics.portraitWidth(store.settings)
+        return effectiveShape == .landscape
+            ? portrait * 1.5 : portrait
     }
     private var height: CGFloat {
-        WamdaMetrics.posterHeight(store.settings)
+        baseWidth / effectiveShape.aspectRatio
     }
     /// Fixed geometry, focused or not (item 3).
     private var currentWidth: CGFloat { baseWidth }
@@ -809,11 +1052,11 @@ struct PosterCard: View {
                 // artwork at every width and unfocusing never
                 // flashes a placeholder.
                 PosterImage(
-                    urlString: store.settings.posterShape == .landscape
+                    urlString: effectiveShape == .landscape
                         ? (meta.background ?? meta.poster)
                         : meta.poster,
                     title: meta.name,
-                    fallbackURLString: store.settings.posterShape
+                    fallbackURLString: effectiveShape
                         == .landscape ? meta.poster : meta.background,
                     maxPixelSize: artworkMaxPixelSize,
                     // Whole poster, never cropped (item 3).
@@ -897,18 +1140,36 @@ struct PosterCard: View {
             if showPosterTitle {
                 // Complete titles: wrap to two lines, never clip a
                 // word in half; fixed two-line height keeps rows even.
-                Text(meta.name)
-                    .font(WamdaTypography.font(
-                        store.settings, size: WamdaMetrics.bodySize, weight: .semibold))
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.8)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-                    .foregroundColor(store.palette.primaryText)
-                    // Title keeps the portrait width.
-                    .frame(width: baseWidth,
-                           height: 76 * min(store.settings.textScale, 1.6),
-                           alignment: .topLeading)
+                // Height math lives in `titleBlockHeight` so
+                // bottom-edge overlays stay aligned (item 8).
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(meta.name)
+                        .font(WamdaTypography.font(
+                            store.settings, size: WamdaMetrics.bodySize, weight: .semibold))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                        .foregroundColor(store.palette.primaryText)
+                        .frame(width: baseWidth,
+                               height: 76 * min(store.settings.textScale, 1.6),
+                               alignment: .topLeading)
+                    if let titleBelowSubtitle,
+                       !titleBelowSubtitle.isEmpty {
+                        Text(titleBelowSubtitle)
+                            .font(WamdaTypography.font(
+                                store.settings,
+                                size: WamdaMetrics.captionSize))
+                            .lineLimit(1)
+                            .foregroundColor(
+                                store.palette.secondaryText)
+                            .frame(width: baseWidth,
+                                   height: 34 * min(
+                                       store.settings.textScale,
+                                       1.6),
+                                   alignment: .topLeading)
+                    }
+                }
             }
         }
         .environment(\.layoutDirection,
@@ -1548,7 +1809,9 @@ struct RatingsChipsRow: View {
 // Presented by RootView's fullScreenCover. Artwork comes from
 // catalog items already loaded on Home /
 // Discover (`store.homeCatalogItems`), then My List; only when
-// nothing has loaded yet does it fall back to a plain gradient.
+// nothing eligible has loaded yet does it fall back to a plain
+// gradient. Pool is filtered to real titles with proper
+// backdrops at highest quality (item 13, see ScreensaverPool).
 
 struct ScreensaverPostersView: View {
     @EnvironmentObject private var store: AppStore
@@ -1564,7 +1827,7 @@ struct ScreensaverPostersView: View {
     /// My List on every body pass and every advance tick.
     @State private var slides: [Slide] = []
 
-    private struct Slide: Identifiable {
+    private struct Slide: Identifiable, Equatable {
         var id: String
         var name: String
         var year: String?
@@ -1572,29 +1835,57 @@ struct ScreensaverPostersView: View {
     }
 
     private func refreshSlides() {
+        // Item 13: real titles with proper backdrops only
+        // (ScreensaverPool). Preferred slides (metadata
+        // signal present) form the rotation; eligible-but-
+        // sparse items only fill in when the preferred pool
+        // is too small to rotate, so a sparse catalog shows
+        // real sparse titles instead of nothing — utility
+        // entries fail the hard rules in both tiers and can
+        // never appear. Backdrop only, never the portrait
+        // poster stretched full-screen.
         var seen = Set<String>()
-        var result: [Slide] = []
-        for item in store.homeCatalogItems
-        where (item.background ?? item.poster) != nil {
-            guard seen.insert(item.typeScopedID).inserted
+        var preferred: [Slide] = []
+        var fallback: [Slide] = []
+        for item in store.homeCatalogItems {
+            guard ScreensaverPool.isEligible(item),
+                  seen.insert(item.typeScopedID).inserted
             else { continue }
-            result.append(Slide(
+            let slide = Slide(
                 id: item.typeScopedID, name: item.name,
                 year: item.displayYear,
-                artwork: item.background ?? item.poster))
+                artwork: item.background)
+            if ScreensaverPool.isPreferred(item) {
+                preferred.append(slide)
+            } else {
+                fallback.append(slide)
+            }
         }
-        for item in store.myListItems
-        where (item.background ?? item.poster) != nil {
+        for item in store.myListItems {
+            guard ScreensaverPool.isEligible(item) else {
+                continue
+            }
             let key = item.type.lowercased()
                 + "|" + item.metaID
             guard seen.insert(key).inserted else { continue }
-            result.append(Slide(
+            let slide = Slide(
                 id: key, name: item.name,
                 year: item.year.map(String.init),
-                artwork: item.background ?? item.poster))
+                artwork: item.background)
+            if ScreensaverPool.isPreferred(item) {
+                preferred.append(slide)
+            } else {
+                fallback.append(slide)
+            }
         }
+        let result = preferred.count
+            >= ScreensaverPool.minimumPreferredSlides
+            ? preferred : preferred + fallback
         let fresh = Array(result.prefix(30))
-        if fresh.map(\.id) != slides.map(\.id) {
+        // Full compare: a richer backdrop for a known id
+        // (enrichment landing mid-screensaver) must replace
+        // the stale slide, not just new ids.
+        if fresh != slides {
             slides = fresh
             if index >= fresh.count { index = 0 }
             previousIndex = nil
@@ -1688,8 +1979,9 @@ struct ScreensaverPostersView: View {
             refreshSlides()
             focused = true
         }
-        .onChange(of: store.homeCatalogItems
-            .map(\.typeScopedID)) { _, _ in
+        // Full pool, not ids only: richer artwork/metadata
+        // for a known id must refresh its slide too.
+        .onChange(of: store.homeCatalogItems) { _, _ in
             refreshSlides()
         }
         .onChange(of: store.activeProfileID) { _, _ in
@@ -1702,10 +1994,17 @@ struct ScreensaverPostersView: View {
     }
 
     private func slideArtwork(_ slide: Slide) -> some View {
-        PosterImage(urlString: slide.artwork,
+        // Item 13 quality: highest backdrop variant
+        // (TMDB original via ArtworkURL.highestBackdrop,
+        // applied by PosterImage's .uhd4k upgrade) decoded
+        // at 3840 like the detail backdrop — the old 2560
+        // cap softened 4K backdrops full-screen. Preload in
+        // advanceLoop uses the same URL + size bucket.
+        PosterImage(urlString: ArtworkURL.highestBackdrop(
+                        slide.artwork),
                     title: slide.name, kind: .backdrop,
                     qualityOverride: .uhd4k,
-                    maxPixelSize: 2560,
+                    maxPixelSize: 3840,
                     // No opaque placeholder: during the
                     // crossfade the previous slide shows
                     // through until this one has loaded.
@@ -1724,10 +2023,10 @@ struct ScreensaverPostersView: View {
             // Preload the incoming backdrop BEFORE switching,
             // so the fade starts from a decoded image instead
             // of fading in a placeholder.
-            if let url = ArtworkURL.upgraded(
-                next.artwork, quality: .uhd4k, kind: .backdrop) {
+            if let url = ArtworkURL.highestBackdrop(
+                next.artwork) {
                 _ = await ArtworkImageCache.shared.image(
-                    urlString: url, maxPixelSize: 2560)
+                    urlString: url, maxPixelSize: 3840)
             }
             guard !Task.isCancelled else { return }
             previousIndex = index

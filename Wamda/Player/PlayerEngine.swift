@@ -43,6 +43,14 @@ struct PlaybackRequest: Identifiable, Hashable {
     /// the video id for movies.
     var metaID: String? = nil
     var poster: String? = nil
+    /// Clearlogo artwork (meta `logo`) for the pause overlay
+    /// and pre-playback loading screen; nil = title text.
+    /// DetailView plumbing: pass `meta.logo` here.
+    var logo: String? = nil
+    /// Backdrop artwork (meta `background`) for the
+    /// pre-playback loading screen; nil = poster fallback.
+    /// DetailView plumbing: pass `meta.background` here.
+    var backdrop: String? = nil
     /// Resume position in seconds (from local/Trakt progress × runtime),
     /// seeded into the engine on first load.
     var resumeSeconds: Double = 0
@@ -408,6 +416,11 @@ final class SeekThumbnailProvider: ObservableObject {
     /// land on a nearby keyframe). The bubble hides the frame
     /// when this drifts too far from the scrub target.
     @Published private(set) var imageTime: Double?
+    /// True when this container can never yield frames here
+    /// (MKV/remux, or probe found no AVFoundation video
+    /// track): the bubble falls back to time-only instead of
+    /// a placeholder box (item 9).
+    @Published private(set) var isUnavailable = false
 
     private var asset: AVURLAsset?
     private var generator: AVAssetImageGenerator?
@@ -427,7 +440,8 @@ final class SeekThumbnailProvider: ObservableObject {
         let remuxExts: Set<String> = ["mkv", "avi", "wmv", "flv",
             "webm", "ts", "m2ts", "mpg", "mpeg", "3gp", "iso"]
         if remuxExts.contains(url.pathExtension.lowercased()) {
-            cancel(); unavailable = true; configuredURL = url
+            cancel(); unavailable = true; isUnavailable = true
+            configuredURL = url
             image = nil; imageTime = nil; cache = [:]
             return
         }
@@ -440,6 +454,7 @@ final class SeekThumbnailProvider: ObservableObject {
         imageTime = nil
         probed = false
         unavailable = false
+        isUnavailable = false
         configuredURL = url
         let asset = headers.isEmpty
             ? AVURLAsset(url: url)
@@ -473,6 +488,16 @@ final class SeekThumbnailProvider: ObservableObject {
         generator?.cancelAllCGImageGeneration()
         task = Task { [weak self] in
             guard let self else { return }
+            // Debounce (item 9): rapid scrub presses coalesce
+            // for 120 ms before any decode starts; cache hits
+            // above already published instantly, and only the
+            // latest target survives the token check.
+            if self.cache[bucket] == nil {
+                try? await Task.sleep(
+                    nanoseconds: 120_000_000)
+                guard !Task.isCancelled,
+                      token == self.generation else { return }
+            }
             if self.cache[bucket] == nil {
                 await self.loadFrame(at: time, bucket: bucket,
                                      tolerance: tolerance,
@@ -516,6 +541,7 @@ final class SeekThumbnailProvider: ObservableObject {
                 // stop here, once, instead of range-requesting
                 // against the playing stream on every scrub.
                 unavailable = true
+                isUnavailable = true
                 return
             }
         }
@@ -653,6 +679,813 @@ private struct RemotePressObserver: UIViewRepresentable {
     }
 }
 
+
+// MARK: - Clearlogo / loading artwork (round 9, items 4+5)
+
+/// Transparent clearlogo title artwork (meta `logo`), the
+/// player-side twin of DetailView's DetailClearLogoView:
+/// wide but height-capped, plain title text while it loads
+/// and as the permanent fallback when there is no logo URL
+/// or the load fails. Used large in the pause overlay and
+/// centred on the pre-playback loading screen.
+struct PlayerClearLogoView: View {
+    let logoURLString: String?
+    let title: String
+    var maxWidth: CGFloat = 760
+    var maxHeight: CGFloat = 150
+    var alignment: Alignment = .leading
+    var titleFontSize: CGFloat = 44
+
+    @State private var image: UIImage?
+    @State private var loadedURL: String?
+    @State private var failedURL: String?
+
+    private var logoURL: String? {
+        guard let logoURLString,
+              let url = URL(string: logoURLString
+                  .trimmingCharacters(in: .whitespaces)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else { return nil }
+        var candidate = logoURLString
+        if url.host?.lowercased().contains("metahub.space")
+            == true {
+            candidate = candidate
+                .replacingOccurrences(of: "/logo/small/",
+                                      with: "/logo/large/")
+                .replacingOccurrences(of: "/logo/medium/",
+                                      with: "/logo/large/")
+        }
+        return ArtworkURL.upgraded(
+            candidate, quality: .high, kind: .backdrop)
+            ?? candidate
+    }
+
+    var body: some View {
+        Group {
+            if let logoURL, let image, loadedURL == logoURL {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: maxWidth,
+                           maxHeight: maxHeight,
+                           alignment: alignment)
+                    .shadow(color: .black.opacity(0.6),
+                            radius: 16, y: 4)
+                    .accessibilityLabel(title)
+            } else {
+                Text(title)
+                    .font(.system(size: titleFontSize,
+                                  weight: .heavy))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.6)
+                    .frame(maxWidth: maxWidth,
+                           alignment: alignment)
+                    .shadow(color: .black.opacity(0.8),
+                            radius: 8, y: 2)
+            }
+        }
+        .task(id: logoURL) {
+            guard let logoURL, failedURL != logoURL else {
+                return
+            }
+            if let cached = ArtworkImageCache.shared
+                .cachedImage(urlString: logoURL,
+                             maxPixelSize: 1600) {
+                image = cached
+                loadedURL = logoURL
+                return
+            }
+            let loaded = await ArtworkImageCache.shared
+                .image(urlString: logoURL, maxPixelSize: 1600)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                image = loaded
+                loadedURL = logoURL
+            } else {
+                failedURL = logoURL
+                if loadedURL == logoURL { image = nil }
+            }
+        }
+    }
+}
+
+/// Pre-playback loading screen (item 5): the title's backdrop
+/// dimmed, its clearlogo large in the centre, until the first
+/// frame — instead of a black screen with a lone spinner. A
+/// small spinner under the logo keeps "still loading" honest
+/// when artwork is missing/slow. Backdrop falls back to the
+/// poster, logo to the title text, so this never shows less
+/// than the old black screen did.
+struct PlayerLoadingArtworkView: View {
+    let request: PlaybackRequest
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if request.backdrop != nil || request.poster != nil {
+                PosterImage(
+                    urlString: request.backdrop ?? request.poster,
+                    title: request.title, kind: .backdrop,
+                    fallbackURLString: request.poster,
+                    qualityOverride: .uhd4k,
+                    maxPixelSize: 3840)
+                    .ignoresSafeArea()
+                Color.black.opacity(0.45).ignoresSafeArea()
+            }
+            VStack(spacing: 36) {
+                PlayerClearLogoView(
+                    logoURLString: request.logo,
+                    title: request.title,
+                    maxWidth: 980, maxHeight: 280,
+                    alignment: .center, titleFontSize: 72)
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(1.4)
+                    .shadow(color: .black.opacity(0.6),
+                            radius: 10)
+            }
+            .padding(.horizontal, 120)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+}
+
+// MARK: - Best-subtitle pipeline (round 9, item 2)
+//
+// Four layers, one sequential pipeline (orchestrated in
+// PlayerView.syncRemuxSubtitles):
+//  (a) embedded preferred-language track first — same release
+//      as the video — unless it is SDH/forced;
+//  (b) external candidates scored by release match against the
+//      playing stream (release group, source WEB-DL/BluRay/…,
+//      edition, fps, episode, SDH/forced, format). AddonSubtitle
+//      carries only id/url/lang/source, so candidate metadata is
+//      parsed from its URL/id and the stream's name/title;
+//  (c) top 3–5 downloaded in parallel, cue timings parsed
+//      (SRT/VTT/ASS), sync verified by onset correlation
+//      against a timing reference, best file chosen, computed
+//      offset auto-applied, fps drift detected by linear fit.
+//      Honest limit: AetherEngine exposes cues only for the
+//      ACTIVE track and no audio/speech-activity API to the
+//      host, so embedded-English cue extraction and speech
+//      activity are NOT accessible here; the reference is the
+//      best-scoring external English file when one exists.
+//      Without a reference, selection falls back to metadata
+//      score + cue sanity (count/last-cue vs runtime);
+//  (d) manual file/offset corrections are learned per
+//      title+release-group (UserDefaults) and boost later
+//      episodes from the same source.
+// Playback never waits on any of this: the provisional best
+// is selected immediately, verification runs in the
+// background under a time cap, at most one swap, and a
+// timeout simply keeps the provisional file.
+
+struct SubtitleCueTiming: Equatable {
+    var start: Double
+    var end: Double
+}
+
+struct SubtitleCandidateAnalysis {
+    var subtitle: AddonSubtitle
+    var metadataScore: Double
+    var cues: [SubtitleCueTiming] = []
+    /// Download finished (parse may still have found no cues).
+    var downloaded = false
+    var sanityScore: Double = 0
+    /// Fraction of onsets matching the reference at the best
+    /// offset (0…1); nil when no reference was available.
+    var correlation: Double? = nil
+    /// Candidate minus reference at the current playhead:
+    /// positive = candidate cues run late.
+    var offsetSeconds: Double? = nil
+    /// Linear-fit slope candidate≈a+slope·reference; ≠1 is
+    /// frame-rate drift (e.g. 25 fps file on 23.976 video).
+    var driftSlope: Double? = nil
+
+    var isUsable: Bool { downloaded && cues.count >= 10 }
+    var finalScore: Double {
+        var score = metadataScore + sanityScore
+        if let correlation { score += correlation * 140 }
+        if let driftSlope {
+            let drift = abs(driftSlope - 1)
+            if drift > 0.002 {
+                score -= min(70, drift * 1600)
+            }
+        }
+        if downloaded && cues.count < 10 { score -= 500 }
+        return score
+    }
+}
+
+/// What manual corrections taught us about one
+/// title+release-group: which add-on source / file tokens to
+/// prefer, and the offset that worked.
+struct SubtitleLearning: Codable {
+    var source: String? = nil
+    var fileTokens: [String] = []
+    var offsetMs: Int? = nil
+    var count: Int = 0
+    var updatedAt: Double = 0
+}
+
+enum SubtitleLearningStore {
+    private static let key = "wamda.subtitleLearning.v1"
+    private static let maxGroups = 200
+
+    static func groupKey(metaID: String?,
+                         stream: AddonStream) -> String {
+        let group = BestSubtitlePipeline.releaseGroup(
+            in: BestSubtitlePipeline.streamReleaseText(stream))
+            ?? BestSubtitlePipeline.sourceType(
+                in: BestSubtitlePipeline.streamReleaseText(stream))
+            ?? "any"
+        return (metaID ?? "unknown") + "|" + group
+    }
+
+    static func learning(for groupKey: String)
+        -> SubtitleLearning? {
+        load()[groupKey]
+    }
+
+    static func record(groupKey: String,
+                       subtitle: AddonSubtitle?,
+                       offsetMs: Int?) {
+        var all = load()
+        var entry = all[groupKey] ?? SubtitleLearning()
+        if let subtitle {
+            entry.source = subtitle.source ?? entry.source
+            let tokens = BestSubtitlePipeline
+                .meaningfulFileTokens(subtitle)
+            if !tokens.isEmpty { entry.fileTokens = tokens }
+        }
+        if let offsetMs { entry.offsetMs = offsetMs }
+        entry.count += 1
+        entry.updatedAt = Date().timeIntervalSince1970
+        all[groupKey] = entry
+        if all.count > maxGroups {
+            let sorted = all.sorted {
+                $0.value.updatedAt < $1.value.updatedAt
+            }
+            for (stale, _) in sorted.prefix(all.count - maxGroups) {
+                all.removeValue(forKey: stale)
+            }
+        }
+        if let data = try? JSONEncoder().encode(all) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    private static func load() -> [String: SubtitleLearning] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder()
+                .decode([String: SubtitleLearning].self,
+                        from: data)
+        else { return [:] }
+        return decoded
+    }
+}
+
+enum BestSubtitlePipeline {
+    // MARK: Text parsing
+
+    /// Release-name text for the playing stream (name/title
+    /// carry the release; description is prose/file lists and
+    /// only a fallback).
+    static func streamReleaseText(_ stream: AddonStream)
+        -> String {
+        let head = [stream.name, stream.title]
+            .compactMap { $0 }.joined(separator: " ")
+        if head.count >= 12 { return head }
+        return head + " " + (stream.description ?? "")
+    }
+
+    static func candidateText(_ subtitle: AddonSubtitle)
+        -> String {
+        let decodedURL = subtitle.url
+            .removingPercentEncoding ?? subtitle.url
+        return [subtitle.id, decodedURL, subtitle.source]
+            .compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// Lowercased, separators folded to spaces, padded so
+    /// token checks can use " token " containment.
+    static func normalized(_ text: String) -> String {
+        var result = " "
+        for scalar in text.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                result.unicodeScalars.append(scalar)
+            } else {
+                result += " "
+            }
+        }
+        return result + " "
+    }
+
+    static func tokens(_ text: String) -> [String] {
+        normalized(text).split(separator: " ").map(String.init)
+    }
+
+    private static let groupStopTokens: Set<String> = [
+        "webdl", "web", "dl", "webrip", "bluray", "blu", "ray",
+        "bdrip", "brrip", "remux", "hdtv", "dvdrip", "x264",
+        "x265", "h264", "h265", "hevc", "avc", "aac", "ac3",
+        "eac3", "dts", "truehd", "atmos", "2160p", "1080p",
+        "720p", "480p", "4k", "uhd", "hdr", "hdr10", "dv",
+        "srt", "vtt", "ass", "ssa", "sub", "subs", "subtitle",
+        "subtitles", "arabic", "english", "ara", "eng", "ar",
+        "en", "forced", "sdh", "hi", "cc", "proper", "repack",
+        "extended", "theatrical", "unrated", "imax", "amzn",
+        "nf", "dsnp", "hmax", "atvp", "pcok", "hulu"
+    ]
+
+    /// Release group = trailing "-GROUP" segment of a release
+    /// name / subtitle filename (…WEB-DL.DDP5.1.H.264-FLUX).
+    static func releaseGroup(in text: String) -> String? {
+        // Work on the raw text: hyphens are the signal and
+        // normalization would erase them.
+        let candidates = text
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        for raw in candidates.reversed() {
+            var cleaned = raw.trimmingCharacters(
+                in: CharacterSet(charactersIn: "[](){}<>\"'"))
+            // URL tokens: only the last path component can
+            // carry the release group, and a subtitle
+            // extension must not pollute it (…-FLUX.srt).
+            if let slash = cleaned.lastIndex(of: "/") {
+                cleaned = String(
+                    cleaned[cleaned.index(after: slash)...])
+            }
+            for ext in [".srt", ".vtt", ".ass", ".ssa",
+                        ".sub", ".zip"]
+            where cleaned.lowercased().hasSuffix(ext) {
+                cleaned = String(cleaned.dropLast(ext.count))
+            }
+            guard let dash = cleaned.lastIndex(of: "-")
+            else { continue }
+            let tail = cleaned[cleaned.index(after: dash)...]
+                .lowercased()
+                .filter { $0.isLetter || $0.isNumber }
+            guard tail.count >= 2, tail.count <= 16,
+                  tail.contains(where: { $0.isLetter }),
+                  !groupStopTokens.contains(tail)
+            else { continue }
+            // The part before the dash must look like a
+            // release name, not a word in prose.
+            let head = cleaned[..<dash]
+            if head.contains(".") || head.contains("_")
+                || head.count >= 18 {
+                return tail
+            }
+        }
+        return nil
+    }
+
+    /// Coarse source family: disc (BluRay/remux/BDRip) timings
+    /// match each other, WEB-DL/WEBRip usually share the web
+    /// master, HDTV is its own cut.
+    static func sourceType(in text: String) -> String? {
+        let n = normalized(text)
+        if n.contains(" web dl ") || n.contains(" webdl ") {
+            return "webdl"
+        }
+        if n.contains(" webrip ") || n.contains(" web rip ") {
+            return "webrip"
+        }
+        if n.contains(" bluray ") || n.contains(" blu ray ")
+            || n.contains(" bdrip ") || n.contains(" brrip ")
+            || n.contains(" bdremux ") || n.contains(" remux ") {
+            return "disc"
+        }
+        if n.contains(" hdtv ") { return "hdtv" }
+        if n.contains(" dvdrip ") || n.contains(" dvd ") {
+            return "dvd"
+        }
+        if n.contains(" cam ") || n.contains(" hdcam ")
+            || n.contains(" telesync ") {
+            return "cam"
+        }
+        return nil
+    }
+
+    static func edition(in text: String) -> String? {
+        let n = normalized(text)
+        if n.contains(" director") && n.contains(" cut ") {
+            return "directors"
+        }
+        if n.contains(" extended ") { return "extended" }
+        if n.contains(" theatrical ") { return "theatrical" }
+        if n.contains(" unrated ") { return "unrated" }
+        if n.contains(" imax ") { return "imax" }
+        if n.contains(" remastered ") { return "remastered" }
+        return nil
+    }
+
+    static func fps(in text: String) -> Double? {
+        let lower = text.lowercased()
+        if lower.contains("23.976") || lower.contains("23 976")
+            || lower.contains("23976") {
+            return 23.976
+        }
+        if lower.contains("29.97") || lower.contains("29970") {
+            return 29.97
+        }
+        if lower.contains("59.94") { return 59.94 }
+        if lower.contains("25fps") || lower.contains("25 fps") {
+            return 25
+        }
+        if lower.contains("24fps") || lower.contains("24 fps") {
+            return 24
+        }
+        return nil
+    }
+
+    static func episodeTag(in text: String) -> String? {
+        let lower = text.lowercased()
+        if let range = lower.range(
+            of: #"s\d{1,2}e\d{1,3}"#,
+            options: .regularExpression) {
+            return String(lower[range])
+        }
+        if let range = lower.range(
+            of: #"\b\d{1,2}x\d{1,3}\b"#,
+            options: .regularExpression) {
+            return String(lower[range])
+        }
+        return nil
+    }
+
+    static func isSDHOrForced(_ text: String) -> Bool {
+        let n = normalized(text)
+        return n.contains(" sdh ") || n.contains(" forced ")
+            || n.contains(" hearing ") || n.contains(" signs ")
+            || n.contains(" commentary ")
+            || n.contains(" closed caption")
+    }
+
+    static func meaningfulFileTokens(
+        _ subtitle: AddonSubtitle
+    ) -> [String] {
+        let fileName = URL(string: subtitle.url)?
+            .lastPathComponent ?? subtitle.url
+        let decoded = fileName.removingPercentEncoding
+            ?? fileName
+        var seen = Set<String>()
+        return tokens(decoded).filter { token in
+            token.count >= 3
+                && !groupStopTokens.contains(token)
+                && seen.insert(token).inserted
+        }.prefix(12).map { $0 }
+    }
+
+    // MARK: Layer (b) — metadata scoring
+
+    static func metadataScore(
+        subtitle: AddonSubtitle, stream: AddonStream,
+        learned: SubtitleLearning?
+    ) -> Double {
+        let streamText = streamReleaseText(stream)
+        let candidate = candidateText(subtitle)
+        var score = 0.0
+
+        // Release group: the strongest single signal.
+        let streamGroup = releaseGroup(in: streamText)
+        let candidateGroup = releaseGroup(in: candidate)
+        if let streamGroup, let candidateGroup {
+            score += streamGroup == candidateGroup ? 55 : -25
+        } else if candidateGroup != nil {
+            score += 5
+        }
+
+        // Source family (WEB-DL vs BluRay vs HDTV cuts differ
+        // by logos/recaps, hence constant offsets).
+        let streamSource = sourceType(in: streamText)
+        let candidateSource = sourceType(in: candidate)
+        if let streamSource, let candidateSource {
+            if streamSource == candidateSource {
+                score += 35
+            } else if Set([streamSource, candidateSource])
+                        == ["webdl", "webrip"] {
+                score += 10
+            } else {
+                score -= 30
+            }
+        }
+
+        // Edition (extended/director's/theatrical…).
+        let streamEdition = edition(in: streamText)
+        let candidateEdition = edition(in: candidate)
+        if let streamEdition, let candidateEdition {
+            score += streamEdition == candidateEdition
+                ? 25 : -35
+        } else if streamEdition != nil {
+            score -= 10
+        } else if candidateEdition != nil {
+            score -= 15
+        }
+
+        // Frame rate, when either side states it.
+        if let streamFPS = fps(in: streamText),
+           let candidateFPS = fps(in: candidate) {
+            score += abs(streamFPS - candidateFPS) < 0.01
+                ? 25 : -30
+        }
+
+        // Episode identity: a wrong-episode file is useless
+        // however good its release match looks.
+        if let streamEpisode = episodeTag(in: streamText),
+           let candidateEpisode = episodeTag(in: candidate) {
+            score += streamEpisode == candidateEpisode
+                ? 15 : -160
+        }
+
+        // Resolution is only a weak release proxy for subs.
+        let streamNorm = normalized(streamText)
+        let candidateNorm = normalized(candidate)
+        for res in ["2160p", "1080p", "720p", "480p"]
+        where streamNorm.contains(" \(res) ")
+            && candidateNorm.contains(" \(res) ") {
+            score += 6
+            break
+        }
+
+        // Plain dialogue over SDH/forced.
+        if isSDHOrForced(candidate) { score -= 35 }
+
+        // Parseable/verifiable formats first.
+        switch URL(string: subtitle.url)?.pathExtension
+            .lowercased() ?? "" {
+        case "srt", "vtt": score += 6
+        case "ass", "ssa": score += 3
+        case "zip", "rar", "7z": score -= 20
+        default: break
+        }
+
+        // Layer (d): learned source/file preference.
+        if let learned {
+            let weight = min(Double(learned.count), 3)
+            if let learnedSource = learned.source,
+               subtitle.source == learnedSource {
+                score += 14 * weight
+            }
+            if !learned.fileTokens.isEmpty {
+                let candidateTokens = Set(tokens(candidate))
+                let overlap = learned.fileTokens.filter {
+                    candidateTokens.contains($0)
+                }.count
+                score += min(Double(overlap) * 7, 42)
+                    * (weight / 2)
+            }
+        }
+        return score
+    }
+
+    // MARK: Layer (c) — download, parse, verify
+
+    /// Download + parse one candidate. Nil = download failed;
+    /// empty = downloaded but no usable cues (zip, HTML error
+    /// page, bitmap format…). Capped size/time so verification
+    /// can never compete with playback for long.
+    static func downloadCues(urlString: String) async
+        -> [SubtitleCueTiming]? {
+        guard let url = URL(string: urlString),
+              ["http", "https"].contains(
+                  url.scheme?.lowercased() ?? "")
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue("bytes=0-3145727",
+                         forHTTPHeaderField: "Range")
+        guard let (data, response) = try? await URLSession
+                .shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              data.count <= 3_200_000, !data.isEmpty
+        else { return nil }
+        return parseCues(data: data)
+    }
+
+    static func parseCues(data: Data) -> [SubtitleCueTiming] {
+        let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .windowsCP1256)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? ""
+        var cues: [SubtitleCueTiming] = []
+        for rawLine in text.split(
+            whereSeparator: { $0.isNewline }) {
+            let line = String(rawLine)
+            if line.contains("-->") {
+                // SRT "00:01:02,500 --> 00:01:05,000" and
+                // VTT "00:01:02.500 --> …" (settings after the
+                // end time are ignored by the timestamp parse).
+                let parts = line.components(
+                    separatedBy: "-->")
+                if parts.count >= 2,
+                   let start = parseTimestamp(parts[0]),
+                   let end = parseTimestamp(parts[1]),
+                   end > start {
+                    cues.append(SubtitleCueTiming(
+                        start: start, end: end))
+                }
+            } else if line.hasPrefix("Dialogue:") {
+                // ASS: Dialogue: Layer,Start,End,Style,…
+                let fields = line.dropFirst("Dialogue:".count)
+                    .split(separator: ",", maxSplits: 3,
+                           omittingEmptySubsequences: false)
+                if fields.count >= 3,
+                   let start = parseTimestamp(
+                       String(fields[1])),
+                   let end = parseTimestamp(String(fields[2])),
+                   end > start {
+                    cues.append(SubtitleCueTiming(
+                        start: start, end: end))
+                }
+            }
+            if cues.count >= 20_000 { break }
+        }
+        return cues
+            .filter {
+                $0.start.isFinite && $0.end.isFinite
+                    && $0.start >= 0 && $0.start < 12 * 3600
+                    && $0.end - $0.start < 120
+            }
+            .sorted { $0.start < $1.start }
+    }
+
+    private static func parseTimestamp(_ raw: String)
+        -> Double? {
+        // First whitespace-delimited token, hh:mm:ss,mmm /
+        // mm:ss.mmm / h:mm:ss.cc shapes.
+        let token = raw.trimmingCharacters(
+                in: .whitespaces)
+            .split(whereSeparator: { $0.isWhitespace })
+            .first.map(String.init) ?? ""
+        let colonParts = token.split(separator: ":")
+        guard colonParts.count == 2 || colonParts.count == 3
+        else { return nil }
+        var seconds = 0.0
+        for (index, part) in colonParts.enumerated() {
+            let cleaned = part.replacingOccurrences(
+                of: ",", with: ".")
+            guard let value = Double(cleaned),
+                  value.isFinite, value >= 0 else { return nil }
+            let isLast = index == colonParts.count - 1
+            if isLast {
+                seconds += value
+            } else {
+                seconds = (seconds + value) * 60
+            }
+        }
+        return seconds
+    }
+
+    /// Intrinsic plausibility vs the known runtime: cue
+    /// density, last cue vs duration, first cue, cue lengths.
+    static func sanityScore(cues: [SubtitleCueTiming],
+                            duration: Double) -> Double {
+        guard cues.count >= 10 else { return -500 }
+        var score = 0.0
+        if duration > 120 {
+            let perMinute = Double(cues.count)
+                / (duration / 60)
+            if perMinute >= 4 && perMinute <= 32 {
+                score += 25
+            } else if perMinute < 2 || perMinute > 45 {
+                score -= 35
+            }
+            if let last = cues.last {
+                let diff = last.end - duration
+                if diff >= -300 && diff <= 60 {
+                    score += 35
+                } else if last.end < duration * 0.55 {
+                    score -= 70
+                } else if diff > 240 {
+                    score -= 60
+                } else {
+                    score -= 15
+                }
+            }
+        }
+        if let first = cues.first, first.start > 900 {
+            score -= 20
+        }
+        let durations = cues.map { $0.end - $0.start }
+            .sorted()
+        let median = durations[durations.count / 2]
+        if median >= 0.7 && median <= 8 {
+            score += 10
+        } else {
+            score -= 15
+        }
+        return score
+    }
+
+    /// Onset correlation vs a reference file: vote on the
+    /// constant offset, refine with matched pairs, fit drift.
+    /// Returns matched fraction, offset at `playhead`, slope.
+    static func correlate(
+        candidate: [SubtitleCueTiming],
+        reference: [SubtitleCueTiming],
+        playhead: Double
+    ) -> (score: Double, offset: Double, slope: Double)? {
+        guard candidate.count >= 20, reference.count >= 20
+        else { return nil }
+        let refOnsets = reference.map(\.start)
+        func nearestReference(to time: Double) -> Double? {
+            var low = 0
+            var high = refOnsets.count - 1
+            var best: Double? = nil
+            while low <= high {
+                let mid = (low + high) / 2
+                let value = refOnsets[mid]
+                if best == nil
+                    || abs(value - time) < abs(best! - time) {
+                    best = value
+                }
+                if value < time {
+                    low = mid + 1
+                } else if value > time {
+                    high = mid - 1
+                } else {
+                    break
+                }
+            }
+            guard let best, abs(best - time) <= 20 else {
+                return nil
+            }
+            return best
+        }
+
+        // Vote: histogram of (candidate − nearest reference)
+        // in 0.25 s buckets over ±20 s.
+        var votes: [Int: Int] = [:]
+        var diffs: [Double] = []
+        diffs.reserveCapacity(candidate.count)
+        for cue in candidate {
+            guard let ref = nearestReference(to: cue.start)
+            else { continue }
+            let diff = cue.start - ref
+            diffs.append(diff)
+            votes[Int((diff * 4).rounded()), default: 0] += 1
+        }
+        guard let bestBucket = votes.max(
+            by: { $0.value < $1.value })?.key else { return nil }
+        let roughOffset = Double(bestBucket) / 4
+
+        // Matched pairs at that offset; median diff refines it.
+        var pairs: [(ref: Double, cand: Double)] = []
+        for cue in candidate {
+            guard let ref = nearestReference(
+                    to: cue.start - roughOffset),
+                  abs(cue.start - ref - roughOffset) <= 0.45
+            else { continue }
+            pairs.append((ref, cue.start))
+        }
+        guard pairs.count >= 15 else { return nil }
+        let matchedDiffs = pairs.map { $0.cand - $0.ref }
+            .sorted()
+        let medianOffset = matchedDiffs[matchedDiffs.count / 2]
+        let score = Double(pairs.count)
+            / Double(min(candidate.count, reference.count))
+
+        // Drift: least-squares candidate = a + slope·reference
+        // over matched pairs spanning enough of the runtime.
+        var slope = 1.0
+        var intercept = medianOffset
+        if pairs.count >= 30,
+           let first = pairs.first, let last = pairs.last,
+           last.ref - first.ref > 300 {
+            let n = Double(pairs.count)
+            let meanRef = pairs.reduce(0) { $0 + $1.ref } / n
+            let meanCand = pairs.reduce(0) { $0 + $1.cand } / n
+            var numerator = 0.0
+            var denominator = 0.0
+            for pair in pairs {
+                numerator += (pair.ref - meanRef)
+                    * (pair.cand - meanCand)
+                denominator += (pair.ref - meanRef)
+                    * (pair.ref - meanRef)
+            }
+            if denominator > 0 {
+                let fitted = numerator / denominator
+                // Only plausible fps ratios; anything else is
+                // a bad match, not drift.
+                if fitted > 0.9 && fitted < 1.1 {
+                    slope = fitted
+                    intercept = meanCand - slope * meanRef
+                }
+            }
+        }
+        let offsetAtPlayhead = intercept
+            + (slope - 1) * max(playhead, 0)
+        return (min(max(score, 0), 1), offsetAtPlayhead, slope)
+    }
+}
+
 // MARK: - Player screen (engine host + fallback ladder)
 
 struct PlayerView: View {
@@ -737,6 +1570,38 @@ struct PlayerView: View {
     // after a few seconds; Menu hides first, exits second.
     @State private var controlsVisible = true
     @State private var controlsHideTask: Task<Void, Never>?
+    // Menu-open chrome suspension (round 9, item 1): while an
+    // audio/subtitle/source (or tools subtitle-file) Menu is
+    // open, auto-hide is suspended entirely. SwiftUI Menu has
+    // no open/close callback on tvOS, so openness is inferred
+    // from focus leaving the menu anchor right after a Select
+    // press (see setMenuOpen / RemuxPlayerView focus tracking)
+    // and cleared on focus return, selection, exit, fallback,
+    // disappear, or an inactivity expiry — chrome can never
+    // stick visible forever.
+    @State private var menuOpen = false
+    @State private var menuOpenSince = Date.distantPast
+    @State private var lastMenuActivityAt = Date.distantPast
+    @State private var menuExpiryTask: Task<Void, Never>?
+    /// When a menu last closed: the Menu press that dismissed
+    /// it may reach onExitCommand after focus already returned
+    /// (clearing menuOpen), so one exit command right after a
+    /// close is swallowed instead of hiding the chrome.
+    @State private var lastMenuClosedAt = Date.distantPast
+    /// Last remote press (type + time) from the press observer;
+    /// validates menu-open inference (Select just before focus
+    /// left the anchor = menu opened; arrows = focus moved).
+    @State private var lastRemotePressType: UIPress.PressType?
+    @State private var lastRemotePressAt = Date.distantPast
+    @FocusState private var subtitleFileMenuFocused: Bool
+    /// Background best-subtitle verification (item 2); separate
+    /// from subtitleSyncTask so the provisional pick + toast
+    /// never wait on downloads.
+    @State private var subtitleVerificationTask: Task<Void, Never>?
+    /// User adjusted the subtitle offset by hand this session:
+    /// pipeline auto-offset must not fight them, and the value
+    /// is learned per release group (item 2d).
+    @State private var manualSubtitleOffsetAdjusted = false
     @State private var togglePlayNonce = 0
     // Smooth exit (Infuse-like): fade to black first, tear
     // the engine down under the black, then dismiss — see
@@ -781,6 +1646,15 @@ struct PlayerView: View {
             // on press-begin would steal its focus before the
             // press lands); the skip action shows chrome itself.
             RemotePressObserver { type in
+                lastRemotePressType = type
+                lastRemotePressAt = Date()
+                if menuOpen {
+                    // Browsing inside an open menu is activity:
+                    // it extends the menu-open expiry, and the
+                    // chrome is already pinned by setMenuOpen.
+                    lastMenuActivityAt = Date()
+                    return
+                }
                 if type == .select, !controlsVisible,
                    activeSkipSegment != nil {
                     return
@@ -856,8 +1730,14 @@ struct PlayerView: View {
                             }
                         },
                         stopNonce: remuxStopNonce,
+                        onMenuOpenChange: { open in
+                            setMenuOpen(open)
+                        },
                         onNextEpisode: onNextEpisode.map {
-                            next in { exitPlayer(next) }
+                            next in {
+                                exitPlayer(next,
+                                           advancingToNext: true)
+                            }
                         },
                         onPreviousEpisode:
                             onPreviousEpisode.map {
@@ -908,6 +1788,18 @@ struct PlayerView: View {
                 }
             }
 
+            // Pre-playback loading (item 5): dimmed backdrop +
+            // large clearlogo until the first frame. The remux
+            // path draws its own (it owns hasFirstFrame); the
+            // host covers engine-not-ready and the native path,
+            // whose first progress tick is the first-frame
+            // signal available here.
+            if !isExiting, !bothEnginesFailed,
+               !engineReady
+                || (engine == .native
+                    && !currentEngineProgressed) {
+                PlayerLoadingArtworkView(request: request)
+            }
             // Pause emblem cancelled by Rakan — do not display.
             skipSegmentOverlay
             subtitleSyncToast
@@ -924,9 +1816,19 @@ struct PlayerView: View {
                !request.isTrailer {
                 VStack(alignment: .leading, spacing: 6) {
                     Spacer()
-                    Text(request.title)
-                        .font(.system(size: 44, weight: .heavy))
-                        .foregroundColor(.white).lineLimit(1)
+                    if isPaused {
+                        // Pause overlay (item 4): large clearlogo
+                        // above the episode line, Stremio-style.
+                        PlayerClearLogoView(
+                            logoURLString: request.logo,
+                            title: request.title,
+                            maxWidth: 820, maxHeight: 170,
+                            titleFontSize: 56)
+                    } else {
+                        Text(request.title)
+                            .font(.system(size: 44, weight: .heavy))
+                            .foregroundColor(.white).lineLimit(1)
+                    }
                     if !request.subtitleLine.isEmpty {
                         Text(request.subtitleLine)
                             .font(.system(size: 24, weight: .semibold))
@@ -995,6 +1897,16 @@ struct PlayerView: View {
         }
         .onExitCommand {
             guard !isExiting else { return }
+            // Menu press while a Menu is open dismisses the
+            // Menu (system); it must not also hide the chrome
+            // under it — that teardown/rebuild was the flicker
+            // loop. Focus returning clears menuOpen, so the
+            // next Menu press hides/exits as before.
+            guard !menuOpen else { return }
+            if Date().timeIntervalSince(lastMenuClosedAt) < 0.8 {
+                lastMenuClosedAt = .distantPast
+                return
+            }
             if showTools || controlsVisible {
                 hideControls()
             } else {
@@ -1008,7 +1920,7 @@ struct PlayerView: View {
             // Platform behaviour: focus lands on تخطي when it
             // appears while chrome is hidden, so Select just works.
             // Take focus whenever it appears, so one click skips.
-            guard kind != nil, !showTools else { return }
+            guard kind != nil, !showTools, !menuOpen else { return }
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(150))
                 skipButtonFocused = true
@@ -1080,6 +1992,8 @@ struct PlayerView: View {
             failureMessageTask?.cancel()
             subtitleToastTask?.cancel()
             subtitleSyncTask?.cancel()
+            subtitleVerificationTask?.cancel()
+            clearMenuOpen()
             store.isPlaybackActive = false
             store.cinemaModeActive = false
             guard !request.isTrailer else { return }
@@ -1088,7 +2002,7 @@ struct PlayerView: View {
                 videoID: request.videoID, metaID: request.metaID,
                 type: request.type, name: request.title,
                 genres: request.genres, seconds: watchedSeconds,
-                completed: lastFraction >= 0.95)
+                completed: lastFraction >= 0.9)
             // Exit scrobble: >=90% counts as watched on Trakt; below
             // that, pause saves the playback position for Infuse/Wamda.
             guard scrobbleStarted, !store.isGuestMode,
@@ -1124,6 +2038,8 @@ struct PlayerView: View {
         playbackGeneration += 1
         engineMountGeneration += 1
         subtitleSyncTask?.cancel()
+        subtitleVerificationTask?.cancel()
+        clearMenuOpen()
         flushProgressWrite()
         engineOverride = failed.other
         // Per-engine state resets so the fallback engine gets
@@ -1155,6 +2071,8 @@ struct PlayerView: View {
         playbackGeneration += 1
         engineMountGeneration += 1
         subtitleSyncTask?.cancel()
+        subtitleVerificationTask?.cancel()
+        clearMenuOpen()
         currentEngineProgressed = false
         subtitleSyncAttempted = false
         didHandleEnd = false
@@ -1175,7 +2093,12 @@ struct PlayerView: View {
         lastProgressWriteAt = Date()
         store.setProgress(
             videoID: request.videoID,
-            fraction: lastFraction >= 0.95 ? 0 : lastFraction,
+            // Auto-watched at the ~90% threshold (item 7) also
+            // clears the resume point: exiting on the credits
+            // must not leave a continue-watching entry behind
+            // alongside the watched eye.
+            fraction: lastFraction >= 0.95 || didMarkWatched
+                ? 0 : lastFraction,
             metaID: request.metaID, type: request.type,
             name: request.title, poster: request.poster)
     }
@@ -1217,14 +2140,21 @@ struct PlayerView: View {
     ///      there when the mode switch settles.
     /// `action` is dismiss, or next/previous episode (which
     /// closes this player the same way). Re-entry is locked.
-    private func exitPlayer(_ action: @escaping () -> Void) {
+    private func exitPlayer(_ action: @escaping () -> Void,
+                            advancingToNext: Bool = false) {
         guard !isExiting else { return }
+        // Advancing to the next episode from the credits /
+        // near the end counts as watched (item 7), even when
+        // the 90% threshold was not quite reached.
+        if advancingToNext { markWatchedOnAdvance() }
         exitGeneration += 1
         playbackGeneration += 1
         let generation = exitGeneration
         controlsHideTask?.cancel()
         subtitleSyncTask?.cancel()
+        subtitleVerificationTask?.cancel()
         subtitleToastTask?.cancel()
+        clearMenuOpen()
         flushProgressWrite()
         showTools = false
         controlsVisible = false
@@ -1268,15 +2198,86 @@ struct PlayerView: View {
             }
         }
         controlsHideTask?.cancel()
+        // Item 1: no hide timer at all while a menu is open.
+        guard !menuOpen else { return }
         controlsHideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled, !showTools, !isPaused,
+                  !menuOpen,
                   !bothEnginesFailed else { return }
             hideControls()
         }
     }
 
+    /// Menu-open state (item 1). Opening is inferred: focus
+    /// left a menu anchor (reported by RemuxPlayerView / the
+    /// tools subtitle-file menu) shortly after a Select press,
+    /// while chrome is visible. Anything else (arrow focus
+    /// moves, chrome hiding, skip-pill focus steal) is not a
+    /// menu opening and must not pin the chrome. Closing is
+    /// reported on focus return / selection; clearMenuOpen
+    /// also runs on exit, fallback, disappear, and an
+    /// inactivity expiry, so the state cannot stick.
+    private func setMenuOpen(_ open: Bool) {
+        if open {
+            guard controlsVisible, !isExiting else { return }
+            if !menuOpen {
+                guard lastRemotePressType == .select,
+                      Date().timeIntervalSince(
+                          lastRemotePressAt) < 5
+                else { return }
+                menuOpenSince = Date()
+            }
+            menuOpen = true
+            lastMenuActivityAt = Date()
+            controlsHideTask?.cancel()
+            controlsHideTask = nil
+            startMenuExpiryWatchdog()
+        } else if menuOpen {
+            clearMenuOpen()
+            // Resume the normal auto-hide from the close.
+            if controlsVisible, !isExiting { showControls() }
+        }
+    }
+
+    private func clearMenuOpen() {
+        if menuOpen { lastMenuClosedAt = Date() }
+        menuOpen = false
+        menuExpiryTask?.cancel()
+        menuExpiryTask = nil
+    }
+
+    /// Safety net: a menu-open inference whose focus never
+    /// returns (focus stolen by another surface, system
+    /// dismissed the menu without restoring focus) expires
+    /// after 75 s without a remote press, and chrome auto-hide
+    /// resumes. Browsing a menu presses arrows, which extend
+    /// the deadline, so a genuinely open menu is never cut.
+    private func startMenuExpiryWatchdog() {
+        menuExpiryTask?.cancel()
+        menuExpiryTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled, menuOpen else { return }
+                let idle = Date().timeIntervalSince(
+                    max(lastMenuActivityAt, menuOpenSince))
+                if idle > 75 {
+                    clearMenuOpen()
+                    if controlsVisible, !isExiting {
+                        showControls()
+                    }
+                    return
+                }
+            }
+        }
+    }
+
     private func hideControls() {
+        // Never tear the chrome (and its menu anchors) down
+        // under an open menu — the flicker loop. Exit paths
+        // set controlsVisible directly after clearMenuOpen.
+        guard !menuOpen else { return }
         controlsHideTask?.cancel()
         withAnimation(.easeOut(duration: 0.25)) {
             controlsVisible = false
@@ -1465,6 +2466,9 @@ struct PlayerView: View {
                 .padding(.horizontal, 60)
                 .padding(.bottom, controlsVisible
                          ? PlayerChromeLayout.skipBottomPaddingVisible
+                            // Pause clearlogo grows the remux bar.
+                            + (isPaused && engine == .remux
+                               ? 92 : 0)
                          : PlayerChromeLayout.skipBottomPaddingHidden)
                 .animation(.easeOut(duration: 0.25),
                            value: controlsVisible)
@@ -1507,7 +2511,7 @@ struct PlayerView: View {
            store.settings.showNextEpisode,
            let onNextEpisode {
             if !automatic { learnSkip(segment) }
-            exitPlayer(onNextEpisode)
+            exitPlayer(onNextEpisode, advancingToNext: true)
             return
         }
         if !automatic { learnSkip(segment) }
@@ -1663,26 +2667,12 @@ struct PlayerView: View {
 
     // MARK: Subtitle sync (مزامنة الترجمة)
     //
-    // Honest scope: sync = select the preferred-language subtitle
-    // (chosen file first, else embedded/external), apply the saved
-    // per-title/global offset, and verify the file loads AND the
-    // engine actually made that track active. It is NOT
-    // audio-based auto-alignment, and success is never claimed
-    // for a wrong-language fallback track.
-
-    private var preferredExternalSubtitle: AddonSubtitle? {
-        if let chosenSubtitleURL,
-           let chosen = request.subtitles.first(
-               where: { $0.url == chosenSubtitleURL }) {
-            return chosen
-        }
-        // Preferred language only — no "first file whatever its
-        // language" fallback dressed up as a successful sync.
-        let language = store.settings.preferredSubtitleLanguage
-        return request.subtitles.first {
-            wamdaLanguageMatches($0.lang, preferred: language)
-        }
-    }
+    // Best-subtitle pipeline (item 2, see
+    // BestSubtitlePipeline): manual/remembered file first,
+    // then embedded preferred (non-SDH/forced), then scored
+    // external provisional + background timing verification
+    // with at most one swap and auto-offset. Success is
+    // never claimed for a wrong-language fallback track.
 
     /// Verify an external subtitle file actually loads (range sample;
     /// some servers reject HEAD, so a small ranged GET is used).
@@ -1707,6 +2697,7 @@ struct PlayerView: View {
         explicitEmbeddedLabel: String? = nil
     ) {
         subtitleSyncTask?.cancel()
+        subtitleVerificationTask?.cancel()
         let generation = playbackGeneration
         subtitleSyncTask = Task {
             await syncSubtitles(
@@ -1734,43 +2725,10 @@ struct PlayerView: View {
 
         switch engine {
         case .remux:
-            if let explicitEmbeddedLabel {
-                subtitleSelectionName = explicitEmbeddedLabel
-                subtitleSelectionNonce += 1
-                success = await waitForActiveSubtitle(
-                    matching: explicitEmbeddedLabel)
-            } else if let external = preferredExternalSubtitle {
-                subtitleSelectionName = external.trackName
-                subtitleSelectionNonce += 1
-                // Both halves required: the file loads AND the
-                // engine made exactly that track active.
-                let fileOK = await verifySubtitleFile(external)
-                let activeOK = await waitForActiveSubtitle(
-                    matching: external.trackName)
-                success = fileOK && activeOK
-            } else {
-                // Embedded only: wait briefly for the track
-                // list, pick a preferred-language track, and
-                // confirm it became active. An active track in
-                // some other language is not a success.
-                for _ in 0..<10 where embeddedSubtitleLabels.isEmpty {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                }
-                if let activeSubtitleLabel,
-                   wamdaLanguageMatches(activeSubtitleLabel,
-                                        preferred: language) {
-                    success = true
-                } else if let label = embeddedSubtitleLabels
-                    .first(where: {
-                        wamdaLanguageMatches($0,
-                                             preferred: language)
-                    }) {
-                    subtitleSelectionName = label
-                    subtitleSelectionNonce += 1
-                    success = await waitForActiveSubtitle(
-                        matching: label)
-                }
-            }
+            success = await syncRemuxSubtitles(
+                language: language,
+                explicitEmbeddedLabel: explicitEmbeddedLabel,
+                generation: generation)
         case .native:
             // External files cannot attach on the native path
             // (the tools panel says so); sync selects/verifies
@@ -1788,6 +2746,296 @@ struct PlayerView: View {
               generation == playbackGeneration, !isExiting
         else { return }
         showSubtitleToast(success: success)
+    }
+
+    /// Best-subtitle pipeline, remux path (item 2). Layers:
+    /// explicit/manual choice wins; then embedded preferred
+    /// (non-SDH/forced); then scored external provisional,
+    /// selected immediately, with background verification
+    /// (download/parse/correlate) that may swap at most once
+    /// inside its time cap. Playback is never delayed: this
+    /// runs after the first progress tick and only the
+    /// provisional selection is awaited (for the toast).
+    private func syncRemuxSubtitles(
+        language: String,
+        explicitEmbeddedLabel: String?,
+        generation: Int
+    ) async -> Bool {
+        if let explicitEmbeddedLabel {
+            subtitleSelectionName = explicitEmbeddedLabel
+            subtitleSelectionNonce += 1
+            return await waitForActiveSubtitle(
+                matching: explicitEmbeddedLabel)
+        }
+        // Manual / remembered file for this title: the user's
+        // choice outranks every automatic layer.
+        if let chosenSubtitleURL,
+           let chosen = request.subtitles.first(
+               where: { $0.url == chosenSubtitleURL }) {
+            subtitleSelectionName = chosen.trackName
+            subtitleSelectionNonce += 1
+            async let fileOK = verifySubtitleFile(chosen)
+            async let activeOK = waitForActiveSubtitle(
+                matching: chosen.trackName)
+            return await fileOK && activeOK
+        }
+
+        if language == "original" {
+            // Viewer asked not to force a language: whatever
+            // the engine picked at load stands.
+            return activeSubtitleLabel != nil
+        }
+        // Track labels publish right after load; give them a
+        // brief window so layer (a) can see embedded tracks.
+        // Longer when there is no external fallback at all
+        // (the old embedded-only behaviour).
+        let labelWaitPolls = request.subtitles.isEmpty ? 15 : 6
+        for _ in 0..<labelWaitPolls
+        where embeddedSubtitleLabels.isEmpty {
+            if Task.isCancelled
+                || generation != playbackGeneration {
+                return false
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+
+        // Layer (a): embedded preferred-language, plain over
+        // SDH/forced. External files also appear in the label
+        // list (engine track list); exclude them by trackName.
+        let externalTrackNames = Set(
+            request.subtitles.map(\.trackName))
+        func isEmbeddedLabel(_ label: String) -> Bool {
+            let head = label.components(
+                separatedBy: " · ").first ?? label
+            return !externalTrackNames.contains(head)
+        }
+        let embeddedPreferred = embeddedSubtitleLabels.filter {
+            isEmbeddedLabel($0)
+                && wamdaLanguageMatches($0, preferred: language)
+        }
+        if let plain = embeddedPreferred.first(where: {
+            !BestSubtitlePipeline.isSDHOrForced($0)
+        }) {
+            subtitleSelectionName = plain
+            subtitleSelectionNonce += 1
+            if await waitForActiveSubtitle(matching: plain) {
+                return true
+            }
+            // Embedded selection did not take: fall through to
+            // the external pipeline instead of giving up.
+        }
+
+        // Layer (b): score external preferred-language files.
+        let groupKey = SubtitleLearningStore.groupKey(
+            metaID: request.metaID, stream: request.stream)
+        let learned = SubtitleLearningStore.learning(
+            for: groupKey)
+        let candidates = request.subtitles
+            .filter {
+                wamdaLanguageMatches($0.lang,
+                                     preferred: language)
+            }
+            .map {
+                SubtitleCandidateAnalysis(
+                    subtitle: $0,
+                    metadataScore: BestSubtitlePipeline
+                        .metadataScore(
+                            subtitle: $0,
+                            stream: request.stream,
+                            learned: learned))
+            }
+            .sorted { $0.metadataScore > $1.metadataScore }
+
+        guard let provisional = candidates.first else {
+            // No external file: SDH/forced embedded is better
+            // than nothing, then whatever preferred track the
+            // engine already made active.
+            if let fallback = embeddedPreferred.first {
+                subtitleSelectionName = fallback
+                subtitleSelectionNonce += 1
+                return await waitForActiveSubtitle(
+                    matching: fallback)
+            }
+            if let activeSubtitleLabel,
+               wamdaLanguageMatches(activeSubtitleLabel,
+                                    preferred: language) {
+                return true
+            }
+            return false
+        }
+
+        // Provisional best, shown immediately. A learned
+        // offset for this release group applies up front when
+        // the viewer has no offset of their own in play.
+        if let learnedOffset = learned?.offsetMs,
+           subtitleOffsetMs == 0,
+           !manualSubtitleOffsetAdjusted,
+           learned?.source == nil
+            || learned?.source == provisional.subtitle.source {
+            subtitleOffsetMs = min(max(learnedOffset, -5000),
+                                   5000)
+            persistOffsets()
+        }
+        subtitleSelectionName = provisional.subtitle.trackName
+        subtitleSelectionNonce += 1
+        async let fileOK = verifySubtitleFile(
+            provisional.subtitle)
+        async let activeOK = waitForActiveSubtitle(
+            matching: provisional.subtitle.trackName)
+        let provisionalOK = await fileOK && activeOK
+        guard generation == playbackGeneration,
+              !Task.isCancelled else { return provisionalOK }
+
+        // Layer (c) in the background: verify the top files
+        // against a timing reference; at most one swap, only
+        // inside the cap, never over a manual choice made in
+        // the meantime.
+        subtitleVerificationTask?.cancel()
+        let top = Array(candidates.prefix(5))
+        subtitleVerificationTask = Task {
+            await verifySubtitleCandidates(
+                top, provisional: provisional.subtitle,
+                language: language, generation: generation)
+        }
+        return provisionalOK
+    }
+
+    /// Layer (c): download the top candidates (and the best
+    /// external English file as timing reference, when the
+    /// preferred language is not English) in parallel, parse
+    /// cue timings, score sanity + onset correlation, then
+    /// keep or swap once and auto-apply the computed offset.
+    /// Honest limit: embedded-English cues / speech activity
+    /// are not exposed by AetherEngine to the host, so without
+    /// an English external file this layer is metadata +
+    /// sanity only and no offset is invented.
+    private func verifySubtitleCandidates(
+        _ candidates: [SubtitleCandidateAnalysis],
+        provisional: AddonSubtitle,
+        language: String,
+        generation: Int
+    ) async {
+        let startedAt = Date()
+        let duration = durationSeconds
+        let playhead = currentSeconds
+
+        // Reference: best-scoring English external file.
+        var referenceSubtitle: AddonSubtitle? = nil
+        if language != "en" {
+            referenceSubtitle = request.subtitles
+                .filter {
+                    wamdaLanguageMatches($0.lang,
+                                         preferred: "en")
+                }
+                .max {
+                    BestSubtitlePipeline.metadataScore(
+                        subtitle: $0, stream: request.stream,
+                        learned: nil)
+                        < BestSubtitlePipeline.metadataScore(
+                            subtitle: $1,
+                            stream: request.stream,
+                            learned: nil)
+                }
+        }
+
+        // Parallel downloads: candidates + reference. Only URL
+        // strings cross into the task group.
+        var downloads: [String: [SubtitleCueTiming]?] = [:]
+        let urls = candidates.map(\.subtitle.url)
+            + (referenceSubtitle.map { [$0.url] } ?? [])
+        await withTaskGroup(
+            of: (String, [SubtitleCueTiming]?).self
+        ) { group in
+            for url in Set(urls) {
+                group.addTask {
+                    (url, await BestSubtitlePipeline
+                        .downloadCues(urlString: url))
+                }
+            }
+            for await (url, cues) in group {
+                downloads[url] = cues
+            }
+        }
+        guard !Task.isCancelled,
+              generation == playbackGeneration, !isExiting
+        else { return }
+        // Time cap: verification that lands late keeps the
+        // provisional file rather than swapping mid-scene.
+        guard Date().timeIntervalSince(startedAt) <= 14
+        else { return }
+
+        let referenceCues = referenceSubtitle
+            .flatMap { downloads[$0.url] ?? nil }
+        var analysed = candidates
+        for index in analysed.indices {
+            let url = analysed[index].subtitle.url
+            if let cues = downloads[url] ?? nil {
+                analysed[index].downloaded = true
+                analysed[index].cues = cues
+                analysed[index].sanityScore =
+                    BestSubtitlePipeline.sanityScore(
+                        cues: cues, duration: duration)
+                if let referenceCues,
+                   referenceCues.count >= 20,
+                   let result = BestSubtitlePipeline.correlate(
+                       candidate: cues,
+                       reference: referenceCues,
+                       playhead: playhead) {
+                    analysed[index].correlation = result.score
+                    analysed[index].offsetSeconds = result.offset
+                    analysed[index].driftSlope = result.slope
+                }
+            }
+        }
+        guard let best = analysed.max(
+            by: { $0.finalScore < $1.finalScore })
+        else { return }
+        let provisionalAnalysis = analysed.first {
+            $0.subtitle.url == provisional.url
+        }
+
+        // The viewer may have chosen a file / track manually
+        // while verification ran: never override them.
+        guard chosenSubtitleURL == nil,
+              subtitleSelectionName == provisional.trackName
+        else { return }
+
+        var winner = provisionalAnalysis ?? best
+        let provisionalInvalid = provisionalAnalysis.map {
+            $0.downloaded && !$0.isUsable
+        } ?? false
+        if best.subtitle.url != provisional.url,
+           best.isUsable,
+           provisionalInvalid
+            || best.finalScore
+                > (provisionalAnalysis?.finalScore ?? 0) + 25 {
+            // The one allowed swap.
+            subtitleSelectionName = best.subtitle.trackName
+            subtitleSelectionNonce += 1
+            winner = best
+            _ = await waitForActiveSubtitle(
+                matching: best.subtitle.trackName)
+            guard generation == playbackGeneration,
+                  !isExiting else { return }
+        }
+
+        // Auto-apply the computed offset (strong correlation
+        // only, sane magnitude, viewer has not hand-adjusted
+        // this session). Sign: candidate cues late by d need
+        // offset −d (overlay shows cue at start+offset).
+        if let correlation = winner.correlation,
+           correlation >= 0.35,
+           let offset = winner.offsetSeconds,
+           offset.isFinite,
+           abs(offset) >= 0.3, abs(offset) <= 15,
+           !manualSubtitleOffsetAdjusted {
+            let targetMs = min(max(
+                Int((-offset * 1000).rounded()), -5000), 5000)
+            if abs(targetMs - subtitleOffsetMs) > 250 {
+                subtitleOffsetMs = targetMs
+                persistOffsets()
+            }
+        }
     }
 
     /// Poll (up to ~3 s) for the remux engine to report the
@@ -1859,6 +3107,7 @@ struct PlayerView: View {
                     .frame(width: 260, alignment: .leading)
                 Menu {
                     Button {
+                        setMenuOpen(false)
                         chosenSubtitleURL = nil
                         subtitleSelectionName = nil
                         if let metaID = request.metaID {
@@ -1909,6 +3158,19 @@ struct PlayerView: View {
                 }
                 .buttonStyle(SnowyGlassFocusButtonStyle(
                     cornerRadius: 12, scale: 1.05))
+                .focused($subtitleFileMenuFocused)
+                .onChange(of: subtitleFileMenuFocused) { focused in
+                    // Same menu-open inference as the below-bar
+                    // menus (item 1): focus leaving the anchor
+                    // right after Select = menu opened; focus
+                    // returning = closed. Arrow moves are
+                    // rejected inside setMenuOpen.
+                    if focused {
+                        setMenuOpen(false)
+                    } else if showTools, controlsVisible {
+                        setMenuOpen(true)
+                    }
+                }
                 Button {
                     startSubtitleSync()
                 } label: {
@@ -1919,8 +3181,8 @@ struct PlayerView: View {
                 .foregroundColor(Color.white)
             }
             Text(store.tr(
-                "المزامنة تختار ترجمة اللغة المفضلة وتطبق الإزاحة المحفوظة وتتحقق إن الملف تحمّل وصار هو المسار النشط — مو محاذاة صوتية تلقائية.",
-                "Sync selects the preferred-language subtitle, applies your saved offset, and verifies the file loads and became the active track — not audio-based auto-alignment."))
+                "المزامنة تختار أفضل ترجمة: المدمجة أولاً، ثم ملف خارجي مطابق لإصدار الرابط، وتتحقق من توقيته مقابل ملف إنجليزي إن وجد وتضبط الإزاحة تلقائياً — وتتعلم من اختيارك اليدوي.",
+                "Sync picks the best subtitle: embedded first, then the external file matching this release, verifies its timing against an English file when available, auto-applies the offset, and learns from your manual picks."))
                 .font(.system(size: 23))
                 .foregroundColor(.white.opacity(0.7))
         }
@@ -1937,6 +3199,13 @@ struct PlayerView: View {
     }
 
     private func chooseSubtitleFile(_ subtitle: AddonSubtitle) {
+        setMenuOpen(false)
+        // Layer (d): a manual file pick teaches the pipeline
+        // what this release group needs next episode.
+        SubtitleLearningStore.record(
+            groupKey: SubtitleLearningStore.groupKey(
+                metaID: request.metaID, stream: request.stream),
+            subtitle: subtitle, offsetMs: subtitleOffsetMs)
         chosenSubtitleURL = subtitle.url
         subtitleSelectionName = subtitle.trackName
         subtitleSelectionNonce += 1
@@ -1948,6 +3217,7 @@ struct PlayerView: View {
     }
 
     private func chooseEmbeddedSubtitle(_ label: String) {
+        setMenuOpen(false)
         chosenSubtitleURL = nil
         // Verified through syncSubtitles (engine must report
         // the track active) — no instant success toast.
@@ -2014,13 +3284,26 @@ struct PlayerView: View {
         let writeDue = Date().timeIntervalSince(
                 lastProgressWriteAt) >= 10
             || abs(fraction - lastWrittenFraction) >= 0.02
+        // Auto-watched (item 7): ~90%, or the chapter-marked
+        // credits start when that is earlier (clamped so a
+        // long credits roll on a short episode still needs
+        // most of the episode watched). autoMarkWatched
+        // respects a manual unmark (item 7).
+        let watchedThreshold = autoWatchedThreshold(
+            duration: duration)
+        if fraction >= watchedThreshold, !didMarkWatched {
+            didMarkWatched = true
+            store.autoMarkWatched(
+                videoID: request.videoID,
+                metaID: request.metaID, type: request.type)
+        }
         if fraction >= 0.95 {
             // Completed: clear the stored resume point instead
             // of saving ~0.97, which reopened the title on its
             // credits and instantly re-completed it. Seeking
             // back below the threshold resumes normal saving.
             resumeSeconds = 0
-            if writeDue || !didMarkWatched {
+            if writeDue {
                 lastProgressWriteAt = Date()
                 lastWrittenFraction = fraction
                 store.setProgress(
@@ -2028,16 +3311,19 @@ struct PlayerView: View {
                     metaID: request.metaID, type: request.type,
                     name: request.title, poster: request.poster)
             }
-            if !didMarkWatched {
-                didMarkWatched = true
-                store.setWatched(
-                    videoID: request.videoID, watched: true,
-                    metaID: request.metaID, type: request.type)
-            }
         } else {
             resumeSeconds = currentTime
-            if fraction < 0.9 { didMarkWatched = false }
-            if writeDue {
+            if fraction < watchedThreshold - 0.05 {
+                didMarkWatched = false
+            }
+            // Once auto-watched, stop re-adding the
+            // continue-watching entry setWatched removed:
+            // exiting on the credits leaves the eye, not a
+            // resume-at-credits row. Seeking back below the
+            // threshold re-arms normal progress saving above.
+            if writeDue,
+               !(didMarkWatched
+                 && fraction >= watchedThreshold) {
                 lastProgressWriteAt = Date()
                 lastWrittenFraction = fraction
                 store.setProgress(
@@ -2063,6 +3349,36 @@ struct PlayerView: View {
             store.trakt.scrobble(.pause, identity: traktIdentity,
                                  progressPercent: fraction * 100)
         }
+    }
+
+    /// Credits-aware auto-watched threshold (item 7).
+    private func autoWatchedThreshold(duration: Double)
+        -> Double {
+        if duration > 120,
+           let outro = chapterSegments.first(
+               where: { $0.kind == .outro }),
+           outro.windowStart.isFinite,
+           outro.windowStart > 0 {
+            return min(max(outro.windowStart / duration,
+                           0.85), 0.92)
+        }
+        return 0.9
+    }
+
+    /// Advancing to the next episode from the credits / near
+    /// the end marks this one watched (item 7). Advancing
+    /// early (skipping an episode barely started) does not.
+    private func markWatchedOnAdvance() {
+        guard !request.isTrailer, !didMarkWatched else { return }
+        let nearEnd = durationSeconds > 0
+            && durationSeconds - currentSeconds <= 240
+        let inOutro = activeSkipSegment?.kind == .outro
+        guard lastFraction >= 0.8 || nearEnd || inOutro
+        else { return }
+        didMarkWatched = true
+        store.autoMarkWatched(
+            videoID: request.videoID,
+            metaID: request.metaID, type: request.type)
     }
 
     /// Item 18: pause emblem — a yellow play triangle centred
@@ -2173,7 +3489,8 @@ struct PlayerView: View {
                         symbol: "forward.end.fill",
                         enabled: onNextEpisode != nil) {
                         if let onNextEpisode {
-                            exitPlayer(onNextEpisode)
+                            exitPlayer(onNextEpisode,
+                                       advancingToNext: true)
                         }
                     }
                 }
@@ -2274,6 +3591,21 @@ struct PlayerView: View {
                 valueMs: subtitleOffsetMs) { delta in
                     subtitleOffsetMs = min(max(subtitleOffsetMs + delta,
                                                -5000), 5000)
+                    // Manual correction: pipeline auto-offset
+                    // stops fighting it, and the value is
+                    // learned for this release group (item 2d).
+                    manualSubtitleOffsetAdjusted = true
+                    let activeFile = request.subtitles.first {
+                        $0.url == chosenSubtitleURL
+                            || $0.trackName
+                                == subtitleSelectionName
+                    }
+                    SubtitleLearningStore.record(
+                        groupKey: SubtitleLearningStore.groupKey(
+                            metaID: request.metaID,
+                            stream: request.stream),
+                        subtitle: activeFile,
+                        offsetMs: subtitleOffsetMs)
                     persistOffsets()
                 }
             subtitleMenuRows
@@ -2641,7 +3973,7 @@ final class NativePlaybackController: ObservableObject {
               let group = try? await item.asset
                 .loadMediaSelectionGroup(for: .legible),
               !group.options.isEmpty else { return false }
-        let pick = group.options.first { option in
+        func matches(_ option: AVMediaSelectionOption) -> Bool {
             if let label { return option.displayName == label }
             let code = option.locale?.language.languageCode?
                 .identifier ?? ""
@@ -2650,6 +3982,13 @@ final class NativePlaybackController: ObservableObject {
                 || wamdaLanguageMatches(option.displayName,
                                         preferred: preferredLanguage)
         }
+        // Layer (a) on the native path too: plain dialogue
+        // over SDH/forced within the preferred language.
+        let pick = group.options.first {
+                matches($0)
+                    && !BestSubtitlePipeline.isSDHOrForced(
+                        $0.displayName)
+            } ?? group.options.first(where: matches)
         guard let pick else { return false }
         item.select(pick, in: group)
         return item.currentMediaSelection.selectedMediaOption(
@@ -3141,6 +4480,11 @@ struct RemuxPlayerView: View {
     /// Host exit teardown: bump to stop the engine (under
     /// the host's exit fade, before dismissal).
     var stopNonce: Int = 0
+    /// Menu open/close inference for chrome suspension
+    /// (item 1): true when focus leaves a below-bar menu
+    /// anchor, false on focus return / selection / hide /
+    /// disappear. Host validates the opening (Select press).
+    var onMenuOpenChange: (Bool) -> Void = { _ in }
     /// Episode controls (nil = no such episode, button disabled).
     var onNextEpisode: (() -> Void)? = nil
     var onPreviousEpisode: (() -> Void)? = nil
@@ -3167,6 +4511,16 @@ struct RemuxPlayerView: View {
     /// 0 = time bar (scrub), 1...7 = transport, 8/9/10 = audio /
     /// subtitles / source under the bar, 11 = close.
     @FocusState private var focusedControl: Int?
+    /// Previous focus value, for menu-open inference (the
+    /// single-parameter onChange used in this file has no
+    /// old value).
+    @State private var previousFocusedControl: Int?
+    // Audio-delay application (item 3): debounced/coalesced,
+    // last-applied tracking, wedge watchdog + recovery.
+    @State private var audioDelayTask: Task<Void, Never>?
+    @State private var audioDelayWatchdogTask: Task<Void, Never>?
+    @State private var lastAppliedAudioDelayMs: Int?
+    @State private var audioDelayRecoveryCount = 0
     // Scrubbing: presses accumulate into scrubTarget with a
     // preview bubble; the engine seek commits after a short
     // idle pause (or Select), so rapid presses glide instead
@@ -3249,6 +4603,10 @@ struct RemuxPlayerView: View {
         }
         guard !didStopEngine else { return }
         didStopEngine = true
+        audioDelayTask?.cancel()
+        audioDelayTask = nil
+        audioDelayWatchdogTask?.cancel()
+        audioDelayWatchdogTask = nil
         seekTask?.cancel()
         audioSwitchTask?.cancel()
         audioSwitchTask = nil
@@ -3394,9 +4752,8 @@ struct RemuxPlayerView: View {
                             newSpeed, 0.5, 2, fallback: 1)))
                     }
                     .onChange(of: audioOffsetMs) { newValue in
-                        engine.setAudioDelay(
-                            Double(min(max(newValue, -5000),
-                                       5000)) / 1000)
+                        scheduleAudioDelay(engine,
+                                           valueMs: newValue)
                     }
                     .onChange(of: pauseCommand) { _ in
                         engine.pause()
@@ -3432,6 +4789,7 @@ struct RemuxPlayerView: View {
                         stopEngineOnce()
                     }
                     .onDisappear {
+                        onMenuOpenChange(false)
                         scrubCommitTask?.cancel()
                         seekTask?.cancel()
                         thumbnailProvider.cancel()
@@ -3472,6 +4830,21 @@ struct RemuxPlayerView: View {
             .environment(\.layoutDirection,
                          store.settings.language.layoutDirection)
             .onChange(of: focusedControl) { control in
+                // Menu-open inference (item 1): focus leaving
+                // a below-bar menu anchor (8/9/10) for nowhere
+                // while chrome is visible means the Menu opened
+                // and focus moved inside it — the exact state
+                // the old keep-alive missed, letting auto-hide
+                // tear the anchor down in a loop. Focus landing
+                // anywhere again means the menu closed.
+                let previous = previousFocusedControl
+                previousFocusedControl = control
+                if control == nil, controlsVisible,
+                   let previous, [8, 9, 10].contains(previous) {
+                    onMenuOpenChange(true)
+                } else if control != nil {
+                    onMenuOpenChange(false)
+                }
                 // Focus ARRIVING somewhere is a remote press;
                 // focus clearing is chrome hiding, not a press
                 // (counting it would instantly re-show the bar).
@@ -3483,6 +4856,8 @@ struct RemuxPlayerView: View {
                     // Land on the time bar when chrome reappears.
                     focusedControl = 0
                 } else {
+                    onMenuOpenChange(false)
+                    previousFocusedControl = nil
                     // Release transport focus so the host's
                     // hidden anchor / skip button is the single
                     // focus owner while chrome is hidden. A
@@ -3573,6 +4948,14 @@ struct RemuxPlayerView: View {
             }
             applyTrackPreferences(engine)
             reportSubtitleTracks()
+            // Offset changed while this load was in flight
+            // (debounced apply deferred): apply it now that
+            // the session is settled.
+            if lastAppliedAudioDelayMs
+                != min(max(audioOffsetMs, -5000), 5000) {
+                scheduleAudioDelay(engine,
+                                   valueMs: audioOffsetMs)
+            }
             let rate = wamdaClamped(speed, 0.5, 2, fallback: 1)
             if rate != 1.0 {
                 engine.setRate(Float(rate))
@@ -3735,13 +5118,126 @@ struct RemuxPlayerView: View {
         // resume materially behind where the switch began.
         let position = currentTime < audioSwitchPosition - 5
             ? audioSwitchPosition : currentTime
+        let wasPaused = audioSwitchWasPaused
+        audioSwitchWasPaused = false
+        performEngineRecovery(
+            position: position, wasPaused: wasPaused,
+            suppressAudioPreference: true)
+    }
+
+    // MARK: Audio delay (item 3)
+    //
+    // Pressing +50 used to call engine.setAudioDelay live on
+    // every press and wedge the session until exit/re-enter.
+    // Now: presses coalesce for 600 ms, only the final value
+    // is applied, once, and only on a settled session (load
+    // completed, no audio-switch reload in flight, value
+    // actually changed). A watchdog then verifies the
+    // playhead keeps advancing; a wedged session recovers in
+    // place on a fresh engine (same machinery as the round-8
+    // audio-switch recovery) instead of needing exit/re-enter.
+
+    private func scheduleAudioDelay(_ engine: AetherEngine,
+                                    valueMs: Int) {
+        let clamped = min(max(valueMs, -5000), 5000)
+        let generation = engineSurfaceGeneration
+        audioDelayTask?.cancel()
+        audioDelayTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, !didStopEngine else {
+                return
+            }
+            // Defer while a switch reload / recovery owns the
+            // session; re-check until it settles (bounded).
+            for _ in 0..<40 {
+                if loadCompleted, audioSwitchTargetID == nil,
+                   !isRecoveringAudioSwitch {
+                    break
+                }
+                try? await Task.sleep(
+                    nanoseconds: 500_000_000)
+                guard !Task.isCancelled, !didStopEngine
+                else { return }
+            }
+            guard loadCompleted, audioSwitchTargetID == nil,
+                  !isRecoveringAudioSwitch,
+                  generation == engineSurfaceGeneration,
+                  lastAppliedAudioDelayMs != clamped
+            else { return }
+            lastAppliedAudioDelayMs = clamped
+            let wasPlaying = state == .playing
+            let positionAtApply = currentTime
+            engine.setAudioDelay(Double(clamped) / 1000)
+            if wasPlaying {
+                watchAudioDelayWedge(
+                    positionAtApply: positionAtApply)
+            }
+        }
+    }
+
+    /// After a live delay change while playing, the playhead
+    /// must keep moving. Frozen for ~6 s in a playing/loading
+    /// state (not paused, not scrubbing, no switch reload)
+    /// means setAudioDelay wedged the session: recover once
+    /// in place at the current position.
+    private func watchAudioDelayWedge(positionAtApply: Double) {
+        audioDelayWatchdogTask?.cancel()
+        audioDelayWatchdogTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, !didStopEngine,
+                  loadCompleted, !isRecoveringAudioSwitch,
+                  audioSwitchTargetID == nil,
+                  scrubTarget == nil else { return }
+            let stalled = state == .playing
+                || state == .loading || state == .seeking
+            guard stalled,
+                  currentTime - positionAtApply < 0.5,
+                  duration <= 0
+                    || currentTime < duration - 10
+            else { return }
+            recoverFromAudioDelayWedge()
+        }
+    }
+
+    private func recoverFromAudioDelayWedge() {
+        guard !didStopEngine,
+              audioDelayRecoveryCount < 1,
+              !isRecoveringAudioSwitch else {
+            // Second wedge: leave a fresh engine for the next
+            // presentation and fall back like other failures.
+            RemuxEngineHost.shared.markPoisoned()
+            loadError = "audio delay wedge"
+            reportFailureOnce()
+            return
+        }
+        audioDelayRecoveryCount += 1
+        isRecoveringAudioSwitch = true
+        // The delay itself rides in the recovery load options
+        // (makeLoadOptions reads audioOffsetMs), so the
+        // viewer's offset survives the fresh engine; no live
+        // setAudioDelay call is needed on the new session.
+        lastAppliedAudioDelayMs = min(
+            max(audioOffsetMs, -5000), 5000)
+        performEngineRecovery(
+            position: currentTime, wasPaused: false,
+            suppressAudioPreference: false)
+    }
+
+    /// Shared in-place recovery: replace the shared engine
+    /// instance and reload the same link at `position` on the
+    /// fresh one (surface remount rebinds publishers and
+    /// reruns the load task). Callers own their counters and
+    /// set isRecoveringAudioSwitch before calling.
+    private func performEngineRecovery(
+        position: Double, wasPaused: Bool,
+        suppressAudioPreference: Bool
+    ) {
         let resumeAt = duration > 1
             ? min(max(position, 0), duration - 1)
             : max(position, 0)
         loadStartOverride = resumeAt
-        resumePausedAfterRecovery = audioSwitchWasPaused
-        audioSwitchWasPaused = false
-        suppressAudioPreferenceOnce = true
+        resumePausedAfterRecovery = wasPaused
+        suppressAudioPreferenceOnce = suppressAudioPreference
         RemuxEngineHost.shared.recreateEngine()
         guard RemuxEngineHost.shared.engine != nil else {
             isRecoveringAudioSwitch = false
@@ -3749,9 +5245,7 @@ struct RemuxPlayerView: View {
             reportFailureOnce()
             return
         }
-        // Per-load state resets for the fresh instance; the
-        // surface remount below rebinds every publisher and
-        // reruns the load task against it.
+        // Per-load state resets for the fresh instance.
         loadCompleted = false
         hasFirstFrame = false
         loadError = nil
@@ -3834,6 +5328,7 @@ struct RemuxPlayerView: View {
         // Per-title audio offset (lip-sync), adjustable live via
         // engine.setAudioDelay.
         options.audioDelaySeconds = Double(min(max(audioOffsetMs, -5000), 5000)) / 1000
+        lastAppliedAudioDelayMs = min(max(audioOffsetMs, -5000), 5000)
 
         // Deep forward buffer for 55–110+ Mbps remux spikes.
         // Caps: maximum preset (75 segments / 4 GB) can starve
@@ -4094,15 +5589,25 @@ struct RemuxPlayerView: View {
         }
     }
 
-    /// Buffering: a lone spinning indicator, nothing else —
-    /// no card, no text over the picture.
+    /// Pre-first-frame: dimmed backdrop + large clearlogo
+    /// (item 5). Mid-playback buffering/seeking keeps the
+    /// lone spinner over the picture — no artwork takeover.
+    @ViewBuilder
     private var loadingOverlay: some View {
-        ProgressView()
-            .progressViewStyle(.circular)
-            .tint(.white)
-            .scaleEffect(1.8)
-            .shadow(color: .black.opacity(0.6), radius: 12)
-            .allowsHitTesting(false)
+        if !hasFirstFrame {
+            PlayerLoadingArtworkView(request: request)
+        } else {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(.white)
+                .scaleEffect(1.8)
+                .shadow(color: .black.opacity(0.6), radius: 12)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var isPausedState: Bool {
+        String(describing: state).contains("paused")
     }
 
     /// Host-drawn subtitles: text cues styled per settings, PGS bitmap
@@ -4269,7 +5774,27 @@ struct RemuxPlayerView: View {
         // the placeholder until the matching frame lands.
         let frameMatchesTarget = thumbnailProvider.imageTime
             .map { abs($0 - target) <= 5 } ?? false
-        return ZStack(alignment: .bottom) {
+        if thumbnailProvider.isUnavailable {
+            // Container cannot yield frames (MKV remux):
+            // time-only bubble, no placeholder box (item 9).
+            return AnyView(
+                Text("\(Self.formatTime(target))  \(Self.deltaText(target - scrubStartTime))"
+                     + (scanLevel == 0 ? ""
+                        : "  x\(abs(scanLevel))"))
+                    .font(.system(size: 24, weight: .semibold,
+                                  design: .monospaced))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(Color.black.opacity(0.78))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(
+                        Color.white.opacity(0.35), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.55),
+                            radius: 14, y: 6)
+                    .allowsHitTesting(false))
+        }
+        return AnyView(ZStack(alignment: .bottom) {
             if frameMatchesTarget,
                let image = thumbnailProvider.image {
                 Image(decorative: image, scale: 1)
@@ -4304,7 +5829,7 @@ struct RemuxPlayerView: View {
                                   style: .continuous)
             .stroke(Color.white.opacity(0.35), lineWidth: 1))
         .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
-        .allowsHitTesting(false)
+        .allowsHitTesting(false))
     }
 
     private static func deltaText(_ delta: Double) -> String {
@@ -4326,13 +5851,24 @@ struct RemuxPlayerView: View {
     /// the bar (belowBarRow), skip directly above it.
     private var transportBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Title in its own style above the time bar,
-            // episode/year/runtime under it — no synopsis.
-            Text(request.title)
-                .font(.system(size: 44, weight: .heavy))
-                .foregroundColor(.white)
-                .lineLimit(1).minimumScaleFactor(0.7)
-                .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+            // Title above the time bar, episode line under it.
+            // Paused (item 4): the work's clearlogo large
+            // above the episode line / seek bar, Stremio-style,
+            // with title-text fallback inside the logo view.
+            if isPausedState {
+                PlayerClearLogoView(
+                    logoURLString: request.logo,
+                    title: request.title,
+                    maxWidth: 780, maxHeight: 128,
+                    titleFontSize: 58)
+            } else {
+                Text(request.title)
+                    .font(.system(size: 44, weight: .heavy))
+                    .foregroundColor(.white)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .shadow(color: .black.opacity(0.8),
+                            radius: 8, y: 2)
+            }
             if !request.subtitleLine.isEmpty {
                 Text(request.subtitleLine)
                     .font(.system(size: 24, weight: .semibold))
@@ -4407,7 +5943,14 @@ struct RemuxPlayerView: View {
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
-        .frame(height: PlayerChromeLayout.barHeight)
+        // Pause overlay grows the bar for the large clearlogo;
+        // skip-pill padding in the host compensates via
+        // isPaused (see skipSegmentOverlay).
+        .frame(height: isPausedState
+               ? PlayerChromeLayout.barHeight + 92
+               : PlayerChromeLayout.barHeight)
+        .animation(.easeOut(duration: 0.25),
+                   value: isPausedState)
         .opacity(store.cinemaModeActive ? 0.85 : 1)
         .environment(\.layoutDirection, .leftToRight)
     }
@@ -4470,6 +6013,7 @@ struct RemuxPlayerView: View {
             }
             ForEach(audioTracks, id: \.id) { track in
                 Button {
+                    onMenuOpenChange(false)
                     onInteraction()
                     if let engine {
                         requestAudioSwitch(engine,
@@ -4503,6 +6047,7 @@ struct RemuxPlayerView: View {
     private var subtitlesMenu: some View {
         Menu {
             Button {
+                onMenuOpenChange(false)
                 onInteraction()
                 engine?.clearSubtitle()
             } label: {
@@ -4512,6 +6057,7 @@ struct RemuxPlayerView: View {
             }
             ForEach(subtitleTracks, id: \.id) { track in
                 Button {
+                    onMenuOpenChange(false)
                     onInteraction()
                     engine?.selectSubtitleTrack(index: track.id)
                 } label: {

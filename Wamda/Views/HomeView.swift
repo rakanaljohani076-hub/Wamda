@@ -6,14 +6,21 @@ import SwiftUI
 /// 1 أفضل اختياراتنا،
 /// 2 أفضل ١٠ مسلسلات، 3 أفضل ١٠ أفلام، 4 مسلسلات رائجة،
 /// 5 أفلام رائجة، 6 مسلسلات جديدة، 7 أفلام جديدة،
-/// 8 مجموعات المنصات (animated platform tiles; pressing one
-/// shows that platform's series). Rows are derived from the
-/// enabled add-ons' catalogs/metadata — catalog names/ids
-/// classify popular/new/top-rated/platform, ratings and
-/// years break ties — never from invented data. A row with
-/// no backing data is omitted; the platform row falls back
-/// to honest tiles that say the add-ons expose no platform
-/// catalog/metadata instead of fabricating series.
+/// 8 مجموعات المنصات (animated moving-poster-wall tiles
+/// for the 13 approved platforms in fixed order; pressing
+/// one shows that platform's series/movies). Rows 1-7 are
+/// derived from the enabled add-ons' catalogs/metadata —
+/// catalog names/ids classify popular/new/top-rated,
+/// ratings and years break ties — never from invented
+/// data. Platform tiles and the widened banner pool come
+/// from TMDB with the user's own token when saved
+/// (discover by watch provider / trending, Arabic
+/// metadata); without it, add-on platform detection and
+/// honest fallback tiles apply instead of fabricated
+/// series. أكمل المشاهدة is a wide-card row (backdrop,
+/// S1 E1 badge, progress, time remaining) directly under
+/// the banner; other rows are portrait posters (standard
+/// 320x480) with titles beneath.
 ///
 /// Layout (2026-12-22): the banner artwork fills the whole
 /// first screen and extends DOWNWARD past it (1320 tall),
@@ -33,6 +40,13 @@ import SwiftUI
 /// always materializes. Mid-scroll, Home reports its
 /// scroll offset so RootView fades the top bar/logo/clock
 /// out instead of covering posters.
+///
+/// Banner safe area (round 9): artwork is full-bleed,
+/// but the info block (clearlogo or auto-shrinking title,
+/// fixed-order meta line, synopsis, pill) is height-
+/// capped and bottom-anchored so its top stays below the
+/// nav pill/clock at every text scale, with gradient
+/// dimming from the text side and the bottom.
 ///
 /// Remote model — one focus state for the whole screen, no
 /// focus traps:
@@ -150,6 +164,11 @@ struct HomeView: View {
     @State private var cachedContinueRow: DisplayRow?
     @State private var cachedContinueProgress:
         [String: Double] = [:]
+    /// أكمل المشاهدة wide-card details (episode badge,
+    /// time remaining) per continue item, built with the
+    /// continue cache — never scanned per body pass.
+    @State private var cachedContinueDetails:
+        [String: ContinueDetail] = [:]
     /// Debounce for catalog-driven recompute: each catalog
     /// arrival used to rebuild the whole pool/hero/curated
     /// rows immediately (O(catalogs x items) per load).
@@ -165,6 +184,34 @@ struct HomeView: View {
         [String: [MetaPreview]] = [:]
     /// Pressed platform tile: its series sheet.
     @State private var selectedPlatform: PlatformCollection?
+    /// Round 9 (item 11): platform collections fetched
+    /// directly from TMDB with the user's own token
+    /// (discover by watch provider), keyed by platform id.
+    /// Empty without a token / on failure — the add-on
+    /// detection and honest fallback tiles then apply.
+    @State private var tmdbPlatforms:
+        [String: PlatformCollection] = [:]
+    /// Round 9 (item 12): TMDB trending/popular titles
+    /// (Arabic metadata) widening the banner pool far past
+    /// the ~3 titles the catalogs alone rotated.
+    @State private var tmdbHeroItems: [MetaPreview] = []
+    /// Clearlogos fetched from TMDB images for banner
+    /// titles whose add-on meta carries no `logo`, keyed by
+    /// typeScopedID. Attempted ids are remembered so a
+    /// title with no logo is not refetched every rotation.
+    @State private var heroLogoURLs: [String: String] = [:]
+    @State private var heroLogoAttempted: Set<String> = []
+    /// Per-session banner shuffle seed: the candidate order
+    /// is a stable hash shuffle (never reshuffled by a
+    /// catalog refresh mid-session), different each launch.
+    @State private var heroOrderSeed = UInt64.random(
+        in: UInt64.min...UInt64.max)
+    /// Banner titles shown in previous launches, snapshotted
+    /// once per session: they sort behind unseen titles, so
+    /// the rotation does not repeat last launch's titles
+    /// first. (Snapshot, not live — marking the current
+    /// title seen must not reorder the pool under it.)
+    @State private var heroSeenSnapshot: Set<String>?
     /// Focus-loss watchdog bookkeeping: chrome (nav pill /
     /// launch picker) legitimately owns focus after a resign
     /// notification or a banner move-up; any other focus-nil
@@ -224,6 +271,20 @@ struct HomeView: View {
         cachedContinueProgress
     }
 
+    /// Wide continue-card extras. `remainingLabel` is a
+    /// real time only when a runtime is actually known
+    /// (library runtimeMinutes / catalog runtime);
+    /// ContinueItem itself stores progress only, so the
+    /// honest fallback is the remaining percent.
+    struct ContinueDetail: Hashable {
+        var episodeLabel: String?
+        var remainingLabel: String?
+    }
+
+    private var continueDetails: [String: ContinueDetail] {
+        cachedContinueDetails
+    }
+
     /// Rebuild the Continue Watching cache DIRECTLY from
     /// the active profile, gated only by the row's settings
     /// config. It used to require the config to survive
@@ -247,12 +308,75 @@ struct HomeView: View {
         guard config?.isHidden != true else {
             cachedContinueRow = nil
             cachedContinueProgress = [:]
+            cachedContinueDetails = [:]
             return
         }
         let profile = store.activeProfile
+        // Enrichment for the wide cards: continue items
+        // store only name/poster/progress, so backdrop and
+        // runtime come from whatever Home already loaded
+        // for the same title (catalogs, recommendations,
+        // TMDB banner pool, localized list previews) and
+        // from the library entry. Nothing is invented: a
+        // title with no known backdrop keeps its poster,
+        // and no known runtime means a percent label.
+        var enrichment: [String: MetaPreview] = [:]
+        func offer(_ item: MetaPreview) {
+            guard item.background != nil
+                    || item.runtime != nil
+                    || item.poster != nil else { return }
+            let key = item.typeScopedID
+            if let existing = enrichment[key] {
+                if existing.background == nil,
+                   item.background != nil {
+                    enrichment[key] = item
+                }
+            } else {
+                enrichment[key] = item
+            }
+        }
+        for items in rowItems.values {
+            for item in items { offer(item) }
+        }
+        for item in recommendations { offer(item) }
+        for item in tmdbHeroItems { offer(item) }
+        for item in localizedListPreviews.values {
+            offer(item)
+        }
+        var libraryByKey: [String: MediaCollection.Item] = [:]
+        for item in profile.library {
+            libraryByKey[item.type.lowercased() + "|"
+                         + item.metaID] = item
+        }
         var seen = Set<String>()
         var items: [MetaPreview] = []
         var progress: [String: Double] = [:]
+        var details: [String: ContinueDetail] = [:]
+        func appendItem(id: String, type: String,
+                        name: String, poster: String?,
+                        value: Double,
+                        episodeSourceID: String?) {
+            let key = type.lowercased() + "|" + id
+            let rich = enrichment[key]
+            let libraryItem = libraryByKey[key]
+            items.append(MetaPreview(
+                id: id, type: type, name: name,
+                poster: poster ?? rich?.poster
+                    ?? libraryItem?.poster,
+                background: rich?.background
+                    ?? libraryItem?.background,
+                runtime: rich?.runtime))
+            progress[key] = value
+            let runtimeMinutes = libraryItem?.runtimeMinutes
+                ?? Self.runtimeMinutes(from: rich?.runtime)
+            details[key] = ContinueDetail(
+                episodeLabel: episodeSourceID.flatMap {
+                    Self.episodeLabel(fromVideoID: $0)
+                },
+                remainingLabel: remainingLabel(
+                    progress: value,
+                    runtimeMinutes: runtimeMinutes))
+        }
         // Wamda + Trakt/Infuse progress, newest first.
         for item in profile.continueItems
             .sorted(by: { $0.updatedAt > $1.updatedAt })
@@ -260,10 +384,10 @@ struct HomeView: View {
             let key = item.type.lowercased()
                 + "|" + item.metaID
             guard seen.insert(key).inserted else { continue }
-            items.append(MetaPreview(
-                id: item.metaID, type: item.type,
-                name: item.name, poster: item.poster))
-            progress[key] = item.progress
+            appendItem(id: item.metaID, type: item.type,
+                       name: item.name, poster: item.poster,
+                       value: item.progress,
+                       episodeSourceID: item.videoID)
         }
         // Legacy library progress merges in. Episode
         // progress is keyed "metaID:season:episode" in
@@ -279,22 +403,25 @@ struct HomeView: View {
                 + "|" + item.metaID
             guard !seen.contains(key) else { continue }
             var value = profile.progress[item.metaID] ?? 0
+            var episodeSourceID: String?
             if value <= 0 || value >= 0.95 {
                 let episodePrefix = item.metaID + ":"
-                value = profile.progress
+                let best = profile.progress
                     .filter {
                         $0.key.hasPrefix(episodePrefix)
                             && $0.value > 0
                             && $0.value < 0.95
                     }
-                    .map(\.value).max() ?? 0
+                    .max { $0.value < $1.value }
+                value = best?.value ?? 0
+                episodeSourceID = best?.key
             }
             guard value > 0, value < 0.95,
                   seen.insert(key).inserted else { continue }
-            items.append(MetaPreview(
-                id: item.metaID, type: item.type,
-                name: item.name, poster: item.poster))
-            progress[key] = value
+            appendItem(id: item.metaID, type: item.type,
+                       name: item.name, poster: item.poster,
+                       value: value,
+                       episodeSourceID: episodeSourceID)
         }
         items = store.kidsFiltered(items.filter {
             !profile.isHiddenFromContinue(
@@ -303,6 +430,7 @@ struct HomeView: View {
         guard !items.isEmpty else {
             cachedContinueRow = nil
             cachedContinueProgress = [:]
+            cachedContinueDetails = [:]
             return
         }
         let keptKeys = Set(items.map(\.typeScopedID))
@@ -314,6 +442,75 @@ struct HomeView: View {
         cachedContinueProgress = progress.filter {
             keptKeys.contains($0.key)
         }
+        cachedContinueDetails = details.filter {
+            keptKeys.contains($0.key)
+        }
+    }
+
+    /// "S1 E1" from an episode video id: `tt…:1:2`,
+    /// `tmdb:1399:1:2` and kin. A bare movie id (or a
+    /// single trailing absolute episode number) yields
+    /// nil — no badge is invented.
+    private static func episodeLabel(
+        fromVideoID videoID: String) -> String? {
+        let parts = videoID.split(
+            separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 3,
+              let season = Int(parts[parts.count - 2]),
+              let episode = Int(parts[parts.count - 1]),
+              (0...99).contains(season),
+              (0...999).contains(episode),
+              // 3-part ids are episodes only in IMDb form;
+              // tmdb:1399:2 is id + one number, not S:E.
+              parts.count >= 4
+                || parts[0].lowercased().hasPrefix("tt")
+        else { return nil }
+        return "S\(season) E\(episode)"
+    }
+
+    /// Minutes from a catalog runtime string ("49 min",
+    /// "1h 5m", "95"). Anything unparseable is nil.
+    private static func runtimeMinutes(
+        from runtime: String?) -> Int? {
+        guard let runtime else { return nil }
+        let lowered = runtime.lowercased()
+        let numbers = lowered.split(
+            whereSeparator: { !$0.isNumber })
+            .compactMap { Int($0) }
+        guard let first = numbers.first else { return nil }
+        if lowered.contains("h") {
+            let minutes = first * 60
+                + (numbers.count > 1 ? numbers[1] : 0)
+            return (1...1440).contains(minutes)
+                ? minutes : nil
+        }
+        return (1...1440).contains(first) ? first : nil
+    }
+
+    /// «تبقى ٢٣ دقيقة» when a runtime is known; otherwise
+    /// the honest remaining percent (ContinueItem stores
+    /// no duration/position — see ContinueDetail).
+    private func remainingLabel(progress: Double,
+                                runtimeMinutes: Int?)
+        -> String {
+        if let runtimeMinutes, runtimeMinutes > 0 {
+            let remaining = max(1, Int(
+                (Double(runtimeMinutes)
+                    * (1 - progress)).rounded(.up)))
+            if remaining >= 60 {
+                let hours = remaining / 60
+                let minutes = remaining % 60
+                return store.tr(
+                    "تبقى \(hours) س \(minutes) د",
+                    "\(hours)h \(minutes)m left")
+            }
+            return store.tr("تبقى \(remaining) دقيقة",
+                            "\(remaining) min left")
+        }
+        let percent = max(1, Int(
+            ((1 - progress) * 100).rounded()))
+        return store.tr("تبقى \(percent)٪",
+                        "\(percent)% left")
     }
 
     private func refreshVisibleRows() {
@@ -718,7 +915,12 @@ struct HomeView: View {
 
     // MARK: Streaming-platform collections (row 8)
     //
-    // A platform is real here only when the add-ons say so:
+    // Round 9 (item 11): primary source is TMDB with the
+    // user's own token (discover by watch provider, Arabic
+    // metadata — see loadTMDBHomeContent below), so the
+    // tiles open real series/movies with no catalog
+    // add-on. Add-on evidence still merges in: a platform
+    // is also real when the add-ons say so:
     // a catalog named/id'd for it, or a catalog extra
     // (genre/provider/network/…) whose declared options
     // include it — those are fetched with that extra in
@@ -737,45 +939,87 @@ struct HomeView: View {
         var movies: [MetaPreview]
         /// False only for the honest-fallback tiles.
         var detected: Bool
+        /// True when TMDB (user token) supplied titles.
+        var fromTMDB: Bool = false
     }
 
     private struct PlatformDef {
         var id: String
         var name: String
         var aliases: [String]
+        /// Confident TMDB watch-provider ids. OSN+ and
+        /// شاهد deliberately have none hardcoded: their
+        /// ids are resolved by exact name from TMDB's
+        /// provider list instead of guessed.
+        var tmdbProviderIDs: [Int] = []
+        /// Exact TMDB provider names (normalized compare)
+        /// for the name-lookup fallback/supplement.
+        var tmdbProviderNames: [String] = []
     }
 
+    /// Exactly the 13 platforms Rakan approved, in his
+    /// order (round 9, item 11). HBO, never "Max" as the
+    /// label; no Crunchyroll. This order is the row order
+    /// in every state (TMDB, add-on-detected, fallback).
     private static let platformDefs: [PlatformDef] = [
         .init(id: "netflix", name: "Netflix",
-              aliases: ["netflix", "نتفليكس"]),
-        .init(id: "max", name: "Max",
-              aliases: ["hbo max", "hbo", "max"]),
+              aliases: ["netflix", "نتفليكس"],
+              tmdbProviderIDs: [8],
+              tmdbProviderNames: ["Netflix"]),
+        .init(id: "hbo", name: "HBO",
+              aliases: ["hbo max", "hbo", "max"],
+              tmdbProviderIDs: [1899, 384],
+              tmdbProviderNames: ["Max", "HBO Max", "HBO"]),
         .init(id: "apple", name: "Apple TV+",
               aliases: ["apple tv", "appletv",
-                        "apple originals", "آبل"]),
-        .init(id: "disney", name: "Disney+",
-              aliases: ["disney", "ديزني"]),
+                        "apple originals", "آبل"],
+              tmdbProviderIDs: [350],
+              tmdbProviderNames: ["Apple TV+",
+                                  "Apple TV Plus"]),
+        .init(id: "osn", name: "OSN+",
+              aliases: ["osn", "أو إس إن"],
+              tmdbProviderNames: ["OSN+", "OSN Plus", "OSN"]),
         .init(id: "prime", name: "Prime Video",
               aliases: ["prime video", "amazon prime",
-                        "amazon", "برايم"]),
+                        "amazon", "برايم"],
+              tmdbProviderIDs: [9, 119],
+              tmdbProviderNames: ["Amazon Prime Video",
+                                  "Prime Video"]),
+        .init(id: "disney", name: "Disney+",
+              aliases: ["disney", "ديزني"],
+              tmdbProviderIDs: [337],
+              tmdbProviderNames: ["Disney Plus", "Disney+"]),
         .init(id: "paramount", name: "Paramount+",
-              aliases: ["paramount"]),
-        .init(id: "hulu", name: "Hulu",
-              aliases: ["hulu"]),
-        .init(id: "peacock", name: "Peacock",
-              aliases: ["peacock"]),
+              aliases: ["paramount"],
+              tmdbProviderIDs: [531],
+              tmdbProviderNames: ["Paramount Plus",
+                                  "Paramount+"]),
         .init(id: "shahid", name: "شاهد",
-              aliases: ["shahid", "شاهد"]),
-        .init(id: "osn", name: "OSN+",
-              aliases: ["osn", "أو إس إن"]),
+              aliases: ["shahid", "شاهد"],
+              tmdbProviderNames: ["Shahid VIP", "Shahid",
+                                  "شاهد VIP", "شاهد"]),
+        .init(id: "hulu", name: "Hulu",
+              aliases: ["hulu"],
+              tmdbProviderIDs: [15],
+              tmdbProviderNames: ["Hulu"]),
+        .init(id: "peacock", name: "Peacock",
+              aliases: ["peacock"],
+              tmdbProviderIDs: [386, 387],
+              tmdbProviderNames: ["Peacock Premium",
+                                  "Peacock Premium Plus",
+                                  "Peacock"]),
         .init(id: "starz", name: "STARZ",
-              aliases: ["starz"]),
-        .init(id: "showtime", name: "Showtime",
-              aliases: ["showtime"]),
+              aliases: ["starz"],
+              tmdbProviderIDs: [43],
+              tmdbProviderNames: ["Starz", "STARZ"]),
         .init(id: "amc", name: "AMC+",
-              aliases: ["amc"]),
-        .init(id: "crunchyroll", name: "Crunchyroll",
-              aliases: ["crunchyroll"]),
+              aliases: ["amc"],
+              tmdbProviderIDs: [526],
+              tmdbProviderNames: ["AMC+", "AMC Plus"]),
+        .init(id: "showtime", name: "Showtime",
+              aliases: ["showtime"],
+              tmdbProviderIDs: [37],
+              tmdbProviderNames: ["Showtime", "SHOWTIME"]),
     ]
 
     /// Platforms named in a catalog title/id or an extra
@@ -839,39 +1083,35 @@ struct HomeView: View {
                     .inserted
             }.prefix(60))
         }
-        let detected = Self.platformDefs.compactMap {
-            def -> PlatformCollection? in
+        // Round 9 (item 11): TMDB collections (user
+        // token) are the primary source; add-on-detected
+        // titles merge in behind them (de-duplicated), so
+        // a platform keeps its real top titles for the
+        // poster wall and any extra add-on titles in the
+        // sheet. All 13 approved platforms always render
+        // in the approved order once Home has any content
+        // (catalog pool or TMDB); a platform with no data
+        // from either source stays an honest fallback
+        // tile instead of vanishing or inventing titles.
+        guard !pool.isEmpty || !tmdbPlatforms.isEmpty
+        else { return [] }
+        return Self.platformDefs.map { def in
+            let tmdb = tmdbPlatforms[def.id]
             let series = cleaned(
-                seriesByPlatform[def.id] ?? [])
+                (tmdb?.series ?? [])
+                    + (seriesByPlatform[def.id] ?? []))
             let movies = cleaned(
-                moviesByPlatform[def.id] ?? [])
-            guard !series.isEmpty || !movies.isEmpty
-            else { return nil }
+                (tmdb?.movies ?? [])
+                    + (moviesByPlatform[def.id] ?? []))
             return PlatformCollection(
                 id: def.id, name: def.name,
                 series: series, movies: movies,
-                detected: true)
-        }.sorted {
-            if $0.series.count != $1.series.count {
-                return $0.series.count > $1.series.count
-            }
-            return $0.movies.count > $1.movies.count
+                detected: !series.isEmpty
+                    || !movies.isEmpty,
+                fromTMDB: tmdb != nil
+                    && (!(tmdb?.series.isEmpty ?? true)
+                        || !(tmdb?.movies.isEmpty ?? true)))
         }
-        if !detected.isEmpty { return detected }
-        // Honest fallback, only once real catalog content
-        // exists (an empty Home shows its empty state, not
-        // a row of platform logos over nothing).
-        guard !pool.isEmpty else { return [] }
-        let fallbackIDs = ["netflix", "max", "apple",
-                           "disney", "prime", "shahid",
-                           "osn", "paramount"]
-        return Self.platformDefs
-            .filter { fallbackIDs.contains($0.id) }
-            .map {
-                PlatformCollection(
-                    id: $0.id, name: $0.name,
-                    series: [], movies: [], detected: false)
-            }
     }
 
     private var visibleRows: [HomeRowConfig] {
@@ -981,40 +1221,166 @@ struct HomeView: View {
     }
 
     private func computeHeroCandidates() -> [MetaPreview] {
-        var seen = Set<String>()
-        var picked: [MetaPreview] = []
-        let catalogRows = visibleRows.filter { $0.kind == .catalog }
+        // Round 9 (item 12): the pool used to cap at 16
+        // catalog picks then prefix(8), and the same ~3
+        // head titles rotated forever. Now: deep
+        // round-robin across every catalog row (48),
+        // Trakt recommendations, and TMDB trending/
+        // popular (Arabic metadata, original backdrops),
+        // merged by identity (richest fields win), then a
+        // per-session stable shuffle with last launches'
+        // titles sorted behind unseen ones. Cap 24 — a
+        // real rotation, no repeats inside it.
+        var byKey: [String: MetaPreview] = [:]
+        var nameYearKeys: [String: String] = [:]
+        var order: [String] = []
+        func ingest(_ item: MetaPreview) {
+            guard Self.isBannerWorthy(item) else { return }
+            let key = item.typeScopedID
+            // Same title under tt… and tmdb:… ids must not
+            // rotate twice: fold on normalized name + year
+            // when both are known.
+            let nameYear = item.yearValue.map {
+                item.name.lowercased()
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    + "|\($0)"
+            }
+            if let existing = byKey[key] {
+                byKey[key] = Self.mergedHero(existing, item)
+                return
+            }
+            if let nameYear,
+               let foldedKey = nameYearKeys[nameYear],
+               let existing = byKey[foldedKey] {
+                byKey[foldedKey] = Self.mergedHero(
+                    existing, item)
+                return
+            }
+            byKey[key] = item
+            order.append(key)
+            if let nameYear {
+                nameYearKeys[nameYear] = key
+            }
+        }
+        let catalogRows = visibleRows.filter {
+            $0.kind == .catalog
+        }
         let maxDepth = catalogRows
             .map { rowItems[$0.id]?.count ?? 0 }.max() ?? 0
+        var catalogPicked = 0
         for depth in 0..<maxDepth {
             for row in catalogRows {
                 guard let items = rowItems[row.id],
                       depth < items.count else { continue }
-                let item = items[depth]
-                guard Self.isBannerWorthy(item),
-                      seen.insert(item.typeScopedID).inserted
-                else { continue }
-                picked.append(item)
-                if picked.count >= 16 { break }
+                let before = order.count
+                ingest(items[depth])
+                if order.count > before {
+                    catalogPicked += 1
+                }
+                if catalogPicked >= 48 { break }
             }
-            if picked.count >= 16 { break }
+            if catalogPicked >= 48 { break }
         }
-        for item in recommendations
-        where Self.isBannerWorthy(item)
-            && seen.insert(item.typeScopedID).inserted {
-            picked.append(item)
-        }
+        for item in recommendations { ingest(item) }
+        for item in tmdbHeroItems { ingest(item) }
+        let picked = order.compactMap { byKey[$0] }
         let wantsArabic =
             store.settings.language == .arabic
-        let ordered = picked.enumerated().sorted { a, b in
-            let aPreferred = Self.hasArabic(a.element.description)
-                == wantsArabic
-            let bPreferred = Self.hasArabic(b.element.description)
-                == wantsArabic
-            if aPreferred != bPreferred { return aPreferred }
-            return a.offset < b.offset
-        }.map(\.element)
-        return Array(store.kidsFiltered(ordered).prefix(8))
+        if heroSeenSnapshot == nil {
+            heroSeenSnapshot = Set(
+                UserDefaults.standard.stringArray(
+                    forKey: Self.bannerSeenDefaultsKey)
+                    ?? [])
+        }
+        let seenBefore = heroSeenSnapshot ?? []
+        // Stable hash shuffle: same seed all session, so
+        // catalog arrivals insert titles without
+        // reshuffling the rotation under the cursor;
+        // unseen + UI-language synopsis first.
+        func rank(_ item: MetaPreview)
+            -> (Int, Int, UInt64) {
+            let seenRank = seenBefore.contains(
+                item.typeScopedID) ? 1 : 0
+            let languageRank = Self.hasArabic(
+                item.description) == wantsArabic ? 0 : 1
+            var hash: UInt64 = 1469598103934665603
+                ^ heroOrderSeed
+            for byte in item.typeScopedID.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+            return (seenRank, languageRank, hash)
+        }
+        let ordered = picked.sorted {
+            rank($0) < rank($1)
+        }
+        return Array(store.kidsFiltered(ordered).prefix(24))
+    }
+
+    private static let bannerSeenDefaultsKey =
+        "wamda.home.bannerSeen.v1"
+
+    /// Remember a shown banner title (newest last, capped)
+    /// so the next launch rotates unseen titles first.
+    private func recordBannerSeen(_ item: MetaPreview) {
+        var seen = UserDefaults.standard.stringArray(
+            forKey: Self.bannerSeenDefaultsKey) ?? []
+        seen.removeAll { $0 == item.typeScopedID }
+        seen.append(item.typeScopedID)
+        if seen.count > 30 {
+            seen = Array(seen.suffix(30))
+        }
+        UserDefaults.standard.set(
+            seen, forKey: Self.bannerSeenDefaultsKey)
+    }
+
+    /// Field-wise merge of two copies of one banner title
+    /// (add-on tt… copy + TMDB copy): Arabic synopsis,
+    /// clearlogo and the highest-quality backdrop win;
+    /// identity stays with the first (add-on) copy so
+    /// detail/stream add-ons keep matching it.
+    private static func mergedHero(
+        _ base: MetaPreview,
+        _ other: MetaPreview) -> MetaPreview {
+        var merged = base
+        if merged.logo == nil { merged.logo = other.logo }
+        if let otherBackground = other.background,
+           otherBackground.contains("image.tmdb.org"),
+           !(merged.background?
+                .contains("image.tmdb.org") ?? false) {
+            // TMDB original backdrop beats a generic CDN
+            // backdrop of unknown resolution.
+            merged.background = otherBackground
+        } else if merged.background == nil {
+            merged.background = other.background
+        }
+        if merged.poster == nil {
+            merged.poster = other.poster
+        }
+        let baseArabic = hasArabic(merged.description)
+        if !baseArabic, hasArabic(other.description) {
+            merged.description = other.description
+        } else if merged.description == nil {
+            merged.description = other.description
+        }
+        if merged.imdbRating == nil {
+            merged.imdbRating = other.imdbRating
+        }
+        if merged.runtime == nil {
+            merged.runtime = other.runtime
+        }
+        if merged.genres?.isEmpty ?? true {
+            merged.genres = other.genres
+        }
+        if merged.year == nil { merged.year = other.year }
+        if merged.releaseInfo == nil {
+            merged.releaseInfo = other.releaseInfo
+        }
+        if merged.imdbID == nil {
+            merged.imdbID = other.imdbID
+        }
+        return merged
     }
 
     /// Real title, real backdrop, real synopsis — and not a
@@ -1224,6 +1590,9 @@ struct HomeView: View {
                                 items: continueRow.items,
                                 progressByItemID:
                                     continueProgress,
+                                continueDetails:
+                                    continueDetails,
+                                wideCards: true,
                                 focus: $focus)
                             .id(continueRow.id)
                             .zIndex(1)
@@ -1353,6 +1722,22 @@ struct HomeView: View {
         .task(id: localRowsSignature) {
             loadLocalRows()
         }
+        // TMDB platforms + banner pool (items 11/12);
+        // signature covers language/profile/kids and the
+        // splash deferral. Cached 6 h in memory.
+        .task(id: tmdbLoadSignature) {
+            await loadTMDBHomeContent()
+        }
+        // Clearlogo for the title now on the banner
+        // (and record it as seen for the next launch —
+        // the task also runs for the first title, which
+        // onChange alone would miss).
+        .task(id: displayedHero?.typeScopedID) {
+            if let hero = displayedHero {
+                recordBannerSeen(hero)
+            }
+            await loadHeroLogoIfNeeded()
+        }
         .task(id: listLocalizationSignature) {
             await localizeListRows()
         }
@@ -1471,6 +1856,7 @@ struct HomeView: View {
                 cachedDisplayRows = []
                 cachedPlatforms = []
                 cachedHeroCandidates = []
+                tmdbHeroItems = []
                 refreshContinueCache()
                 if homeVisible, !focusBlocked,
                    !chromeOwnsFocus {
@@ -1489,6 +1875,12 @@ struct HomeView: View {
             recommendationsLoaded = false
             recommendationsGeneration += 1
             platformExtraItems = [:]
+            // TMDB content is profile-scoped too (kids
+            // profiles must never inherit the adult
+            // platform/banner pool); the TMDB task
+            // reloads from cache for the new profile.
+            tmdbPlatforms = [:]
+            tmdbHeroItems = []
             selectedPlatform = nil
             showTonight = false
             loadLocalRows()
@@ -1502,6 +1894,8 @@ struct HomeView: View {
             Task { await loadRecommendations() }
         }
         .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
+            tmdbPlatforms = [:]
+            tmdbHeroItems = []
             loadLocalRows()
             refreshRowsNow()
         }
@@ -1544,6 +1938,10 @@ struct HomeView: View {
             }
         }
         .onChange(of: displayedHero?.typeScopedID) { _, _ in
+            // Next launch rotates unseen titles first.
+            if let hero = displayedHero {
+                recordBannerSeen(hero)
+            }
             claimInitialFocusIfNeeded()
             // Hero swapped under a resting banner focus
             // (catalog/recommendation arrival replacing the
@@ -1694,8 +2092,9 @@ struct HomeView: View {
     }
 
     /// Row 8: streaming-platform collections. Animated
-    /// tiles (moving poster artwork + shine, paused under
-    /// Reduce Motion); the row itself focus-scrolls natively
+    /// tiles (moving poster wall behind the centered
+    /// platform name, paused offscreen / under Reduce
+    /// Motion); the row itself focus-scrolls natively
     /// like every Home row, so tiles never slide out from
     /// under the cursor. Pressing a tile opens that
     /// platform's series (PlatformSeriesSheet), or the
@@ -1816,11 +2215,16 @@ struct HomeView: View {
     private func heroBanner(_ meta: MetaPreview) -> some View {
         ZStack(alignment: .topLeading) {
             ZStack {
+                // Highest backdrop quality (item 12):
+                // uhd4k rewrites TMDB to `original` (and
+                // generic CDNs to w1280); decode cap is
+                // the full 4K TV width, never a low-res
+                // upscale stretched over the screen.
                 PosterImage(urlString: meta.background,
                             title: meta.name, kind: .backdrop,
                             fallbackURLString: meta.poster,
                             qualityOverride: .uhd4k,
-                            maxPixelSize: 2560)
+                            maxPixelSize: 3840)
                     .frame(maxWidth: .infinity)
                     .frame(height: 1320)
                     .id(meta.typeScopedID)
@@ -1835,25 +2239,52 @@ struct HomeView: View {
                         .frame(height: 1320)
                         .transition(.opacity)
                 }
-                // Readability gradient: clear at the top (art
-                // shows under the glass nav), deepening over
-                // the info block (ends ~y=720, the 0.55 stop)
-                // and the overlapping first row, ending fully
-                // in the THEME background at the extended
+                // Readability gradients (item 8, Nuvio
+                // shape): a light top dim so the glass nav
+                // pill/clock stay legible over bright art,
+                // deepening over the info block (ends
+                // ~y=720, the 0.55 stop) and the
+                // overlapping first row, ending fully in
+                // the THEME background at the extended
                 // bottom edge.
                 LinearGradient(
                     stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: Color.black.opacity(0.20),
-                              location: 0.30),
+                        .init(color: Color.black.opacity(0.38),
+                              location: 0),
+                        .init(color: Color.black.opacity(0.10),
+                              location: 0.16),
+                        .init(color: Color.black.opacity(0.28),
+                              location: 0.34),
                         .init(color: store.palette.background
-                                .opacity(0.72), location: 0.55),
+                                .opacity(0.78), location: 0.55),
                         .init(color: store.palette.background
-                                .opacity(0.92), location: 0.78),
+                                .opacity(0.94), location: 0.78),
                         .init(color: store.palette.background,
                               location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom)
+                    .frame(height: 1320)
+                // Text-side dimming: strongest behind the
+                // title/meta/synopsis block (physical right
+                // in Arabic RTL, left in LTR — computed
+                // physically, gradient points do not flip
+                // reliably with layout direction), fading
+                // out before the far side so the artwork
+                // still shows.
+                let textSideIsRight = store.settings
+                    .language.layoutDirection == .rightToLeft
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0.72),
+                              location: 0),
+                        .init(color: Color.black.opacity(0.45),
+                              location: 0.42),
+                        .init(color: .clear, location: 0.78),
+                    ],
+                    startPoint: UnitPoint(
+                        x: textSideIsRight ? 1 : 0, y: 0.5),
+                    endPoint: UnitPoint(
+                        x: textSideIsRight ? 0 : 1, y: 0.5))
                     .frame(height: 1320)
             }
             .frame(maxWidth: .infinity)
@@ -1893,17 +2324,21 @@ struct HomeView: View {
             }
             .buttonStyle(WamdaScaleFocusButtonStyle(
                 scale: 1.0, glassBorder: false))
-            // Focusable frame BELOW the nav bar (60 margin +
-            // 76 bar + gap) and clear of the overlay sidebar:
-            // the old full-width frame starting at y=0
-            // overlapped the nav pill, so Right from
-            // الرئيسية hit the banner instead of قائمتي and
-            // the indicator never moved. Artwork above stays
-            // full-screen; only the focus frame shrinks.
-            // Bottom edge unchanged (148 + 572 = 720), so
+            // Focusable frame BELOW the nav bar and clear
+            // of the overlay sidebar: the old full-width
+            // frame starting at y=0 overlapped the nav
+            // pill, so Right from الرئيسية hit the banner
+            // instead of قائمتي and the indicator never
+            // moved. Artwork above stays full-screen; only
+            // the focus frame shrinks. Round 9: top pushed
+            // to 160 (nav pill ends ~100, minimal-style
+            // clock capsule ends ~212 but sits in the far
+            // corner; the info block itself is capped so
+            // its top stays >= ~250 — see heroInfo).
+            // Bottom edge unchanged (160 + 560 = 720), so
             // poster-up / banner-down geometry is as before.
-            .frame(height: 608)
-            .padding(.top, 112)
+            .frame(height: 560)
+            .padding(.top, 160)
             .padding(.leading, leadingChromeInset)
             .focused($focus, equals: .banner)
             .onMoveCommand { direction in
@@ -1935,51 +2370,69 @@ struct HomeView: View {
         .frame(height: 704)
     }
 
+    /// Hero text sizes, capped at an effective 130% text
+    /// scale: at the 200% setting the uncapped meta/
+    /// synopsis/action stack outgrew the height-capped
+    /// block and overflowed upward into the nav/clock.
+    private func heroTextSize(_ base: CGFloat) -> CGFloat {
+        base * min(1, 1.3 / max(store.settings.textScale,
+                                0.01))
+    }
+
     /// Banner title / meta / synopsis / actions, ending above
-    /// the overlapping first row. Stremio-shaped block
-    /// (round 8): clearlogo (or big title text) on the
-    /// leading edge — physical right in Arabic RTL — then
-    /// ONE meta line (type • year • runtime • IMDb rating
-    /// • genres), a 3-line synopsis at a limited width, and
-    /// the action pill. The whole block is height-bounded
-    /// (~430pt) and bottom-anchored inside the link frame,
-    /// so its top stays below y≈290: clear of the nav pill
-    /// (ends ~y=100), the clock capsule (top-bar ~y=92,
-    /// minimal style drops to ~y=212) and the profile
-    /// circle. The old block stacked a 2-line 60pt title +
-    /// meta row + a separate two-line rating CHIP + 2-line
-    /// synopsis at 1240 wide; with a larger text scale it
-    /// outgrew the 608-tall link frame and overflowed
-    /// UPWARD over the nav/clock (title under the pill,
-    /// clock capsule covering the rating chip).
+    /// the overlapping first row. Nuvio-shaped block
+    /// (round 9, item 8): clearlogo (or auto-shrinking
+    /// title text) on the leading edge — physical right
+    /// in Arabic RTL — then ONE meta line in fixed order
+    /// (rating • years • duration • type • genres), a
+    /// synopsis at a limited width, and the action pill.
+    /// The block is HARD height-capped (440pt) and
+    /// bottom-anchored, so its top can never rise above
+    /// y≈250 whatever the text scale / title length:
+    /// clear of the nav pill (ends ~y=100), the clock
+    /// capsule (top-bar ~y=92, minimal style drops to
+    /// ~y=212 in the far corner) and the profile circle.
+    /// Long titles shrink inside their slot instead of
+    /// colliding with the chrome (the reported clip).
     private func heroInfo(_ meta: MetaPreview) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             heroTitle(meta)
             Text(heroMetaLine(meta))
                 .font(WamdaTypography.font(
-                    store.settings, size: 27, weight: .semibold))
+                    store.settings, size: heroTextSize(27),
+                    weight: .semibold))
                 .foregroundColor(.white.opacity(0.92))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .multilineTextAlignment(.leading)
+                .environment(\.layoutDirection,
+                             store.settings.language
+                                .layoutDirection)
                 .frame(maxWidth: 980, alignment: .leading)
             if let description = meta.description?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !description.isEmpty {
                 Text(description)
                     .font(WamdaTypography.font(
-                        store.settings, size: 27))
+                        store.settings,
+                        size: heroTextSize(27)))
                     .lineSpacing(4)
-                    .lineLimit(3)
+                    // Large text scales get 2 lines so the
+                    // capped block never squeezes the title
+                    // slot or pushes into the chrome.
+                    .lineLimit(store.settings.textScale > 1.25
+                               ? 2 : 3)
                     .foregroundColor(Color.white.opacity(0.88))
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: 920, alignment: .leading)
+                    .frame(maxWidth: 880, alignment: .leading)
             }
             HStack(spacing: 24) {
                 Label(heroActionLabel(meta),
                       systemImage: "play.fill")
                     .font(WamdaTypography.font(
-                        store.settings, size: 26, weight: .bold))
+                        store.settings,
+                        size: heroTextSize(26),
+                        weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .fixedSize()
@@ -2015,7 +2468,8 @@ struct HomeView: View {
                     Label(store.tr("في قائمتي", "In My List"),
                           systemImage: "bookmark.fill")
                         .font(WamdaTypography.font(
-                            store.settings, size: 27,
+                            store.settings,
+                            size: heroTextSize(27),
                             weight: .semibold))
                         .foregroundColor(
                             Color.white.opacity(0.9))
@@ -2027,6 +2481,11 @@ struct HomeView: View {
             }
             .padding(.top, 6)
         }
+        // Hard cap: bottom-anchored inside the link frame
+        // (bottom edge y=720, 30 bottom padding), so the
+        // block top stays at y>=250 — below nav/clock —
+        // at every text scale.
+        .frame(maxHeight: 440, alignment: .bottomLeading)
         // Leading chrome inset is already on the link frame
         // itself; adding it here too would double-shift the
         // title past the sidebar.
@@ -2054,10 +2513,15 @@ struct HomeView: View {
     /// of leaving a blank slot.
     @ViewBuilder
     private func heroTitle(_ meta: MetaPreview) -> some View {
-        let logoString = meta.logo?
+        // Add-on logo first, then the TMDB clearlogo
+        // fetched for this title (loadHeroLogoIfNeeded).
+        let logoString = (meta.logo
+            ?? heroLogoURLs[meta.typeScopedID])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let logoURL = logoString.flatMap {
-            $0.hasPrefix("http") ? URL(string: $0) : nil
+            $0.hasPrefix("http")
+                ? URL(string: Self.upgradedLogoURL($0))
+                : nil
         }
         ZStack(alignment: .bottomLeading) {
             if let logoURL {
@@ -2067,8 +2531,8 @@ struct HomeView: View {
                         image
                             .resizable()
                             .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 680,
-                                   maxHeight: 150,
+                            .frame(maxWidth: 640,
+                                   maxHeight: 132,
                                    alignment: .bottomLeading)
                             .shadow(color: .black.opacity(0.45),
                                     radius: 10, y: 3)
@@ -2080,55 +2544,99 @@ struct HomeView: View {
                 heroTitleText(meta)
             }
         }
-        .frame(maxWidth: 980, minHeight: 96,
-               maxHeight: 150, alignment: .bottomLeading)
+        .frame(maxWidth: 980, minHeight: 88,
+               maxHeight: 132, alignment: .bottomLeading)
         .accessibilityLabel(meta.name)
     }
 
-    private func heroTitleText(_ meta: MetaPreview) -> some View {
-        Text(meta.name)
-            .font(WamdaTypography.displayFont(
-                store.settings, size: 72, weight: .bold))
-            .foregroundColor(.white)
-            .lineLimit(2)
-            .minimumScaleFactor(0.6)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: 980, alignment: .leading)
+    /// TMDB logo size segment -> w500 (crisp at the
+    /// 640pt slot, no original-size download). Other
+    /// hosts pass through unchanged.
+    private static func upgradedLogoURL(
+        _ urlString: String) -> String {
+        guard urlString.contains("image.tmdb.org/t/p/")
+        else { return urlString }
+        for size in ["w45", "w92", "w154", "w185", "w300"] {
+            let segment = "/t/p/\(size)/"
+            if urlString.contains(segment) {
+                return urlString.replacingOccurrences(
+                    of: segment, with: "/t/p/w500/")
+            }
+        }
+        return urlString
     }
 
-    /// One ordered meta line, Stremio-style:
-    /// نوع • سنة • مدة • ★ تقييم IMDb • تصنيفات.
-    /// A single Text (not an HStack of fragments) so RTL
-    /// bidi ordering and truncation stay predictable and
-    /// nothing can overlap the clock/nav. Rating lives
-    /// here inline — the old separate RatingsChipsRow chip
-    /// was the element the clock capsule covered.
+    private func heroTitleText(_ meta: MetaPreview) -> some View {
+        // Auto-shrinking fallback: long titles step down
+        // in size, then scale further inside the fixed
+        // slot (2 lines max, height-constrained) instead
+        // of clipping against the nav/clock above.
+        let size: CGFloat = meta.name.count > 30 ? 46
+            : (meta.name.count > 18 ? 56 : 68)
+        return Text(meta.name)
+            .font(WamdaTypography.displayFont(
+                store.settings, size: size, weight: .bold))
+            .foregroundColor(.white)
+            .lineLimit(2)
+            .minimumScaleFactor(0.45)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: 980, maxHeight: 132,
+                   alignment: .bottomLeading)
+    }
+
+    /// One ordered meta line, fixed order in both
+    /// languages (round 9, item 8):
+    /// ★ rating • years • duration • type • genres.
+    /// Every part is wrapped in a Unicode bidi isolate
+    /// (FSI…PDI) so mixed Arabic/English/number chunks
+    /// can never scramble each other's order — the old
+    /// plain join read right-to-left in pieces. Rating
+    /// source is honest: TMDB for tmdb:-keyed titles
+    /// (their vote is TMDB's), IMDb otherwise.
     private func heroMetaLine(_ meta: MetaPreview) -> String {
-        var parts: [String] = [
-            ["series", "tv", "show"]
-                .contains(meta.type.lowercased())
-                ? store.tr("مسلسل", "Series")
-                : store.tr("فيلم", "Movie")
-        ]
-        if let year = meta.displayYear, !year.isEmpty {
+        var parts: [String] = []
+        if let rating = meta.imdbRating {
+            let source = meta.id.hasPrefix("tmdb:")
+                ? "TMDB" : "IMDb"
+            parts.append("★ "
+                + String(format: "%.1f", rating.value)
+                + " " + source)
+        }
+        // Years: a range ("2011–2019") when the meta
+        // carries one, else the single year.
+        if let releaseInfo = meta.releaseInfo?
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines),
+           releaseInfo.count > 4,
+           releaseInfo.first?.isNumber == true {
+            parts.append(releaseInfo)
+        } else if let year = meta.displayYear,
+                  !year.isEmpty {
             parts.append(year)
         }
         if let runtime = meta.runtime?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines),
            !runtime.isEmpty {
-            parts.append(runtime)
+            // Bare minutes ("49") get their unit; shaped
+            // strings ("49 min", "1h 5m") pass through.
+            parts.append(runtime.allSatisfy({ $0.isNumber })
+                ? runtime + " " + store.tr("دقيقة", "min")
+                : runtime)
         }
-        if let rating = meta.imdbRating {
-            parts.append("★ "
-                + String(format: "%.1f", rating.value)
-                + " IMDb")
-        }
+        parts.append(
+            ["series", "tv", "show"]
+                .contains(meta.type.lowercased())
+                ? store.tr("مسلسل", "Series")
+                : store.tr("فيلم", "Movie"))
         if let genres = meta.genres, !genres.isEmpty {
             parts.append(genres.prefix(3).joined(
                 separator: store.settings.language == .arabic
                     ? "، " : ", "))
         }
-        return parts.joined(separator: "  •  ")
+        return parts
+            .map { "\u{2068}\($0)\u{2069}" }
+            .joined(separator: "  •  ")
     }
 
     /// «متابعة المشاهدة» with the saved percent when this
@@ -2152,7 +2660,37 @@ struct HomeView: View {
     @ViewBuilder
     private var bannerIndicator: some View {
         let candidates = heroCandidates
-        if candidates.count > 1 {
+        if candidates.count > 10 {
+            // Round-9 pool is up to 24: a numeric capsule
+            // instead of a 24-dot strip crowding the pill.
+            Text("\(currentHeroIndex + 1) / \(candidates.count)")
+                .font(WamdaTypography.font(
+                    store.settings, size: heroTextSize(23),
+                    weight: .semibold))
+                .foregroundColor(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(.ultraThinMaterial))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.55),
+                                    Color.white.opacity(0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: 1.5))
+                .shadow(color: .black.opacity(0.35),
+                        radius: 14, y: 4)
+                .environment(\.layoutDirection,
+                             .leftToRight)
+                .accessibilityHidden(true)
+        } else if candidates.count > 1 {
             HStack(spacing: 7) {
                 ForEach(candidates.indices, id: \.self) { index in
                     Capsule(style: .continuous)
@@ -3242,6 +3780,537 @@ struct HomeView: View {
             store.kidsFiltered(items)
                 .deduplicatedByTypeScopedID(limit: 80))
     }
+
+    // MARK: TMDB home content (items 11 + 12)
+    //
+    // The user's own TMDB token (Keychain, via
+    // DiscoveryService.tmdbToken/tmdbGET — Bearer v4 or
+    // v3 api_key, bounded/no-cache HTTP) powers two
+    // things no add-on catalog could: platform
+    // collections by watch provider, and a wide banner
+    // pool from trending/popular. Arabic metadata
+    // (language=ar-SA) in Arabic UI. Kids profiles skip
+    // TMDB entirely (discover has no reliable TV
+    // certification filter, and unknown-certification
+    // titles pass kidsFiltered). Results cache in memory
+    // for 6 h (HomeTMDBCache), so section switches do
+    // not refetch; no token / failure keeps the add-on
+    // detection and honest fallback tiles.
+
+    private var tmdbLoadSignature: String {
+        "\(store.settings.language.rawValue)"
+            + "|\(store.activeProfileID)"
+            + "|\(store.activeProfile.isKidsProfile)"
+            + "|\(deferHeavyLoad)"
+            + "|\(store.enabledAddons.isEmpty)"
+    }
+
+    @MainActor
+    private func loadTMDBHomeContent() async {
+        guard !deferHeavyLoad else { return }
+        guard !store.activeProfile.isKidsProfile,
+              let token = DiscoveryService.tmdbToken()
+        else {
+            if !tmdbPlatforms.isEmpty
+                || !tmdbHeroItems.isEmpty {
+                tmdbPlatforms = [:]
+                tmdbHeroItems = []
+                refreshCuratedRows()
+                refreshHeroCandidates()
+            }
+            return
+        }
+        let arabic = store.settings.language == .arabic
+        let language = arabic ? "ar-SA" : "en-US"
+        // In-memory only; the fingerprint never persists
+        // and the token itself is never stored here.
+        let cacheKey = language + "|"
+            + String(token.hashValue)
+        let cachedPlatforms =
+            HomeTMDBCache.platforms[cacheKey]
+        let cachedHero = HomeTMDBCache.hero[cacheKey]
+        if let cachedPlatforms, let cachedHero {
+            // Stale-while-revalidate: show the cache now,
+            // refetch below only when it is older than 6 h.
+            if tmdbPlatforms != cachedPlatforms.value {
+                tmdbPlatforms = cachedPlatforms.value
+            }
+            if tmdbHeroItems != cachedHero.value {
+                tmdbHeroItems = cachedHero.value
+            }
+            refreshCuratedRows()
+            refreshHeroCandidates()
+            let age = Date().timeIntervalSince(
+                cachedPlatforms.at)
+            if age < 6 * 3600 { return }
+        }
+        async let platformsFetch = Self.fetchTMDBPlatforms(
+            token: token, language: language,
+            arabic: arabic)
+        async let heroFetch = Self.fetchTMDBHeroItems(
+            token: token, language: language,
+            arabic: arabic)
+        let platforms = await platformsFetch
+        let heroItems = await heroFetch
+        guard !Task.isCancelled else { return }
+        if !platforms.isEmpty {
+            tmdbPlatforms = platforms
+            HomeTMDBCache.platforms[cacheKey] =
+                (at: Date(), value: platforms)
+        }
+        if !heroItems.isEmpty {
+            tmdbHeroItems = heroItems
+            HomeTMDBCache.hero[cacheKey] =
+                (at: Date(), value: heroItems)
+        }
+        if !platforms.isEmpty || !heroItems.isEmpty {
+            refreshCuratedRows()
+            refreshHeroCandidates()
+        }
+        await prefetchHeroLogos(token: token)
+    }
+
+    /// All 13 platforms concurrently (4 at a time, the
+    /// catalog-fetch bound Home already uses).
+    private static func fetchTMDBPlatforms(
+        token: String, language: String, arabic: Bool)
+        async -> [String: PlatformCollection] {
+        let providerIDs = await resolveProviderIDs(
+            token: token)
+        var collected: [String: PlatformCollection] = [:]
+        await withTaskGroup(
+            of: PlatformCollection?.self) { group in
+            var iterator = platformDefs.makeIterator()
+            func enqueueNext() {
+                guard let def = iterator.next() else {
+                    return
+                }
+                let ids = providerIDs[def.id] ?? []
+                group.addTask {
+                    await fetchTMDBPlatform(
+                        def: def, providerIDs: ids,
+                        token: token, language: language,
+                        arabic: arabic)
+                }
+            }
+            for _ in 0..<min(4, platformDefs.count) {
+                enqueueNext()
+            }
+            for await collection in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let collection {
+                    collected[collection.id] = collection
+                }
+                enqueueNext()
+            }
+        }
+        return collected
+    }
+
+    /// Provider ids per platform: confident hardcoded ids
+    /// union exact-name matches from TMDB's provider
+    /// lists (SA + US, tv + movie). Exact-name only, so
+    /// "Netflix basic with Ads" / "… Amazon Channel"
+    /// variants never sneak in; OSN+/شاهد resolve purely
+    /// by name here instead of a guessed id.
+    private static func resolveProviderIDs(token: String)
+        async -> [String: [Int]] {
+        var byName: [String: Set<Int>] = [:]
+        let paths = [
+            "/watch/providers/tv?watch_region=SA",
+            "/watch/providers/movie?watch_region=SA",
+            "/watch/providers/tv?watch_region=US",
+            "/watch/providers/movie?watch_region=US",
+        ]
+        await withTaskGroup(
+            of: [[String: Any]].self) { group in
+            for path in paths {
+                group.addTask {
+                    let json = await DiscoveryService
+                        .tmdbGET(path: path, token: token)
+                    return json?["results"]
+                        as? [[String: Any]] ?? []
+                }
+            }
+            for await results in group {
+                for entry in results {
+                    guard let id = (entry["provider_id"]
+                        as? NSNumber)?.intValue,
+                          let name = entry["provider_name"]
+                        as? String else { continue }
+                    let normalized = name.lowercased()
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    byName[normalized, default: []]
+                        .insert(id)
+                }
+            }
+        }
+        var resolved: [String: [Int]] = [:]
+        for def in platformDefs {
+            var ids = Set(def.tmdbProviderIDs)
+            for name in def.tmdbProviderNames {
+                ids.formUnion(byName[name.lowercased()]
+                              ?? [])
+            }
+            resolved[def.id] = ids.sorted()
+        }
+        return resolved
+    }
+
+    /// One platform's real top series + movies. Saudi
+    /// region first; a type that comes back empty in SA
+    /// (Hulu/Peacock/HBO… are not sold there) falls back
+    /// to the US catalog for that type, so the tile still
+    /// opens the platform's real titles.
+    private static func fetchTMDBPlatform(
+        def: PlatformDef, providerIDs: [Int],
+        token: String, language: String, arabic: Bool)
+        async -> PlatformCollection? {
+        guard !providerIDs.isEmpty else { return nil }
+        async let saSeries = discoverItems(
+            kind: "tv", providerIDs: providerIDs,
+            region: "SA", token: token,
+            language: language, arabic: arabic)
+        async let saMovies = discoverItems(
+            kind: "movie", providerIDs: providerIDs,
+            region: "SA", token: token,
+            language: language, arabic: arabic)
+        var series = await saSeries
+        var movies = await saMovies
+        if series.isEmpty {
+            series = await discoverItems(
+                kind: "tv", providerIDs: providerIDs,
+                region: "US", token: token,
+                language: language, arabic: arabic)
+        }
+        if movies.isEmpty {
+            movies = await discoverItems(
+                kind: "movie", providerIDs: providerIDs,
+                region: "US", token: token,
+                language: language, arabic: arabic)
+        }
+        guard !series.isEmpty || !movies.isEmpty
+        else { return nil }
+        return PlatformCollection(
+            id: def.id, name: def.name,
+            series: Array(series
+                .deduplicatedByTypeScopedID().prefix(40)),
+            movies: Array(movies
+                .deduplicatedByTypeScopedID().prefix(40)),
+            detected: true, fromTMDB: true)
+    }
+
+    private static func discoverItems(
+        kind: String, providerIDs: [Int], region: String,
+        token: String, language: String, arabic: Bool)
+        async -> [MetaPreview] {
+        // Pipe = OR on TMDB; percent-encoded for the URL.
+        let providers = providerIDs
+            .map(String.init).joined(separator: "%7C")
+        let path = "/discover/\(kind)"
+            + "?sort_by=popularity.desc"
+            + "&watch_region=\(region)"
+            + "&with_watch_providers=\(providers)"
+            + "&with_watch_monetization_types="
+            + "flatrate%7Cads%7Cfree"
+            + "&include_adult=false&page=1"
+        guard let json = await DiscoveryService.tmdbGET(
+                path: path, token: token,
+                language: language),
+              let results = json["results"]
+                as? [[String: Any]] else { return [] }
+        let type = kind == "tv" ? "series" : "movie"
+        return results.compactMap {
+            tmdbPreview($0, type: type, arabic: arabic)
+        }
+    }
+
+    /// Banner pool wideners: trending this week (2 pages
+    /// each) + all-time popular with a vote floor, series
+    /// and movies. Only banner-worthy titles survive
+    /// (backdrop + real synopsis, no animation).
+    private static func fetchTMDBHeroItems(
+        token: String, language: String, arabic: Bool)
+        async -> [MetaPreview] {
+        let jobs: [(path: String, type: String)] = [
+            ("/trending/tv/week?page=1", "series"),
+            ("/trending/tv/week?page=2", "series"),
+            ("/trending/movie/week?page=1", "movie"),
+            ("/trending/movie/week?page=2", "movie"),
+            ("/discover/tv?sort_by=popularity.desc"
+                + "&vote_count.gte=300"
+                + "&include_adult=false&page=1", "series"),
+            ("/discover/movie?sort_by=popularity.desc"
+                + "&vote_count.gte=500"
+                + "&include_adult=false&page=1", "movie"),
+        ]
+        var collected: [MetaPreview] = []
+        await withTaskGroup(
+            of: [MetaPreview].self) { group in
+            for job in jobs {
+                group.addTask {
+                    guard let json = await DiscoveryService
+                            .tmdbGET(path: job.path,
+                                     token: token,
+                                     language: language),
+                          let results = json["results"]
+                            as? [[String: Any]]
+                    else { return [] }
+                    return results.compactMap { object in
+                        // Trending can mix people in.
+                        if let mediaType = object[
+                                "media_type"] as? String,
+                           mediaType != "tv",
+                           mediaType != "movie" {
+                            return nil
+                        }
+                        let genreIDs = (object["genre_ids"]
+                            as? [NSNumber])?
+                            .map(\.intValue) ?? []
+                        guard !genreIDs.contains(16)
+                        else { return nil }
+                        let vote = (object["vote_average"]
+                            as? NSNumber)?.doubleValue ?? 0
+                        guard vote >= 6.0 else { return nil }
+                        return tmdbPreview(
+                            object, type: job.type,
+                            arabic: arabic)
+                    }
+                }
+            }
+            for await items in group {
+                collected.append(contentsOf: items)
+            }
+        }
+        return Array(collected
+            .filter { isBannerWorthy($0) }
+            .deduplicatedByTypeScopedID().prefix(60))
+    }
+
+    /// TMDB list object -> MetaPreview. Backdrop at
+    /// `original` (highest TMDB size; PosterImage
+    /// downsamples on decode), poster w500. The vote is
+    /// TMDB's — heroMetaLine labels it TMDB for tmdb: ids,
+    /// never IMDb.
+    private static func tmdbPreview(
+        _ object: [String: Any], type: String,
+        arabic: Bool) -> MetaPreview? {
+        guard let tmdbID = (object["id"] as? NSNumber)?
+                .intValue,
+              (1...999_999_999).contains(tmdbID),
+              let rawName = (object["title"] as? String)
+                ?? (object["name"] as? String),
+              !rawName.trimmingCharacters(
+                    in: .whitespaces).isEmpty
+        else { return nil }
+        let date = (object["release_date"] as? String)
+            ?? (object["first_air_date"] as? String)
+        let vote = (object["vote_average"] as? NSNumber)?
+            .doubleValue
+        let genreIDs = (object["genre_ids"] as? [NSNumber])?
+            .map(\.intValue) ?? []
+        return MetaPreview(
+            id: "tmdb:\(tmdbID)", type: type,
+            name: String(rawName.prefix(300)),
+            poster: tmdbImageURL(
+                object["poster_path"] as? String,
+                size: "w500"),
+            background: tmdbImageURL(
+                object["backdrop_path"] as? String,
+                size: "original"),
+            description: (object["overview"] as? String)
+                .map { String($0.prefix(2_000)) },
+            releaseInfo: date.flatMap {
+                let year = String($0.prefix(4))
+                return year.count == 4
+                    && year.allSatisfy({ $0.isNumber })
+                    ? year : nil
+            },
+            imdbRating: vote.flatMap {
+                $0 > 0 && $0 <= 10
+                    ? FlexibleDouble(value: $0) : nil
+            },
+            genres: genreNames(genreIDs, arabic: arabic))
+    }
+
+    private static func tmdbImageURL(
+        _ path: String?, size: String) -> String? {
+        // TMDB image paths are "/abc.jpg"; anything else
+        // is not interpolated (same guard as
+        // DiscoveryService.imageURL).
+        guard let path, path.hasPrefix("/"),
+              path.count <= 300,
+              !path.contains(".."), !path.contains("?"),
+              !path.contains("#"),
+              path.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || "/._-".contains($0)
+              }) else { return nil }
+        return "https://image.tmdb.org/t/p/\(size)\(path)"
+    }
+
+    private static func genreNames(
+        _ ids: [Int], arabic: Bool) -> [String]? {
+        let english: [Int: String] = [
+            28: "Action", 12: "Adventure",
+            16: "Animation", 35: "Comedy", 80: "Crime",
+            99: "Documentary", 18: "Drama",
+            10751: "Family", 14: "Fantasy",
+            36: "History", 27: "Horror", 10402: "Music",
+            9648: "Mystery", 10749: "Romance",
+            878: "Sci-Fi", 10770: "TV Movie",
+            53: "Thriller", 10752: "War", 37: "Western",
+            10759: "Action & Adventure", 10762: "Kids",
+            10763: "News", 10764: "Reality",
+            10765: "Sci-Fi & Fantasy", 10766: "Soap",
+            10767: "Talk", 10768: "War & Politics",
+        ]
+        let arabicNames: [Int: String] = [
+            28: "أكشن", 12: "مغامرة", 16: "أنيميشن",
+            35: "كوميديا", 80: "جريمة", 99: "وثائقي",
+            18: "دراما", 10751: "عائلي", 14: "خيال",
+            36: "تاريخي", 27: "رعب", 10402: "موسيقى",
+            9648: "غموض", 10749: "رومانسي",
+            878: "خيال علمي", 10770: "فيلم تلفزيوني",
+            53: "إثارة", 10752: "حرب", 37: "غربي",
+            10759: "أكشن ومغامرة", 10762: "أطفال",
+            10763: "أخبار", 10764: "واقعي",
+            10765: "خيال علمي وخيال",
+            10766: "دراما يومية", 10767: "حواري",
+            10768: "حرب وسياسة",
+        ]
+        let names = ids.compactMap {
+            (arabic ? arabicNames : english)[$0]
+        }
+        return names.isEmpty ? nil : Array(names.prefix(4))
+    }
+
+    // MARK: Banner clearlogo from TMDB images
+
+    /// Fetch (once per title per session) the clearlogo
+    /// for the title now on the banner when its meta has
+    /// none. Arabic logo first, then English, then
+    /// language-neutral — the official artwork, with the
+    /// auto-shrinking text title as fallback meanwhile.
+    @MainActor
+    private func loadHeroLogoIfNeeded() async {
+        guard let hero = displayedHero,
+              hero.logo == nil,
+              heroLogoURLs[hero.typeScopedID] == nil,
+              !heroLogoAttempted.contains(
+                hero.typeScopedID),
+              let token = DiscoveryService.tmdbToken()
+        else { return }
+        heroLogoAttempted.insert(hero.typeScopedID)
+        if let cached = HomeTMDBCache.logos[
+                hero.typeScopedID] {
+            heroLogoURLs[hero.typeScopedID] = cached
+            return
+        }
+        guard let url = await Self.fetchHeroLogoURL(
+                item: hero, token: token),
+              !Task.isCancelled else { return }
+        HomeTMDBCache.logos[hero.typeScopedID] = url
+        heroLogoURLs[hero.typeScopedID] = url
+    }
+
+    /// Warm the logo cache for the first TMDB banner
+    /// titles so rotation does not pop text -> logo.
+    @MainActor
+    private func prefetchHeroLogos(token: String) async {
+        let targets = tmdbHeroItems.prefix(12).filter {
+            $0.logo == nil
+                && HomeTMDBCache.logos[$0.typeScopedID]
+                    == nil
+        }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(
+            of: (String, String?).self) { group in
+            var iterator = targets.makeIterator()
+            func enqueueNext() {
+                guard let item = iterator.next() else {
+                    return
+                }
+                group.addTask {
+                    (item.typeScopedID,
+                     await Self.fetchHeroLogoURL(
+                        item: item, token: token))
+                }
+            }
+            for _ in 0..<min(4, targets.count) {
+                enqueueNext()
+            }
+            for await (key, url) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let url {
+                    HomeTMDBCache.logos[key] = url
+                    heroLogoURLs[key] = url
+                }
+                heroLogoAttempted.insert(key)
+                enqueueNext()
+            }
+        }
+    }
+
+    private static func fetchHeroLogoURL(
+        item: MetaPreview, token: String) async
+        -> String? {
+        let isSeries = ["series", "tv", "show"]
+            .contains(item.type.lowercased())
+        let kind = isSeries ? "tv" : "movie"
+        let tmdbID: Int?
+        if item.id.hasPrefix("tmdb:") {
+            tmdbID = item.id.dropFirst(5)
+                .split(separator: ":").first
+                .flatMap { Int($0) }
+        } else {
+            tmdbID = await DiscoveryService.resolveTMDBID(
+                metaID: item.resolvedIMDbID ?? item.id,
+                type: isSeries ? "series" : "movie",
+                token: token)
+        }
+        guard let tmdbID,
+              (1...999_999_999).contains(tmdbID),
+              let json = await DiscoveryService.tmdbGET(
+                path: "/\(kind)/\(tmdbID)/images"
+                    + "?include_image_language=ar,en,null",
+                token: token),
+              let logos = json["logos"]
+                as? [[String: Any]],
+              !logos.isEmpty else { return nil }
+        func languageRank(_ logo: [String: Any]) -> Int {
+            switch logo["iso_639_1"] as? String {
+            case "ar": return 0
+            case "en": return 1
+            case nil: return 2
+            default: return 3
+            }
+        }
+        let best = logos.sorted { a, b in
+            let rankA = languageRank(a)
+            let rankB = languageRank(b)
+            if rankA != rankB { return rankA < rankB }
+            let voteA = (a["vote_average"] as? NSNumber)?
+                .doubleValue ?? 0
+            let voteB = (b["vote_average"] as? NSNumber)?
+                .doubleValue ?? 0
+            if voteA != voteB { return voteA > voteB }
+            let widthA = (a["width"] as? NSNumber)?
+                .intValue ?? 0
+            let widthB = (b["width"] as? NSNumber)?
+                .intValue ?? 0
+            return widthA > widthB
+        }.first
+        return tmdbImageURL(
+            best?["file_path"] as? String, size: "w500")
+    }
 }
 
 /// One Home poster row. Deliberately simpler than the shared
@@ -3268,19 +4337,32 @@ private struct HomePosterRow: View {
     let items: [MetaPreview]
     /// Top-10 rows: rank number over each poster's corner.
     var ranked: Bool = false
-    /// أكمل المشاهدة: saved progress (0...1) per item id,
-    /// drawn as a bar along the poster's bottom edge.
+    /// أكمل المشاهدة: saved progress (0...1) per item id.
     var progressByItemID: [String: Double] = [:]
+    /// أكمل المشاهدة wide-card details per item id.
+    var continueDetails:
+        [String: HomeView.ContinueDetail] = [:]
+    /// أكمل المشاهدة renders wide 16:9 cards (backdrop +
+    /// episode badge + progress + time remaining) instead
+    /// of portrait posters (round 9, item 8). Every other
+    /// row keeps portrait posters (standard 320x480 via
+    /// WamdaMetrics, round-8 sizes) with the title beneath.
+    var wideCards: Bool = false
     @FocusState.Binding var focus: HomeView.HomeFocus?
 
     init(rowID: String, title: String, items: [MetaPreview],
          ranked: Bool = false,
          progressByItemID: [String: Double] = [:],
+         continueDetails:
+             [String: HomeView.ContinueDetail] = [:],
+         wideCards: Bool = false,
          focus: FocusState<HomeView.HomeFocus?>.Binding) {
         self.rowID = rowID
         self.title = title
         self.ranked = ranked
         self.progressByItemID = progressByItemID
+        self.continueDetails = continueDetails
+        self.wideCards = wideCards
         // Items arrive de-duplicated (type-scoped) from the
         // cached row builders; re-deduping here ran a Set
         // pass per row on every focus move.
@@ -3312,87 +4394,43 @@ private struct HomePosterRow: View {
                 // ~16pt each side, so 36 spacing and 28
                 // vertical padding keep the focused poster
                 // unclipped and clear of its neighbours.
+                // Wide continue cards (520 wide, scale
+                // 1.05) need ~13pt — same spacing covers.
                 LazyHStack(alignment: .top, spacing: 36) {
                     ForEach(Array(items.enumerated()),
                             id: \.element.typeScopedID) {
                         index, meta in
                         NavigationLink(value: meta) {
-                            // No morph (item 3): the focused
-                            // poster stays a full portrait
-                            // poster, scale + glass only.
-                            PosterCard(meta: meta)
-                                .overlay(alignment: .bottom) {
-                                    if let progress =
+                            if wideCards {
+                                ContinueWideCard(
+                                    meta: meta,
+                                    progress:
                                         progressByItemID[
-                                            meta.typeScopedID],
-                                       progress > 0 {
-                                        // Continue-watching
-                                        // progress bar, inset
-                                        // inside the poster.
-                                        // Fixed poster geometry,
-                                        // no GeometryReader per
-                                        // continue poster.
-                                        let barWidth = max(
-                                            WamdaMetrics
-                                                .posterWidth(
-                                                    store.settings)
-                                                - 28, 0)
-                                        ZStack(
-                                            alignment: .leading) {
-                                            Capsule()
-                                                .fill(Color.black
-                                                    .opacity(0.55))
-                                                .frame(
-                                                    width: barWidth)
-                                            Capsule()
-                                                .fill(Color.white)
-                                                .frame(width:
-                                                    barWidth
-                                                    * min(max(
-                                                        progress,
-                                                        0), 1))
-                                        }
-                                        .frame(width: barWidth,
-                                               height: 10)
-                                        .padding(.horizontal, 14)
-                                        // Sit on the poster,
-                                        // above the optional
-                                        // title block below it.
-                                        .padding(.bottom,
-                                            store.settings
-                                                .showPosterTitle
-                                            ? 14 + 12 + 76 * min(
-                                                store.settings
-                                                    .textScale, 1.6)
-                                            : 14)
-                                        .shadow(
-                                            color: .black
-                                                .opacity(0.6),
-                                            radius: 4, y: 1)
-                                        .allowsHitTesting(false)
-                                    }
-                                }
-                                .overlay(alignment: .bottomLeading) {
-                                    if ranked {
-                                        Text(rankLabel(index + 1))
-                                            .font(WamdaTypography
-                                                .displayFont(
-                                                    store.settings,
-                                                    size: 92,
-                                                    weight: .bold))
-                                            .foregroundColor(.white)
-                                            .shadow(
-                                                color: .black
-                                                    .opacity(0.85),
-                                                radius: 6, y: 3)
-                                            .padding(.leading, 10)
-                                            .padding(.bottom, 34)
-                                            .allowsHitTesting(false)
-                                    }
-                                }
+                                            meta.typeScopedID]
+                                        ?? 0,
+                                    detail: continueDetails[
+                                        meta.typeScopedID])
+                            } else {
+                                portraitCard(meta,
+                                             rank: ranked
+                                                ? index + 1
+                                                : nil)
+                            }
                         }
+                        // Scale style for both card kinds:
+                        // its ring follows the label bounds.
+                        // (WamdaPosterFocusButtonStyle's ring
+                        // is sized from the GLOBAL poster
+                        // shape, which would mismatch the
+                        // forced-portrait Home cards when the
+                        // user set landscape posters.)
                         .buttonStyle(
-                            WamdaPosterFocusButtonStyle())
+                            WamdaScaleFocusButtonStyle(
+                                scale: 1.05,
+                                cornerRadius: wideCards
+                                    ? 20
+                                    : store.palette
+                                        .cardCornerRadius))
                         .focused($focus, equals: .poster(
                             rowID: rowID,
                             itemID: meta.typeScopedID))
@@ -3420,6 +4458,39 @@ private struct HomePosterRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Portrait poster (correct 2:3 aspect, whole poster
+    /// uncropped inside PosterCard, standard 320x480) +
+    /// title beneath — forced on Home regardless of the
+    /// global poster-shape / show-title settings (item 8,
+    /// via PosterCard's round-9 overrides).
+    @ViewBuilder
+    private func portraitCard(_ meta: MetaPreview,
+                              rank: Int?) -> some View {
+        PosterCard(meta: meta, showsTitleBelow: true,
+                   shapeOverride: .portrait)
+            .overlay(alignment: .bottomLeading) {
+                if let rank {
+                    Text(rankLabel(rank))
+                        .font(WamdaTypography
+                            .displayFont(
+                                store.settings,
+                                size: 92,
+                                weight: .bold))
+                        .foregroundColor(.white)
+                        .shadow(
+                            color: .black.opacity(0.85),
+                            radius: 6, y: 3)
+                        .padding(.leading, 10)
+                        // Lift the rank over the title
+                        // block back onto the poster.
+                        .padding(.bottom, 20
+                            + PosterCard.titleBlockHeight(
+                                settings: store.settings,
+                                showsTitle: true))
+                        .allowsHitTesting(false)
+                }
+            }
+    }
     private var isRTL: Bool {
         store.settings.language.layoutDirection == .rightToLeft
     }
@@ -3437,6 +4508,166 @@ private struct HomePosterRow: View {
     }
 }
 
+/// أكمل المشاهدة wide card (round 9, item 8): 16:9
+/// backdrop (poster fallback), episode badge (S1 E1)
+/// top-leading, title + time remaining over a bottom
+/// gradient, progress bar along the bottom edge. Focus
+/// ring/scale come from WamdaScaleFocusButtonStyle at
+/// the call site, sized to this card.
+private struct ContinueWideCard: View {
+    @EnvironmentObject private var store: AppStore
+    let meta: MetaPreview
+    let progress: Double
+    let detail: HomeView.ContinueDetail?
+
+    private var width: CGFloat { 520 }
+    private var height: CGFloat { 292 }
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            PosterImage(
+                urlString: meta.background ?? meta.poster,
+                title: meta.name, kind: .backdrop,
+                fallbackURLString: meta.poster,
+                maxPixelSize: 1100)
+                .frame(width: width, height: height)
+            LinearGradient(
+                colors: [.clear,
+                         Color.black.opacity(0.55),
+                         Color.black.opacity(0.88)],
+                startPoint: .center, endPoint: .bottom)
+                .frame(width: width, height: height)
+                .allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 12) {
+                    if let episode = detail?.episodeLabel {
+                        Text(episode)
+                            .font(WamdaTypography.font(
+                                store.settings, size: 24,
+                                weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color.black
+                                        .opacity(0.62)))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(
+                                        Color.white
+                                            .opacity(0.35),
+                                        lineWidth: 1))
+                            .environment(\.layoutDirection,
+                                         .leftToRight)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 40))
+                        .foregroundColor(
+                            Color.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.5),
+                                radius: 6, y: 2)
+                }
+                Spacer(minLength: 0)
+                Text(meta.name)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: width - 48,
+                           alignment: .leading)
+                if let remaining = detail?.remainingLabel {
+                    Text(remaining)
+                        .font(WamdaTypography.font(
+                            store.settings, size: 24,
+                            weight: .semibold))
+                        .foregroundColor(
+                            Color.white.opacity(0.88))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 26)
+            .frame(width: width, height: height,
+                   alignment: .topLeading)
+            // Progress bar on the bottom edge, inset so the
+            // rounded corners never clip it.
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.28))
+                Capsule()
+                    .fill(Color.white)
+                    .frame(width: (width - 48)
+                        * min(max(progress, 0), 1))
+            }
+            .frame(width: width - 48, height: 9)
+            .padding(.leading, 24)
+            .padding(.bottom, 13)
+            .shadow(color: .black.opacity(0.6),
+                    radius: 4, y: 1)
+            .allowsHitTesting(false)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(
+            cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20,
+                             style: .continuous)
+                .stroke(Color.white.opacity(0.14),
+                        lineWidth: 1))
+        .shadow(color: .black.opacity(0.45),
+                radius: 16, y: 7)
+        .environment(\.layoutDirection,
+                     store.settings.language.layoutDirection)
+        .accessibilityLabel(meta.name)
+        // Long-press parity with PosterCard: remove from
+        // أكمل المشاهدة / قائمتي toggle.
+        .contextMenu {
+            if store.isInContinueWatching(
+                type: meta.type, metaID: meta.id) {
+                Button(role: .destructive) {
+                    store.hideFromContinueWatching(
+                        type: meta.type, metaID: meta.id)
+                } label: {
+                    Label(store.tr(
+                        "إزالة من أكمل المشاهدة",
+                        "Remove from Continue Watching"),
+                        systemImage: "eye.slash")
+                }
+            }
+            Button {
+                store.toggleMyList(MediaCollection.Item(
+                    metaID: meta.id, type: meta.type,
+                    name: meta.name, poster: meta.poster,
+                    year: meta.year?.value,
+                    rating: meta.imdbRating?.value,
+                    background: meta.background,
+                    overview: meta.description,
+                    genres: meta.genres,
+                    imdbID: meta.resolvedIMDbID))
+            } label: {
+                Label(
+                    store.isInMyList(metaID: meta.id)
+                        ? store.tr("إزالة من قائمتي",
+                                   "Remove from My List")
+                        : store.tr("أضف لقائمتي",
+                                   "Add to My List"),
+                    systemImage: store.isInMyList(
+                        metaID: meta.id)
+                        ? "bookmark.slash" : "bookmark")
+            }
+        }
+    }
+}
+
 /// Home scroll offset (content minY) for the chrome fade.
 private struct HomeScrollOffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -3446,122 +4677,152 @@ private struct HomeScrollOffsetKey: PreferenceKey {
     }
 }
 
-/// One streaming-platform tile (Home row 8): the platform's
-/// own series artwork slowly drifting (Ken Burns) under a
-/// moving shine and the platform name, so the row feels
-/// alive without sliding focusable tiles around. Fallback
-/// tiles (no platform data from the add-ons) keep the same
-/// animated treatment over a brand-tinted gradient.
-/// Snowy-glass focus border/glow like everywhere on Home.
+/// One streaming-platform tile (Home row 8), round 9
+/// design (item 11, Rakan's chosen model): a moving
+/// poster wall — two rows of the platform's real
+/// top-title posters sliding in opposite directions
+/// continuously behind the platform name, centered with
+/// a brand-color glow separating it from the wall, and
+/// bottom dimming. The wall is a duplicated-content
+/// offset loop (linear repeat-forever transform, no
+/// per-frame body work), clearly visible (~30pt/s) but
+/// smooth; it runs only while the tile is on screen
+/// (lazy row instantiation + onAppear/onDisappear) and
+/// never under Reduce Motion. Fallback tiles (no TMDB
+/// token / no data) keep the same centered name + glow
+/// over a brand gradient. Snowy-glass focus border/glow
+/// like everywhere on Home; the tile itself never moves,
+/// so focus geometry is untouched.
 private struct PlatformTile: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
     @Environment(\.accessibilityReduceMotion)
     private var reduceMotion
     let platform: HomeView.PlatformCollection
-    @State private var drifting = false
+    @State private var wallPhase = false
+    @State private var isOnScreen = false
 
-    private var artwork: MetaPreview? {
-        platform.series.first { $0.background != nil }
-            ?? platform.series.first
-            ?? platform.movies.first
+    private var tileWidth: CGFloat { 480 }
+    private var tileHeight: CGFloat { 270 }
+    /// Wall poster: 2:3 portrait, two rows fill the tile.
+    private var wallPosterWidth: CGFloat { 88 }
+    private var wallPosterHeight: CGFloat { 132 }
+    private var wallSpacing: CGFloat { 6 }
+    /// Posters per wall row; one set is wider than the
+    /// tile, duplicated once for the seamless loop.
+    private var wallCount: Int { 7 }
+    private var wallRowWidth: CGFloat {
+        CGFloat(wallCount)
+            * (wallPosterWidth + wallSpacing)
+    }
+
+    /// Real top-title posters for the wall, series first
+    /// then movies, de-duplicated by artwork.
+    private var wallPosters: [MetaPreview] {
+        var seen = Set<String>()
+        return (platform.series + platform.movies).filter {
+            guard let poster = $0.poster,
+                  !poster.isEmpty else { return false }
+            return seen.insert(poster).inserted
+        }
     }
 
     private var tint: Color {
         switch platform.id {
-        case "netflix": return Color(red: 0.72, green: 0.05,
-                                     blue: 0.08)
-        case "max": return Color(red: 0.10, green: 0.16,
+        case "netflix": return Color(red: 0.85, green: 0.04,
+                                     blue: 0.10)
+        case "hbo": return Color(red: 0.35, green: 0.13,
+                                 blue: 0.71)
+        case "apple": return Color(red: 0.55, green: 0.58,
+                                   blue: 0.65)
+        case "osn": return Color(red: 0.62, green: 0.10,
                                  blue: 0.72)
-        case "apple": return Color(red: 0.16, green: 0.16,
-                                   blue: 0.20)
-        case "disney": return Color(red: 0.05, green: 0.18,
-                                    blue: 0.55)
-        case "prime": return Color(red: 0.02, green: 0.42,
-                                   blue: 0.62)
-        case "shahid": return Color(red: 0.00, green: 0.48,
-                                    blue: 0.42)
-        case "osn": return Color(red: 0.42, green: 0.10,
-                                 blue: 0.62)
-        case "paramount": return Color(red: 0.02, green: 0.28,
-                                       blue: 0.72)
-        default: return Color(red: 0.22, green: 0.22,
-                              blue: 0.30)
+        case "prime": return Color(red: 0.00, green: 0.66,
+                                   blue: 0.88)
+        case "disney": return Color(red: 0.08, green: 0.30,
+                                    blue: 0.85)
+        case "paramount": return Color(red: 0.02, green: 0.38,
+                                       blue: 0.95)
+        case "shahid": return Color(red: 0.00, green: 0.72,
+                                    blue: 0.58)
+        case "hulu": return Color(red: 0.11, green: 0.85,
+                                  blue: 0.52)
+        case "peacock": return Color(red: 0.00, green: 0.55,
+                                     blue: 0.62)
+        case "starz": return Color(red: 0.85, green: 0.62,
+                                   blue: 0.15)
+        case "amc": return Color(red: 0.10, green: 0.62,
+                                 blue: 0.45)
+        case "showtime": return Color(red: 0.78, green: 0.05,
+                                      blue: 0.12)
+        default: return Color(red: 0.35, green: 0.35,
+                              blue: 0.45)
         }
     }
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            if let artwork {
-                PosterImage(
-                    urlString: artwork.background
-                        ?? artwork.poster,
-                    title: platform.name, kind: .backdrop,
-                    fallbackURLString: artwork.poster,
-                    maxPixelSize: 900)
-                    .frame(width: 440, height: 250)
-                    .scaleEffect(drifting && !reduceMotion
-                                 ? 1.14 : 1.02)
-                    .offset(x: drifting && !reduceMotion
-                            ? -14 : 14,
-                            y: drifting && !reduceMotion
-                            ? -6 : 6)
-            } else {
-                // Static gradient (gradient points do not
-                // animate); the shine sweep above it is the
-                // moving part on fallback tiles.
-                LinearGradient(
-                    colors: [tint,
-                             tint.opacity(0.35),
-                             Color.black.opacity(0.85)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing)
-                    .frame(width: 440, height: 250)
-            }
+        ZStack {
+            // Brand base (also the fallback tile's body).
             LinearGradient(
-                colors: [.clear,
-                         Color.black.opacity(0.82)],
-                startPoint: .center, endPoint: .bottom)
-                .frame(width: 440, height: 250)
-            // Moving shine sweep.
-            LinearGradient(
-                colors: [.clear,
-                         Color.white.opacity(0.16),
-                         .clear],
-                startPoint: .leading, endPoint: .trailing)
-                .frame(width: 220, height: 250)
-                .rotationEffect(.degrees(18))
-                .offset(x: drifting && !reduceMotion
-                        ? 330 : -330)
+                colors: [tint.opacity(0.85),
+                         tint.opacity(0.35),
+                         Color.black.opacity(0.92)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing)
+                .frame(width: tileWidth, height: tileHeight)
+            posterWall
+            // Overall dim so the wall reads as background,
+            // then bottom dimming under the subtitle.
+            Color.black.opacity(0.30)
+                .frame(width: tileWidth, height: tileHeight)
                 .allowsHitTesting(false)
-            VStack(alignment: .leading, spacing: 6) {
+            LinearGradient(
+                colors: [.clear,
+                         Color.black.opacity(0.85)],
+                startPoint: .center, endPoint: .bottom)
+                .frame(width: tileWidth, height: tileHeight)
+                .allowsHitTesting(false)
+            // Brand-color glow behind the centered name,
+            // separating it from the moving posters.
+            RadialGradient(
+                colors: [tint.opacity(0.80),
+                         tint.opacity(0.35),
+                         .clear],
+                center: .center,
+                startRadius: 8, endRadius: 250)
+                .frame(width: tileWidth, height: tileHeight)
+                .allowsHitTesting(false)
+            VStack(spacing: 6) {
+                Spacer(minLength: 0)
                 Text(platform.name)
                     .font(WamdaTypography.displayFont(
-                        store.settings, size: 44,
+                        store.settings, size: 52,
                         weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Text(platform.detected
-                     ? store.tr(
-                        "مسلسلات المنصة",
-                        "Series on this platform")
-                     : store.tr(
-                        "لا بيانات منصة من إضافاتك",
-                        "No platform data from your add-ons"))
+                    .minimumScaleFactor(0.55)
+                    .frame(maxWidth: tileWidth - 64)
+                    .shadow(color: tint.opacity(0.95),
+                            radius: 18, y: 0)
+                    .shadow(color: .black.opacity(0.65),
+                            radius: 8, y: 3)
+                Spacer(minLength: 0)
+                Text(subtitle)
                     .font(WamdaTypography.font(
-                        store.settings, size: 24,
+                        store.settings, size: 23,
                         weight: .semibold))
                     .foregroundColor(
-                        Color.white.opacity(0.85))
+                        Color.white.opacity(0.90))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: tileWidth - 56)
+                    .shadow(color: .black.opacity(0.7),
+                            radius: 5, y: 2)
+                    .padding(.bottom, 20)
             }
-            .padding(.leading, 28)
-            .padding(.trailing, 28)
-            .padding(.bottom, 24)
-            .frame(width: 440, alignment: .leading)
+            .frame(width: tileWidth, height: tileHeight)
         }
-        .frame(width: 440, height: 250)
+        .frame(width: tileWidth, height: tileHeight)
         .clipShape(RoundedRectangle(
             cornerRadius: 24, style: .continuous))
         .overlay(
@@ -3585,43 +4846,140 @@ private struct PlatformTile: View {
                 : Color.black.opacity(0.35),
                 radius: isFocused ? 20 : 12, y: 5)
         .animation(.easeOut(duration: 0.2), value: isFocused)
-        // Animate only the focused tile.
-        .onChange(of: isFocused) { _, focused in
-            if focused {
-                startDrift()
-            } else {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    drifting = false
-                }
-            }
+        .onAppear {
+            isOnScreen = true
+            startWall()
         }
         .onDisappear {
-            // Stop the repeat-forever drift when the tile
-            // leaves the hierarchy (row scrolled away / Home
-            // covered): off-screen tiles kept animating.
-            drifting = false
+            // Pause offscreen: lazy rows destroy far tiles,
+            // and a covered Home must not keep 13 walls
+            // animating behind a detail page.
+            isOnScreen = false
+            wallPhase = false
         }
         .onChange(of: reduceMotion) { _, reduced in
             if reduced {
-                drifting = false
-            } else if isFocused {
-                startDrift()
+                wallPhase = false
+            } else if isOnScreen {
+                startWall()
             }
+        }
+        // Posters arriving (TMDB load landing while the
+        // row is visible) restart the loop on real art.
+        .onChange(of: wallPosters.count) { _, _ in
+            if isOnScreen { startWall() }
         }
     }
 
-    private func startDrift() {
-        guard !reduceMotion, !drifting else { return }
-        withAnimation(.easeInOut(duration: 7)
-            .repeatForever(autoreverses: true)) {
-            drifting = true
+    private var subtitle: String {
+        if platform.detected {
+            return store.tr("مسلسلات وأفلام المنصة",
+                            "Series & movies")
+        }
+        return store.tr("لا بيانات منصة بعد",
+                        "No platform data yet")
+    }
+
+    /// Two poster rows sliding opposite ways. Each row
+    /// is its poster set duplicated once; the offset
+    /// loops over exactly one set width, so the jump
+    /// back is invisible (seamless).
+    @ViewBuilder
+    private var posterWall: some View {
+        let posters = wallPosters
+        if posters.count >= 4 {
+            // Leading-anchored: each row is wider than the
+            // tile and must overflow only to the trailing
+            // side, or the loop end would uncover an edge.
+            VStack(alignment: .leading,
+                   spacing: wallSpacing) {
+                wallRow(posters: rowPosters(posters,
+                                            offset: 0),
+                        reversed: false)
+                wallRow(posters: rowPosters(
+                            posters,
+                            offset: wallCount / 2),
+                        reversed: true)
+            }
+            .frame(width: tileWidth, height: tileHeight,
+                   alignment: .leading)
+            .clipped()
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// One row's poster set, wrapping around the pool so
+    /// both rows are always full when >= 4 posters exist.
+    private func rowPosters(
+        _ posters: [MetaPreview],
+        offset: Int) -> [MetaPreview] {
+        (0..<wallCount).map {
+            posters[(offset + $0) % posters.count]
+        }
+    }
+
+    private func wallRow(posters: [MetaPreview],
+                         reversed: Bool) -> some View {
+        HStack(spacing: wallSpacing) {
+            // Duplicated set: [A B C … A B C …]; offsetting
+            // by one set width lands on identical art.
+            ForEach(0..<2, id: \.self) { copy in
+                ForEach(Array(posters.enumerated()),
+                        id: \.offset) { offset, meta in
+                    PosterImage(
+                        urlString: meta.poster,
+                        title: meta.name,
+                        kind: .poster,
+                        fallbackURLString: meta.background,
+                        // Wall posters are small: never
+                        // download originals for them.
+                        qualityOverride: .normal,
+                        maxPixelSize: 320,
+                        contentMode: .fill)
+                        .frame(width: wallPosterWidth,
+                               height: wallPosterHeight)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 8,
+                            style: .continuous))
+                        .id("\(copy)|\(offset)|"
+                            + meta.typeScopedID)
+                }
+            }
+        }
+        .frame(width: wallRowWidth * 2,
+               height: wallPosterHeight,
+               alignment: .leading)
+        .offset(x: wallOffset(reversed: reversed))
+    }
+
+    private func wallOffset(reversed: Bool) -> CGFloat {
+        guard wallPhase, !reduceMotion else {
+            return reversed ? -wallRowWidth : 0
+        }
+        return reversed ? 0 : -wallRowWidth
+    }
+
+    private func startWall() {
+        guard !reduceMotion, wallPosters.count >= 4
+        else { return }
+        // Restart cleanly from phase 0, then loop:
+        // ~30pt/s — movement is clearly visible across a
+        // poster width in under 3 s, still smooth.
+        wallPhase = false
+        let duration = Double(wallRowWidth) / 30.0
+        DispatchQueue.main.async {
+            guard isOnScreen, !reduceMotion else { return }
+            withAnimation(.linear(duration: duration)
+                .repeatForever(autoreverses: false)) {
+                wallPhase = true
+            }
         }
     }
 }
 
 /// Pressing a platform tile: that platform's series as a
-/// poster grid (movies below, labelled, only when the
-/// add-ons returned them too). Fallback tiles get the
+/// poster grid (movies below, labelled), from TMDB
+/// and/or the add-ons. Fallback tiles get the
 /// honest explanation instead of invented titles. Posters
 /// open the normal detail page; Menu dismisses the sheet.
 private struct PlatformSeriesSheet: View {
@@ -3735,13 +5093,18 @@ private struct PlatformSeriesSheet: View {
     private var subtitle: String {
         if !platform.detected {
             return store.tr(
-                "إضافاتك الحالية لا تعرض كتالوجًا أو بيانات لهذه المنصة، فلا توجد مسلسلات مؤكدة لعرضها هنا. أضف إضافة بيانات تعرض كتالوجات المنصات (مثل Netflix) وستظهر مسلسلاتها هنا تلقائيًا.",
-                "Your current add-ons expose no catalog or metadata for this platform, so there are no confirmed series to show. Add a metadata add-on that declares platform catalogs (e.g. Netflix) and its series will appear here automatically.")
+                "لا توجد بيانات مؤكدة لهذه المنصة بعد. احفظ رمز TMDB في الإعدادات (قسم المزامنة/خدمات التقييم) وستظهر مسلسلات وأفلام المنصة الحقيقية هنا تلقائيًا، أو أضف إضافة بيانات تعرض كتالوجات المنصات.",
+                "No confirmed data for this platform yet. Save a TMDB token in Settings (Sync / Rating Services) and the platform's real series and movies will appear here automatically, or add a metadata add-on that declares platform catalogs.")
         }
         if platform.series.isEmpty {
             return store.tr(
-                "إضافاتك أعادت أفلامًا لهذه المنصة فقط، بدون مسلسلات.",
-                "Your add-ons returned movies for this platform only, no series.")
+                "أفلام هذه المنصة فقط، بدون مسلسلات مؤكدة.",
+                "Movies on this platform only, no confirmed series.")
+        }
+        if platform.fromTMDB {
+            return store.tr(
+                "مسلسلات وأفلام المنصة من TMDB",
+                "Series & movies on this platform, via TMDB")
         }
         return store.tr("مسلسلات المنصة من كتالوجات إضافاتك",
                         "Series from your add-ons' catalogs")
@@ -3761,4 +5124,23 @@ private struct PlatformSeriesSheet: View {
         }
         .focusSection()
     }
+}
+
+
+// MARK: - TMDB home cache (items 11 + 12)
+
+/// In-memory TMDB home results (6 h TTL checked by the
+/// loader): HomeView is recreated on section switches,
+/// and refetching 13 platforms + the banner pool on
+/// every return would hammer the user's token. Keyed by
+/// language + token fingerprint; nothing persists to
+/// disk and no token value is stored.
+private enum HomeTMDBCache {
+    @MainActor static var platforms:
+        [String: (at: Date,
+                  value: [String:
+                      HomeView.PlatformCollection])] = [:]
+    @MainActor static var hero:
+        [String: (at: Date, value: [MetaPreview])] = [:]
+    @MainActor static var logos: [String: String] = [:]
 }
