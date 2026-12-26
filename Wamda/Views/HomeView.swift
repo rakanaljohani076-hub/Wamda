@@ -2378,8 +2378,15 @@ struct HomeView: View {
             .accessibilityLabel(meta.name)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: HeroZone.height)
-        .clipped()
+        // Top-aligned so the taller artwork overflows
+        // only downward, into the first row.
+        .frame(height: HeroZone.height, alignment: .top)
+        // NO .clipped() here (2026-12-26): the artwork
+        // extends below the banner frame and fades out
+        // into the first poster row, so there is no black
+        // gap between banner and posters. Layout height
+        // and the focusable frame are unchanged; rows
+        // paint above the fade (zIndex 1 vs banner 0).
     }
 
     /// Banner artwork + readability gradients, clipped to
@@ -2390,6 +2397,11 @@ struct HomeView: View {
     private func heroArtwork(_ meta: MetaPreview) -> some View {
         let textSideIsRight = store.settings
             .language.layoutDirection == .rightToLeft
+        // Artwork runs past the banner's layout height and
+        // dissolves into the first poster row (2026-12-26):
+        // banner image -> gradual fade -> posters, with no
+        // black band in between.
+        let artworkHeight = HeroZone.height + 340
         return ZStack {
             PosterImage(urlString: meta.background,
                         title: meta.name, kind: .backdrop,
@@ -2398,7 +2410,7 @@ struct HomeView: View {
                         maxPixelSize: 1920,
                         imageAlignment: .top)
                 .frame(maxWidth: .infinity)
-                .frame(height: HeroZone.height)
+                .frame(height: artworkHeight)
                 .id(meta.typeScopedID)
                 .transition(.opacity)
             if previewItem?.typeScopedID
@@ -2408,7 +2420,7 @@ struct HomeView: View {
                 TrailerPreviewView(url: url,
                                    headers: trailer.requestHeaders)
                     .frame(maxWidth: .infinity)
-                    .frame(height: HeroZone.height)
+                    .frame(height: artworkHeight)
                     .transition(.opacity)
             }
             // Vertical readability gradient: light top dim
@@ -2422,18 +2434,20 @@ struct HomeView: View {
                     .init(color: Color.black.opacity(0.38),
                           location: 0),
                     .init(color: Color.black.opacity(0.08),
-                          location: 0.18),
+                          location: 0.14),
                     .init(color: Color.black.opacity(0.20),
-                          location: 0.45),
+                          location: 0.36),
                     .init(color: store.palette.background
-                            .opacity(0.62), location: 0.74),
+                            .opacity(0.42), location: 0.58),
                     .init(color: store.palette.background
-                            .opacity(0.94), location: 0.92),
+                            .opacity(0.70), location: 0.76),
+                    .init(color: store.palette.background
+                            .opacity(0.93), location: 0.90),
                     .init(color: store.palette.background,
                           location: 1),
                 ],
                 startPoint: .top, endPoint: .bottom)
-                .frame(height: HeroZone.height)
+                .frame(height: artworkHeight)
             // Text-side dimming: strongest behind the info
             // block (physical right in Arabic RTL, left in
             // LTR — computed physically, gradient points do
@@ -2452,10 +2466,10 @@ struct HomeView: View {
                     x: textSideIsRight ? 1 : 0, y: 0.5),
                 endPoint: UnitPoint(
                     x: textSideIsRight ? 0 : 1, y: 0.5))
-                .frame(height: HeroZone.height)
+                .frame(height: artworkHeight)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: HeroZone.height)
+        .frame(height: artworkHeight)
         .clipped()
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.8),

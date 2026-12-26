@@ -680,6 +680,13 @@ struct RootView: View {
                !showLaunchProfilePicker {
                 homeRevealOpacity = 1
             }
+            // Reveal watchdog (2026-12-26): Home starts at
+            // opacity 0 under the intro; if any launch path
+            // ever finishes the intro without the picker
+            // dismissing, Home must never stay invisible.
+            if splashDone, !showLaunchProfilePicker {
+                homeRevealOpacity = 1
+            }
             if !store.settings.splashEnabled,
                WamdaAuthGate.isSignedIn {
                 // Splash off must still complete the splash
@@ -691,6 +698,11 @@ struct RootView: View {
                 if !launchProfilePickerShown {
                     presentLaunchProfilePicker()
                 }
+            }
+        }
+        .onChange(of: splashDone) { _, done in
+            if done, !showLaunchProfilePicker {
+                homeRevealOpacity = 1
             }
         }
         .onChange(of: store.myListPulseCount) { _, _ in
@@ -1164,13 +1176,35 @@ struct RootView: View {
         .padding(.top, 30)
         .padding(.bottom, 46)
         .background(
+            // Top shadow: fades downward AND at both side
+            // edges (2026-12-26) — the plain vertical
+            // gradient ended abruptly left/right with a
+            // visible vertical edge inside the safe area.
+            // Full-bleed horizontally, masked so the shadow
+            // dissolves at the sides exactly like it does
+            // at the bottom.
             LinearGradient(
                 colors: [Color.black.opacity(0.55),
                          Color.black.opacity(0.25),
                          .clear],
                 startPoint: .top,
                 endPoint: .bottom)
-                .ignoresSafeArea(edges: .top))
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear,
+                                  location: 0),
+                            .init(color: .black,
+                                  location: 0.07),
+                            .init(color: .black,
+                                  location: 0.93),
+                            .init(color: .clear,
+                                  location: 1),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing))
+                .ignoresSafeArea(
+                    edges: [.top, .leading, .trailing]))
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .focusSection()
