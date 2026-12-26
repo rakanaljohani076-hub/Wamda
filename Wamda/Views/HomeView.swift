@@ -3,7 +3,9 @@ import AVFoundation
 
 /// Home screen: full-screen banner + أكمل المشاهدة (Continue
 /// Watching, under the banner, only when progress exists) +
-/// the curated poster rows in fixed order (2026-12-22):
+/// مسلسلات ترند في المنصات + ترند الأفلام (TMDB trending this
+/// week, only with the user's TMDB token; omitted when empty)
+/// + the curated poster rows in fixed order (2026-12-22):
 /// 1 أفضل اختياراتنا،
 /// 2 أفضل ١٠ مسلسلات، 3 أفضل ١٠ أفلام، 4 مسلسلات رائجة،
 /// 5 أفلام رائجة، 6 مسلسلات جديدة، 7 أفلام جديدة،
@@ -204,6 +206,14 @@ struct HomeView: View {
     /// (Arabic metadata) widening the banner pool far past
     /// the ~3 titles the catalogs alone rotated.
     @State private var tmdbHeroItems: [MetaPreview] = []
+    /// TMDB trending this week (2026-12-26): the two rows
+    /// directly under أكمل المشاهدة — مسلسلات ترند في
+    /// المنصات, then ترند الأفلام — in TMDB's own trending
+    /// order. Empty without a TMDB token / on kids profiles
+    /// / on fetch failure, and the rows are then omitted
+    /// entirely (no gap, no focus stop).
+    @State private var tmdbTrendingSeries: [MetaPreview] = []
+    @State private var tmdbTrendingMovies: [MetaPreview] = []
     /// Clearlogos fetched from TMDB images for banner
     /// titles whose add-on meta carries no `logo`, keyed by
     /// typeScopedID. Attempted ids are remembered so a
@@ -626,12 +636,43 @@ struct HomeView: View {
         }
     }
 
+    /// The two TMDB trending rows under أكمل المشاهدة
+    /// (2026-12-26), series then movies. A side with fewer
+    /// than a row's worth of titles (same minimum as the
+    /// curated rows) is omitted, never padded. Kids
+    /// profiles never see them: TMDB is skipped for kids
+    /// in loadTMDBHomeContent, and this gate also covers
+    /// the instant after a profile switch, before that
+    /// loader clears the arrays.
+    private var trendingRows: [DisplayRow] {
+        guard !store.activeProfile.isKidsProfile
+        else { return [] }
+        var rows: [DisplayRow] = []
+        if tmdbTrendingSeries.count >= 3 {
+            rows.append(DisplayRow(
+                id: "tmdb.trendingSeries",
+                title: store.tr("مسلسلات ترند في المنصات",
+                                "Trending Series"),
+                items: tmdbTrendingSeries))
+        }
+        if tmdbTrendingMovies.count >= 3 {
+            rows.append(DisplayRow(
+                id: "tmdb.trendingMovies",
+                title: store.tr("ترند الأفلام",
+                                "Trending Movies"),
+                items: tmdbTrendingMovies))
+        }
+        return rows
+    }
+
     /// Every poster row in render order: Continue Watching
-    /// first, then curated rows 1-7 (row 8 is platform
-    /// tiles). Focus targets, restore validation and the
-    /// chrome fade all speak this order.
+    /// first, then the TMDB trending rows, then curated
+    /// rows 1-7 (row 8 is platform tiles). Focus targets,
+    /// restore validation, banner sync (posterItem) and
+    /// the chrome fade all speak this order.
     private var posterRows: [DisplayRow] {
-        (continueRow.map { [$0] } ?? []) + displayRows
+        (continueRow.map { [$0] } ?? [])
+            + trendingRows + displayRows
     }
 
     private var platformCollections: [PlatformCollection] {
@@ -1658,6 +1699,7 @@ struct HomeView: View {
     private var homeRootContent: some View {
         // on every focus move, so nothing here may scan.
         let continueRow = self.continueRow
+        let trendingRows = self.trendingRows
         let displayRows = self.displayRows
         let platformCollections = self.platformCollections
         let hero = displayedHero
@@ -1677,6 +1719,7 @@ struct HomeView: View {
                                 .zIndex(0)
                         }
                         if displayRows.isEmpty
+                            && trendingRows.isEmpty
                             && continueRow == nil
                             && platformCollections.isEmpty {
                             // No rows yet (loading) or none at
@@ -1703,8 +1746,25 @@ struct HomeView: View {
                             .id(continueRow.id)
                             .zIndex(1)
                         }
+                        // مسلسلات ترند في المنصات then ترند
+                        // الأفلام (TMDB trending), directly
+                        // under أكمل المشاهدة — or directly
+                        // under the banner when nothing is in
+                        // progress. Same HomePosterRow/focus
+                        // as every row, so banner sync and
+                        // up/down navigation just work; an
+                        // empty side renders nothing at all.
+                        ForEach(trendingRows) { row in
+                            HomePosterRow(
+                                rowID: row.id,
+                                title: row.title,
+                                items: row.items,
+                                focus: $focus)
+                            .id(row.id)
+                            .zIndex(1)
+                        }
                         // Rows 1-7, fixed order, below أكمل
-                        // المشاهدة when present, at their
+                        // المشاهدة and the trending rows, at their
                         // natural layout positions under the
                         // banner — no negative padding and no
                         // artwork overflow (round 10).
@@ -1727,6 +1787,7 @@ struct HomeView: View {
                                 .zIndex(1)
                         }
                         if !displayRows.isEmpty
+                            || !trendingRows.isEmpty
                             || continueRow != nil
                             || !platformCollections.isEmpty {
                             // Below row 8, never between the
@@ -1737,6 +1798,7 @@ struct HomeView: View {
                             tonightButton
                         }
                         if let loadError, displayRows.isEmpty,
+                           trendingRows.isEmpty,
                            continueRow == nil,
                            platformCollections.isEmpty {
                             Text(loadError)
@@ -1754,6 +1816,7 @@ struct HomeView: View {
                                 .padding(.vertical, 60)
                         } else if catalogsLoadedOnce
                             && displayRows.isEmpty
+                            && trendingRows.isEmpty
                             && continueRow == nil
                             && platformCollections.isEmpty
                             && recommendations.isEmpty {
@@ -3132,6 +3195,7 @@ struct HomeView: View {
         catalogsLoadedOnce
             && !store.enabledAddons.isEmpty
             && displayRows.isEmpty
+            && trendingRows.isEmpty
             && continueRow == nil
             && platformCollections.isEmpty
             && recommendations.isEmpty
@@ -4063,9 +4127,13 @@ struct HomeView: View {
               let token = DiscoveryService.tmdbToken()
         else {
             if !tmdbPlatforms.isEmpty
-                || !tmdbHeroItems.isEmpty {
+                || !tmdbHeroItems.isEmpty
+                || !tmdbTrendingSeries.isEmpty
+                || !tmdbTrendingMovies.isEmpty {
                 tmdbPlatforms = [:]
                 tmdbHeroItems = []
+                tmdbTrendingSeries = []
+                tmdbTrendingMovies = []
                 refreshCuratedRows()
                 refreshHeroCandidates()
             }
@@ -4080,7 +4148,10 @@ struct HomeView: View {
         let cachedPlatforms =
             HomeTMDBCache.platforms[cacheKey]
         let cachedHero = HomeTMDBCache.hero[cacheKey]
-        if let cachedPlatforms, let cachedHero {
+        let cachedTrending =
+            HomeTMDBCache.trending[cacheKey]
+        if let cachedPlatforms, let cachedHero,
+           let cachedTrending {
             // Stale-while-revalidate: show the cache now,
             // refetch below only when it is older than 6 h.
             if tmdbPlatforms != cachedPlatforms.value {
@@ -4088,6 +4159,16 @@ struct HomeView: View {
             }
             if tmdbHeroItems != cachedHero.value {
                 tmdbHeroItems = cachedHero.value
+            }
+            if tmdbTrendingSeries
+                != cachedTrending.value.series {
+                tmdbTrendingSeries =
+                    cachedTrending.value.series
+            }
+            if tmdbTrendingMovies
+                != cachedTrending.value.movies {
+                tmdbTrendingMovies =
+                    cachedTrending.value.movies
             }
             refreshCuratedRows()
             refreshHeroCandidates()
@@ -4101,8 +4182,12 @@ struct HomeView: View {
         async let heroFetch = Self.fetchTMDBHeroItems(
             token: token, language: language,
             arabic: arabic)
+        async let trendingFetch = Self.fetchTMDBTrending(
+            token: token, language: language,
+            arabic: arabic)
         let platforms = await platformsFetch
         let heroItems = await heroFetch
+        let trending = await trendingFetch
         guard !Task.isCancelled else { return }
         if !platforms.isEmpty {
             tmdbPlatforms = platforms
@@ -4113,6 +4198,18 @@ struct HomeView: View {
             tmdbHeroItems = heroItems
             HomeTMDBCache.hero[cacheKey] =
                 (at: Date(), value: heroItems)
+        }
+        // Wholesale when either side arrived: a side that
+        // came back empty hides its row rather than keeping
+        // stale (possibly other-language) titles. Both
+        // empty = fetch failure, keep whatever is showing
+        // (stale-while-revalidate, like the hero pool).
+        if !trending.series.isEmpty
+            || !trending.movies.isEmpty {
+            tmdbTrendingSeries = trending.series
+            tmdbTrendingMovies = trending.movies
+            HomeTMDBCache.trending[cacheKey] =
+                (at: Date(), value: trending)
         }
         if !platforms.isEmpty || !heroItems.isEmpty {
             refreshCuratedRows()
@@ -4331,6 +4428,54 @@ struct HomeView: View {
         return results.compactMap {
             tmdbPreview($0, type: type, arabic: arabic)
         }
+    }
+
+    /// مسلسلات ترند في المنصات + ترند الأفلام: TMDB
+    /// trending this week, page 1 each, kept in TMDB's
+    /// own trending order (separate awaits, never a task
+    /// group whose completion order would scramble the
+    /// ranking). Poster required — these are poster rows;
+    /// no vote/animation filter, the rows are the real
+    /// trending list. People entries are dropped.
+    private static func fetchTMDBTrending(
+        token: String, language: String, arabic: Bool)
+        async -> (series: [MetaPreview],
+                  movies: [MetaPreview]) {
+        async let series = fetchTMDBTrendingSide(
+            path: "/trending/tv/week?page=1",
+            type: "series", token: token,
+            language: language, arabic: arabic)
+        async let movies = fetchTMDBTrendingSide(
+            path: "/trending/movie/week?page=1",
+            type: "movie", token: token,
+            language: language, arabic: arabic)
+        return (series: await series,
+                movies: await movies)
+    }
+
+    private static func fetchTMDBTrendingSide(
+        path: String, type: String, token: String,
+        language: String, arabic: Bool)
+        async -> [MetaPreview] {
+        guard let json = await DiscoveryService.tmdbGET(
+                path: path, token: token,
+                language: language),
+              let results = json["results"]
+                as? [[String: Any]] else { return [] }
+        let items = results.compactMap {
+            object -> MetaPreview? in
+            if let mediaType = object["media_type"]
+                as? String,
+               mediaType != "tv", mediaType != "movie" {
+                return nil
+            }
+            guard let preview = tmdbPreview(
+                    object, type: type, arabic: arabic),
+                  preview.poster != nil else { return nil }
+            return preview
+        }
+        return Array(items
+            .deduplicatedByTypeScopedID().prefix(30))
     }
 
     /// Banner pool wideners: trending this week (2 pages
@@ -5507,6 +5652,10 @@ private enum HomeTMDBCache {
                       HomeView.PlatformCollection])] = [:]
     @MainActor static var hero:
         [String: (at: Date, value: [MetaPreview])] = [:]
+    @MainActor static var trending:
+        [String: (at: Date,
+                  value: (series: [MetaPreview],
+                          movies: [MetaPreview]))] = [:]
     @MainActor static var logos: [String: String] = [:]
 }
 

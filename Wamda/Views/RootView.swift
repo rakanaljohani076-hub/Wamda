@@ -701,6 +701,13 @@ struct RootView: View {
     /// fades out. Home is never visible behind profiles.
     @State private var introGateDone = false
     @State private var splashOpacity: Double = 1
+    /// Set when a profile is chosen and Home reveals:
+    /// SplashView fades its fireplace audio out with
+    /// the Tommy layer instead of cutting on removal.
+    /// Dedicated state (not splashOpacity == 0) so the
+    /// signal fires once, at dismissal, not whenever
+    /// the animated opacity happens to land.
+    @State private var splashAudioFadeOut = false
     /// Fireplace player for the profiles screen when the
     /// splash is off (splash-on keeps its own player).
     @State private var pickerFirePlayer: AVAudioPlayer?
@@ -1083,7 +1090,8 @@ struct RootView: View {
                    || !WamdaAuthGate.isSignedIn
                    || introGateDone {
                 SplashView(
-                    soundEnabled: store.settings.splashSoundEnabled
+                    soundEnabled: store.settings.splashSoundEnabled,
+                    audioFadeOut: splashAudioFadeOut
                 ) {
                     introGateDone = true
                     idle.note()
@@ -1691,8 +1699,21 @@ struct RootView: View {
                     height: 1)
             }
             logoButton
-            ForEach(AppSection.allCases) { item in
-                pillButton(item)
+            // The seven words as ONE close group
+            // (2026-12-26): inner spacing 10 (was the
+            // outer row's 26, i.e. a 38pt glyph-to-glyph
+            // gap with the labels' 6pt side padding; now
+            // 22pt), so they read as a single grouped
+            // menu instead of scattering across the bar.
+            // The outer row keeps spacing 26, so the
+            // profile corner, clock reserve, logo and
+            // الرئيسية all stay exactly where they were;
+            // only مسلسلات … إعدادات pull in toward it.
+            // Order/focus stops are unchanged.
+            HStack(spacing: 10) {
+                ForEach(AppSection.allCases) { item in
+                    pillButton(item)
+                }
             }
             Spacer(minLength: 0)
             if store.settings.language.layoutDirection
@@ -1990,7 +2011,9 @@ struct RootView: View {
             player.volume = 0
             player.prepareToPlay()
             player.play()
-            player.setVolume(0.22, fadeDuration: 1.6)
+            // Same 2.4 s fade-in as SplashView's
+            // fireplace, same final volume/recording.
+            player.setVolume(0.22, fadeDuration: 2.4)
             pickerFirePlayer = player
         }
         // Focus lands after the slide settles; Home's
@@ -2251,10 +2274,13 @@ struct RootView: View {
             deadline: .now() + 1.3) {
             showLaunchProfilePicker = false
         }
-        // Cinematic fade-out of the Tommy layer (and its
-        // fireplace audio stops on removal), revealing
-        // Home only after a profile was chosen.
+        // Cinematic fade-out of the Tommy layer,
+        // revealing Home only after a profile was
+        // chosen. The fireplace audio fades out over
+        // the same reveal (audioFadeOut signal) instead
+        // of cutting when SplashView is removed.
         if !splashDone {
+            splashAudioFadeOut = true
             withAnimation(reveal) {
                 splashOpacity = 0
             }

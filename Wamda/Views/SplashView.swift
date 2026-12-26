@@ -116,6 +116,11 @@ enum WamdaAuthGate {
 /// Once signed in, later launches skip straight through.
 struct SplashView: View {
     let soundEnabled: Bool
+    /// Build 42: RootView sets this when the account is
+    /// chosen and Home reveals, so the fireplace fades
+    /// OUT with the Tommy layer instead of cutting off
+    /// when this view is removed.
+    var audioFadeOut: Bool = false
     let onFinished: () -> Void
 
     @EnvironmentObject private var store: AppStore
@@ -224,9 +229,28 @@ struct SplashView: View {
             if soundEnabled { startFireplace() }
         }
         .task { await runTimeline() }
+        .onChange(of: audioFadeOut) { _, fading in
+            guard fading, let player = firePlayer else {
+                return
+            }
+            // Fade OUT over the Home reveal crossfade;
+            // stop only after silence.
+            player.setVolume(0, fadeDuration: 1.25)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 1.3) {
+                player.stop()
+            }
+        }
         .onDisappear {
-            firePlayer?.stop()
+            // Safety net if removed without the fade
+            // signal: still gradual, never a hard cut.
+            let player = firePlayer
             firePlayer = nil
+            player?.setVolume(0, fadeDuration: 1.25)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 1.3) {
+                player?.stop()
+            }
         }
         .accessibilityLabel(store.tr("تسجيل الدخول",
                                      "Sign In"))
@@ -414,7 +438,9 @@ struct SplashView: View {
         player.volume = 0
         player.prepareToPlay()
         player.play()
-        player.setVolume(0.22, fadeDuration: 1.6)
+        // Fade IN with the cinematic background reveal
+        // (same final level, gradual entrance).
+        player.setVolume(0.22, fadeDuration: 2.4)
         firePlayer = player
     }
 
