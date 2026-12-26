@@ -5042,7 +5042,7 @@ struct SettingsSectionLabel: View {
                                         green: 196 / 255,
                                         blue: 106 / 255)
                                 : Color.white.opacity(0.10),
-                                lineWidth: isFocused ? 3 : 1)))
+                                lineWidth: isFocused ? 3 : 1))
         .shadow(color: isFocused ? Color.black.opacity(0.45) : .clear,
                 radius: 18, y: 4)
         .scaleEffect(isFocused ? 1.03 : 1.0)
