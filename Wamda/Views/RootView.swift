@@ -628,7 +628,9 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             for subview in view.subviews {
                 guard !subview.isHidden,
                       subview.alpha > 0.05 else { continue }
-                if subview.isFocusable,
+                // UIView has no `isFocusable`; focusability
+                // is `canBecomeFocused` (UIFocusEnvironment).
+                if subview.canBecomeFocused,
                    subview.bounds.width >= 8,
                    subview.bounds.height >= 8 {
                     result.append(subview)

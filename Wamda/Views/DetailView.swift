@@ -5174,14 +5174,20 @@ struct SnowyGlassFocusButtonStyle: ButtonStyle {
                 cornerRadius: cornerRadius, style: .continuous)
             let gold = Color(red: 233 / 255, green: 196 / 255,
                              blue: 106 / 255)
+            let washTint: Color = workTint?.opacity(0.38)
+                ?? Color.white.opacity(0.20)
+            let ringColor: Color = (isFocused && workTint == nil)
+                ? gold : Color.clear
+            let shadowColor: Color = isFocused
+                ? (workTint ?? gold).opacity(0.40) : Color.clear
+            let labelScale: CGFloat = configuration.isPressed
+                ? 0.98 : (isFocused ? min(scale, 1.06) : 1)
             configuration.label
                 .focusEffectDisabled()
                 .background {
                     if isFocused {
                         shape.fill(.ultraThinMaterial)
-                            .overlay(shape.fill(
-                                workTint?.opacity(0.38)
-                                    ?? Color.white.opacity(0.20)))
+                            .overlay(shape.fill(washTint))
                     }
                 }
                 .overlay(
@@ -5193,16 +5199,9 @@ struct SnowyGlassFocusButtonStyle: ButtonStyle {
                         // season chips included). Outside
                         // detail: unified warm-gold focus
                         // (Dexter poster edges), cursor only.
-                        isFocused && workTint == nil
-                            ? gold : Color.clear,
-                        lineWidth: 3))
-                .shadow(color: isFocused
-                            ? (workTint ?? gold).opacity(0.40)
-                            : .clear,
-                        radius: 18, y: 6)
-                .scaleEffect(configuration.isPressed
-                             ? 0.98
-                             : (isFocused ? min(scale, 1.06) : 1))
+                        ringColor, lineWidth: 3))
+                .shadow(color: shadowColor, radius: 18, y: 6)
+                .scaleEffect(labelScale)
                 .animation(.easeOut(duration: 0.18),
                            value: isFocused)
                 .animation(.easeOut(duration: 0.12),
@@ -5239,19 +5238,25 @@ struct DetailIconLabel: View {
     let isPrimary: Bool
     let isActive: Bool
 
+    private var foreground: Color {
+        isFocused ? (workOnTint ?? Color.black) : Color.white
+    }
+
+    private var fill: Color {
+        if isFocused { return workTint ?? Color.white }
+        if isActive {
+            return workTint?.opacity(0.38)
+                ?? Color.white.opacity(0.30)
+        }
+        return Color.white.opacity(0.14)
+    }
+
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: 36, weight: .semibold))
-            .foregroundColor(isFocused
-                             ? (workOnTint ?? .black) : .white)
+            .foregroundColor(foreground)
             .frame(width: 96, height: 96)
-            .background(
-                Circle().fill(isFocused
-                              ? (workTint ?? Color.white)
-                              : isActive
-                                  ? (workTint?.opacity(0.38)
-                                     ?? Color.white.opacity(0.30))
-                                  : Color.white.opacity(0.14)))
+            .background(Circle().fill(fill))
     }
 }
 
@@ -5265,6 +5270,11 @@ struct SimilarPillLabel: View {
     @Environment(\.detailWorkOnTint) private var workOnTint
     let title: String
 
+    private var fill: Color {
+        let base: Color = workTint ?? Color.white
+        return base.opacity(isFocused ? 1 : 0.82)
+    }
+
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: "line.3.horizontal")
@@ -5273,12 +5283,10 @@ struct SimilarPillLabel: View {
                 .font(.readex(size: 30, weight: .bold))
                 .lineLimit(1)
         }
-        .foregroundColor(workOnTint ?? .black)
+        .foregroundColor(workOnTint ?? Color.black)
         .padding(.horizontal, 36)
         .frame(height: 96)
-        .background(
-            Capsule().fill((workTint ?? Color.white)
-                .opacity(isFocused ? 1 : 0.82)))
+        .background(Capsule().fill(fill))
     }
 }
 
@@ -5292,19 +5300,24 @@ struct DetailPillLabel: View {
     let symbol: String
     let palette: ThemePalette
 
+    private var foreground: Color {
+        isFocused ? (workOnTint ?? Color.black) : Color.white
+    }
+
+    private var fill: Color {
+        isFocused ? (workTint ?? Color.white)
+            : Color.white.opacity(0.14)
+    }
+
     var body: some View {
         Label(title, systemImage: symbol)
             .font(.readex(size: 27, weight: .semibold))
-            .foregroundColor(isFocused
-                             ? (workOnTint ?? .black) : .white)
+            .foregroundColor(foreground)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 28)
             .frame(minWidth: 360, minHeight: 76)
-            .background(
-                Capsule().fill(isFocused
-                               ? (workTint ?? Color.white)
-                               : Color.white.opacity(0.14)))
+            .background(Capsule().fill(fill))
     }
 }
 
@@ -5320,24 +5333,30 @@ struct SeasonChipLabel: View {
     let isSelected: Bool
     let palette: ThemePalette
 
+    private var foreground: Color {
+        isSelected ? (workOnTint ?? Color.black) : Color.white
+    }
+
+    private var fill: Color {
+        if isSelected { return workTint ?? Color.white }
+        if isFocused {
+            return workTint?.opacity(0.45)
+                ?? Color.white.opacity(0.30)
+        }
+        return Color.white.opacity(0.14)
+    }
+
     var body: some View {
         Text(title)
             .font(.readex(size: 28, weight: .semibold))
-            .foregroundColor(isSelected
-                             ? (workOnTint ?? .black) : .white)
+            .foregroundColor(foreground)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
             .padding(.horizontal, 32)
             .padding(.vertical, 16)
             // Season/filter chips are never under 56 tall.
             .frame(minHeight: WamdaMetrics.chipMinHeight)
-            .background(
-                Capsule().fill(isSelected
-                               ? (workTint ?? Color.white)
-                               : isFocused
-                                   ? (workTint?.opacity(0.45)
-                                      ?? Color.white.opacity(0.30))
-                                   : Color.white.opacity(0.14)))
+            .background(Capsule().fill(fill))
     }
 }
 
