@@ -308,8 +308,13 @@ struct RootView: View {
     @FocusState private var launchProfileFocus: String?
     /// Accounts slide in from the right and settle
     /// (approved sample C), never pop in suddenly.
-    @State private var pickerSlideOffset: CGFloat = 1100
+    @State private var pickerSlideOffset: CGFloat = 1200
     @State private var pickerOpacity: Double = 1
+    /// Home stays uncomposited (opacity 0) under the
+    /// intro/picker so its banner/posters/preview never
+    /// compete with the accounts slide; revealed by the
+    /// same crossfade that dismisses the picker.
+    @State private var homeRevealOpacity: Double = 0
     /// Picker selection needed a PIN: land on Home once the
     /// PIN sheet resolves instead of stranding focus.
     @State private var pendingHomeFocusAfterPIN = false
@@ -541,6 +546,7 @@ struct RootView: View {
 
     private var rootWithOverlays: some View {
         navigationRoot
+        .opacity(homeRevealOpacity)
         // While the launch picker is up it is the ONLY focus
         // owner: the whole stack behind it is disabled (still
         // fully visible), so arrows can never wander into
@@ -654,8 +660,9 @@ struct RootView: View {
         }
         .overlay {
             if showLaunchProfilePicker {
+                // No insertion transition: it competed
+                // with the slide animation (lag).
                 launchProfilePicker
-                    .transition(.opacity)
             }
         }
     }
@@ -667,6 +674,10 @@ struct RootView: View {
             // launch, over Home. Guarded so a later re-appear
             // (cover dismissal) never re-presents or yanks
             // focus.
+            if launchProfilePickerShown,
+               !showLaunchProfilePicker {
+                homeRevealOpacity = 1
+            }
             if !store.settings.splashEnabled,
                WamdaAuthGate.isSignedIn {
                 // Splash off must still complete the splash
@@ -1382,10 +1393,14 @@ struct RootView: View {
             name: .wamdaResignHomeFocus, object: nil)
         // Full natural size, off-screen right, slides
         // in and settles centre — no fade, no pop/scale.
-        pickerSlideOffset = 1100
+        pickerSlideOffset = 1200
         pickerOpacity = 1
         showLaunchProfilePicker = true
-        DispatchQueue.main.async {
+        // Let the picker render once off-screen right
+        // (avatar decode/layout) BEFORE the slide, so
+        // first-frame cost never hitches the motion.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.08) {
             withAnimation(.timingCurve(
                 0.22, 0.61, 0.21, 1.0, duration: 1.2)) {
                 pickerSlideOffset = 0
@@ -1409,7 +1424,7 @@ struct RootView: View {
         }
         // Focus lands after the slide settles.
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 1.3) {
+            deadline: .now() + 1.45) {
             claimLaunchProfileFocus(attempt: 0)
         }
     }
@@ -1489,8 +1504,18 @@ struct RootView: View {
                         .fixedSize()
                         .padding(.horizontal, 38)
                         .padding(.vertical, 16)
-                        .frostedGlass(cornerRadius: 999,
-                                      opacity: 0.55)
+                        // Translucent fill, NOT material:
+                        // backdrop blur over the moving
+                        // video made the slide stutter.
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white
+                                    .opacity(0.14)))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Color.white
+                                    .opacity(0.35),
+                                        lineWidth: 1.5))
                 }
                 .buttonStyle(WamdaScaleFocusButtonStyle(
                     scale: 1.06, cornerRadius: 999))
@@ -1500,8 +1525,19 @@ struct RootView: View {
             .padding(.vertical, 56)
             .padding(.horizontal, 90)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Content keeps the app language direction,
+            // but the slide offset must be PHYSICAL:
+            // in the RTL environment +1200 rendered to
+            // the LEFT on device (accounts entered from
+            // the left). Forcing LTR around the offset
+            // makes +x always the physical right edge.
+            .environment(\.layoutDirection,
+                         store.settings.language
+                             .layoutDirection)
+            .compositingGroup()
             .offset(x: pickerSlideOffset)
             .opacity(pickerOpacity)
+            .environment(\.layoutDirection, .leftToRight)
         }
         .ignoresSafeArea()
         .onExitCommand { dismissLaunchProfilePicker() }
@@ -1620,6 +1656,7 @@ struct RootView: View {
         withAnimation(.easeInOut(duration: 0.9)) {
             pickerOpacity = 0
             pickerSlideOffset = -80
+            homeRevealOpacity = 1
         }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 0.95) {

@@ -166,6 +166,11 @@ struct SplashView: View {
                 Color.black
                 background(size: geo.size)
                     .opacity(backgroundOpacity)
+                    // Physical slide direction (RTL
+                    // environment flipped offsets on
+                    // device; sample C slides one way).
+                    .environment(\.layoutDirection,
+                                 .leftToRight)
                 Color.black.opacity(0.18 * pushIn)
                 RadialGradient(
                     colors: [.clear, .black.opacity(0.45)],
@@ -175,8 +180,15 @@ struct SplashView: View {
                     .opacity(pushIn)
                 if phase == .login {
                     loginCard
+                        .environment(
+                            \.layoutDirection,
+                            store.settings.language
+                                .layoutDirection)
+                        .compositingGroup()
                         .offset(x: loginOffset)
                         .opacity(loginOpacity)
+                        .environment(\.layoutDirection,
+                                     .leftToRight)
                 }
                 if phase == .background
                     || phase == .faceFocus {
@@ -827,6 +839,7 @@ struct IntroBackgroundView: View {
             .frame(width: geo.size.width,
                    height: geo.size.height)
             .clipped()
+            .environment(\.layoutDirection, .leftToRight)
         }
         .ignoresSafeArea()
     }
@@ -893,9 +906,16 @@ private final class IntroVideoUIView: UIView {
         looper = AVPlayerLooper(player: queuePlayer,
                                 templateItem: item)
         queuePlayer.isMuted = true
+        // Local file: don't stall-wait; a late first
+        // frame read as intro lag on device.
+        queuePlayer.automaticallyWaitsToMinimizeStalling
+            = false
+        backgroundColor = .black
+        isOpaque = true
         if let layer = layer as? AVPlayerLayer {
             layer.player = queuePlayer
             layer.videoGravity = .resizeAspectFill
+            layer.isOpaque = true
         }
         queuePlayer.play()
     }
