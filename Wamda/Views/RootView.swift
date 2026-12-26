@@ -616,7 +616,12 @@ struct RootView: View {
             MyListFlightOverlay()
         }
         .overlay {
-            if store.settings.splashEnabled, !splashDone {
+            // Mandatory login: the intro/login gate shows
+            // on every launch until signed in, even when
+            // the splash animation is off in settings.
+            if !splashDone,
+               store.settings.splashEnabled
+                   || !WamdaAuthGate.isSignedIn {
                 SplashView(
                     soundEnabled: store.settings.splashSoundEnabled
                 ) {
@@ -645,7 +650,8 @@ struct RootView: View {
             // launch, over Home. Guarded so a later re-appear
             // (cover dismissal) never re-presents or yanks
             // focus.
-            if !store.settings.splashEnabled {
+            if !store.settings.splashEnabled,
+               WamdaAuthGate.isSignedIn {
                 // Splash off must still complete the splash
                 // gate: splashDone stayed false forever, so
                 // screensaverAllowed never became true and
@@ -1492,7 +1498,7 @@ struct RootView: View {
                     }
                     .buttonStyle(
                         WamdaScaleFocusButtonStyle(
-                            scale: 1.08,
+                            scale: 1.13,
                             glassBorder: false))
                     .focused($launchProfileFocus,
                              equals: profile.id)
@@ -1510,7 +1516,7 @@ struct RootView: View {
                         settings: store.settings)
                 }
                 .buttonStyle(WamdaScaleFocusButtonStyle(
-                    scale: 1.08, glassBorder: false))
+                    scale: 1.13, glassBorder: false))
                 .focused($launchProfileFocus,
                          equals: "add-profile")
             }
@@ -1616,6 +1622,16 @@ private struct LaunchProfileChoiceLabel: View {
     let hasPIN: Bool
     let settings: CustomizationSettings
 
+    /// Approved account focus (prototype, exact): avatar
+    /// grows (button style scale 1.13), gold #e9c46a
+    /// border with double glow, name whitens and drops
+    /// 3px. No sliding ring or rectangle. Add-profile
+    /// keeps its dashed border, gold when focused.
+    private static let gold = Color(
+        red: 233 / 255, green: 196 / 255, blue: 106 / 255)
+    private static let cream = Color(
+        red: 243 / 255, green: 234 / 255, blue: 216 / 255)
+
     var body: some View {
         VStack(spacing: 18) {
             ZStack {
@@ -1623,39 +1639,48 @@ private struct LaunchProfileChoiceLabel: View {
                     ProfileAvatarView(avatar: avatar, size: 170)
                 } else {
                     Circle()
-                        .fill(.ultraThinMaterial.opacity(0.65))
+                        .fill(Color.white.opacity(0.05))
                         .frame(width: 170, height: 170)
                         .overlay(
                             Circle().stroke(
-                                Color.white.opacity(0.45),
-                                lineWidth: 2))
+                                isFocused
+                                    ? Self.gold
+                                    : Self.cream.opacity(0.35),
+                                style: StrokeStyle(
+                                    lineWidth: 3,
+                                    dash: [10, 8])))
                     Image(systemName: "plus")
                         .font(.system(size: 64, weight: .semibold))
                         .foregroundColor(.white)
                 }
             }
             .overlay(
-                Circle().stroke(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(
-                                isFocused ? 0.98
-                                    : (isActive ? 0.55 : 0)),
-                            store.palette.focusRingColor.opacity(
-                                isFocused ? 0.85
-                                    : (isActive ? 0.25 : 0))],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing),
-                    lineWidth: isFocused ? 5 : 3))
+                Group {
+                    if avatar != nil {
+                        Circle().stroke(
+                            isFocused
+                                ? Self.gold
+                                : Color.white.opacity(
+                                    isActive ? 0.55 : 0.14),
+                            lineWidth: 3)
+                    }
+                })
+            // Double glow: tight ring halo + wide soft glow.
             .shadow(color: isFocused
-                    ? store.palette.focusGlowColor : .clear,
-                    radius: 22, y: 6)
+                    ? Self.gold.opacity(0.35) : .clear,
+                    radius: 6)
+            .shadow(color: isFocused
+                    ? Self.gold.opacity(0.35) : .clear,
+                    radius: 44, y: 10)
             Text(name)
                 .font(WamdaTypography.font(
                     settings, size: 32, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundColor(isFocused
+                                 ? .white
+                                 : Self.cream.opacity(0.78))
                 .lineLimit(1)
                 .fixedSize()
+                .offset(y: isFocused ? 3 : 0)
             HStack(spacing: 10) {
                 if isKids {
                     Image(systemName: "figure.child")
@@ -1669,7 +1694,10 @@ private struct LaunchProfileChoiceLabel: View {
             .frame(height: 28)
         }
         .padding(20)
-        .animation(.easeOut(duration: 0.18), value: isFocused)
+        .animation(
+            .timingCurve(0.22, 0.61, 0.21, 1.0,
+                         duration: 0.32),
+            value: isFocused)
     }
 }
 

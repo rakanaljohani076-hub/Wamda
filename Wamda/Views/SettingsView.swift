@@ -2046,6 +2046,31 @@ struct SettingsView: View {
                      equals: "accounts.nuvioExplanation")
             .id("accounts.nuvioExplanation")
 
+            // MARK: Mandatory-login session (launch gate)
+            subheader("جلسة تسجيل الدخول",
+                      "Sign-In Session")
+            if WamdaAuthGate.isSignedIn {
+                note("مسجّل دخولك\(WamdaAuthGate.label.map { " بحساب \($0)" } ?? "") — الجلسة والإعدادات والإضافات والمزامنة محفوظة، فما تظهر صفحة الدخول كل مرة. رابط إضافات خارجي مثل AIOStreams ينضاف من قسم الإضافات.",
+                     "You are signed in\(WamdaAuthGate.label.map { " as \($0)" } ?? "") — session, settings, add-ons and sync are saved, so the login page does not repeat. Add an external add-ons link such as AIOStreams from the Add-ons section.")
+                Button(store.tr("تسجيل الخروج",
+                                "Sign Out")) {
+                    Task { @MainActor in
+                        _ = await StremioAccountService()
+                            .logout()
+                        WamdaAuthGate.signOut()
+                        statusMessage = store.tr(
+                            "تم تسجيل الخروج — بتظهر صفحة الدخول عند فتح التطبيق الجاي",
+                            "Signed out — the login page will appear on next launch")
+                    }
+                }
+                .focused($contentFocus,
+                         equals: "accounts.signOut")
+                .id("accounts.signOut")
+            } else {
+                note("ما سجّلت دخولك بعد — صفحة الدخول الإجبارية بتظهر عند فتح التطبيق الجاي (Stremio أو Nuvio أو إنشاء حساب).",
+                     "Not signed in yet — the mandatory login page appears on next launch (Stremio, Nuvio, or create an account).")
+            }
+
             // MARK: Debrid
             debridSection
         }

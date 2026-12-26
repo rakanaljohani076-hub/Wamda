@@ -3555,20 +3555,13 @@ struct PlayerView: View {
                               systemImage: chosenSubtitleURL == nil
                                   ? "checkmark.circle.fill" : "circle")
                     }
-                    ForEach(request.subtitles, id: \.url) { subtitle in
-                        Button {
-                            chooseSubtitleFile(subtitle)
-                        } label: {
-                            Label(subtitle.pickerLabel,
-                                  systemImage:
-                                    chosenSubtitleURL == subtitle.url
-                                        ? "checkmark.circle.fill"
-                                        : "captions.bubble")
-                        }
-                    }
+                    // Built-in/embedded sources FIRST,
+                    // then add-on subtitle files (approved
+                    // ordering, stable within each group).
                     if !embeddedSubtitleLabels.isEmpty {
-                        Section(store.tr("مسارات مدمجة",
-                                         "Embedded tracks")) {
+                        Section(store.tr(
+                            "مصادر مدمجة",
+                            "Built-in sources")) {
                             ForEach(embeddedSubtitleLabels,
                                     id: \.self) { label in
                                 Button {
@@ -3577,6 +3570,24 @@ struct PlayerView: View {
                                     Label(label,
                                           systemImage:
                                             activeSubtitleLabel == label
+                                                ? "checkmark.circle.fill"
+                                                : "captions.bubble")
+                                }
+                            }
+                        }
+                    }
+                    if !request.subtitles.isEmpty {
+                        Section(store.tr(
+                            "من الإضافات",
+                            "From add-ons")) {
+                            ForEach(request.subtitles,
+                                    id: \.url) { subtitle in
+                                Button {
+                                    chooseSubtitleFile(subtitle)
+                                } label: {
+                                    Label(subtitle.pickerLabel,
+                                          systemImage:
+                                            chosenSubtitleURL == subtitle.url
                                                 ? "checkmark.circle.fill"
                                                 : "captions.bubble")
                                 }
@@ -4969,6 +4980,10 @@ final class RemuxEngineHost {
 struct MenuTrackItem: Equatable {
     var id: Int
     var label: String
+    /// True for built-in/embedded tracks (from the stream
+    /// file itself); false for add-on subtitle files.
+    /// Subtitle menus list embedded sources first.
+    var isEmbedded: Bool = true
 }
 
 /// Below-bar menu row (source / ⇄ / subtitles / audio),
@@ -4995,6 +5010,8 @@ struct BelowBarMenuRow: View, Equatable {
     var subtitleOffLabel: String
     var sourceNoteLabel: String
     var subtitleFileLabel: String
+    var embeddedSectionLabel: String = ""
+    var addonSectionLabel: String = ""
     var focusedControl: FocusState<Int?>.Binding
     var onSelectAudio: (Int) -> Void
     var onSelectSubtitle: (Int?) -> Void
@@ -5063,6 +5080,14 @@ struct BelowBarMenuRow: View, Equatable {
         .accessibilityLabel(audioPillLabel)
     }
 
+    private var embeddedSubtitleItems: [MenuTrackItem] {
+        subtitleItems.filter(\.isEmbedded)
+    }
+
+    private var addonSubtitleItems: [MenuTrackItem] {
+        subtitleItems.filter { !$0.isEmbedded }
+    }
+
     private var subtitlesMenu: some View {
         Menu {
             Button {
@@ -5072,13 +5097,32 @@ struct BelowBarMenuRow: View, Equatable {
                       systemImage: activeSubtitleID == nil
                           ? "checkmark.circle.fill" : "circle")
             }
-            ForEach(subtitleItems, id: \.id) { item in
-                Button {
-                    onSelectSubtitle(item.id)
-                } label: {
-                    Label(item.label,
-                          systemImage: item.id == activeSubtitleID
-                              ? "checkmark.circle.fill" : "circle")
+            // Built-in/embedded sources FIRST, then
+            // add-on subtitle files (approved ordering).
+            if !embeddedSubtitleItems.isEmpty {
+                Section(embeddedSectionLabel) {
+                    ForEach(embeddedSubtitleItems, id: \.id) { item in
+                        Button {
+                            onSelectSubtitle(item.id)
+                        } label: {
+                            Label(item.label,
+                                  systemImage: item.id == activeSubtitleID
+                                      ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                }
+            }
+            if !addonSubtitleItems.isEmpty {
+                Section(addonSectionLabel) {
+                    ForEach(addonSubtitleItems, id: \.id) { item in
+                        Button {
+                            onSelectSubtitle(item.id)
+                        } label: {
+                            Label(item.label,
+                                  systemImage: item.id == activeSubtitleID
+                                      ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
                 }
             }
         } label: {
@@ -6772,13 +6816,25 @@ struct RemuxPlayerView: View {
                                       activeID: track.id,
                                       fallback: audioFallback))
             },
-            subtitleItems: subtitleTracks.map { track in
-                MenuTrackItem(
-                    id: track.id,
-                    label: trackLabel([track],
-                                      activeID: track.id,
-                                      fallback: subtitleFallback))
-            },
+            subtitleItems: {
+                // Embedded (built-in) tracks first, then
+                // add-on files, stable within each group.
+                // External add-on tracks are the ones whose
+                // name matches a requested subtitle file.
+                let externalNames = Set(
+                    request.subtitles.map(\.trackName))
+                let items = subtitleTracks.map { track in
+                    MenuTrackItem(
+                        id: track.id,
+                        label: trackLabel(
+                            [track], activeID: track.id,
+                            fallback: subtitleFallback),
+                        isEmbedded: !externalNames.contains(
+                            track.name ?? ""))
+                }
+                return items.filter(\.isEmbedded)
+                    + items.filter { !$0.isEmbedded }
+            }(),
             activeAudioID: activeAudioID,
             activeSubtitleID: activeSubtitleID,
             audioPillLabel: shortTrackLabel(
@@ -6808,6 +6864,10 @@ struct RemuxPlayerView: View {
             subtitleFileLabel: store.tr(
                 "ملف الترجمة وموازنتها",
                 "Subtitle file and balance"),
+            embeddedSectionLabel: store.tr(
+                "مصادر مدمجة", "Built-in sources"),
+            addonSectionLabel: store.tr(
+                "من الإضافات", "From add-ons"),
             focusedControl: $focusedControl,
             onSelectAudio: { trackID in
                 onMenuOpenChange(false)
