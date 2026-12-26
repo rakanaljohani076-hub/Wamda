@@ -135,6 +135,9 @@ struct SplashView: View {
 
     @State private var phase: Phase = .background
     @State private var pushIn: CGFloat = 0
+    @State private var slideProgress: CGFloat = 0
+    @State private var loginOffset: CGFloat = 560
+    @State private var loginOpacity: CGFloat = 0
     @State private var backgroundOpacity: CGFloat = 0
     @State private var exitOpacity: CGFloat = 1
     @State private var selectedOption: LoginOption?
@@ -172,8 +175,8 @@ struct SplashView: View {
                     .opacity(pushIn)
                 if phase == .login {
                     loginCard
-                        .transition(.opacity.combined(
-                            with: .move(edge: .trailing)))
+                        .offset(x: loginOffset)
+                        .opacity(loginOpacity)
                 }
                 if phase == .background
                     || phase == .faceFocus {
@@ -183,6 +186,10 @@ struct SplashView: View {
                                alignment: .bottomTrailing)
                         .padding(.trailing, 72)
                         .padding(.bottom, 56)
+                        // Physical bottom-RIGHT even in
+                        // RTL (trailing is left there).
+                        .environment(\.layoutDirection,
+                                     .leftToRight)
                         .transition(.opacity)
                 }
             }
@@ -217,13 +224,17 @@ struct SplashView: View {
 
     @ViewBuilder
     private func background(size: CGSize) -> some View {
-        // Strong, unmistakable push-in: scale 1.05 → 1.58
-        // while the frame travels toward the face (left
-        // third), blur growing around it. The login press
-        // replays the last part of this movement.
-        let scale = 1.05 + pushIn * 0.53
-        let shiftX = -size.width * 0.16 * pushIn
-        let shiftY = size.height * 0.05 * pushIn
+        // Approved sample C (انزلاق جانبي): the whole
+        // background slides slowly sideways across the
+        // 4.5 s intro; accounts/login then slide in
+        // from the right over it. Slight overscale so
+        // the slide never exposes an edge; no blur, so
+        // quality stays full.
+        let scale = 1.14 + pushIn * 0.04
+        let shiftX = size.width * 0.045
+            - size.width * 0.09 * slideProgress
+            - size.width * 0.02 * pushIn
+        let shiftY: CGFloat = 0
         Group {
             if let url = Bundle.main.url(
                 forResource: "tv-background-candle-smoke",
@@ -254,29 +265,39 @@ struct SplashView: View {
         // skips; it moves to login/accounts on its own
         // when that page opens.
         focus = "skip"
-        // Smooth cinematic fade-in from black (it used
-        // to open abruptly, like a photo).
-        withAnimation(film(1.3)) { backgroundOpacity = 1 }
-        try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 400 : 3400))
-        guard phase == .background else { return }
-        await playFaceFocus()
-        guard phase == .faceFocus else { return }
-        if WamdaAuthGate.isSignedIn {
-            finish()
-        } else {
-            withAnimation(film(0.6)) { phase = .login }
-            focus = LoginOption.stremio.rawValue
+        // Cinematic lead-in from black (Tommy must not
+        // appear abruptly like a photo) + slow sideways
+        // slide across the whole 4.5 s intro.
+        withAnimation(film(1.4)) { backgroundOpacity = 1 }
+        withAnimation(.timingCurve(0.25, 0.1, 0.25, 1.0,
+                                   duration: reduceMotion
+                                       ? 0.4 : 4.5)) {
+            slideProgress = 1
         }
-    }
-
-    private func playFaceFocus() async {
+        // Accounts/login start sliding in at 2.8 s and
+        // settle by 4.0 s, inside the 4.5 s total.
+        try? await Task.sleep(
+            for: .milliseconds(reduceMotion ? 400 : 2800))
+        guard phase == .background else { return }
         phase = .faceFocus
-        withAnimation(film(reduceMotion ? 0.3 : 1.9)) {
+        withAnimation(film(reduceMotion ? 0.3 : 1.2)) {
             pushIn = 1
         }
-        try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 300 : 1950))
+        if WamdaAuthGate.isSignedIn {
+            // Picker slides in over this same moving
+            // background (RootView), focus after settle.
+            finish()
+        } else {
+            phase = .login
+            withAnimation(film(reduceMotion ? 0.3 : 1.2)) {
+                loginOffset = 0
+                loginOpacity = 1
+            }
+            try? await Task.sleep(
+                for: .milliseconds(reduceMotion ? 300 : 1200))
+            guard phase == .login else { return }
+            focus = LoginOption.stremio.rawValue
+        }
     }
 
     private func skipIntroMotion() {
@@ -285,6 +306,7 @@ struct SplashView: View {
         withAnimation(film(0.35)) {
             backgroundOpacity = 1
             pushIn = 1
+            slideProgress = 1
         }
         phase = .faceFocus
         Task { @MainActor in
@@ -293,7 +315,11 @@ struct SplashView: View {
             if WamdaAuthGate.isSignedIn {
                 finish()
             } else {
-                withAnimation(film(0.5)) { phase = .login }
+                phase = .login
+                withAnimation(film(0.6)) {
+                    loginOffset = 0
+                    loginOpacity = 1
+                }
                 focus = LoginOption.stremio.rawValue
             }
         }
@@ -325,6 +351,10 @@ struct SplashView: View {
                     weight: .semibold))
         }
         .buttonStyle(.plain)
+        // Kill the system white focus blob he filmed;
+        // the label's own subtle gold border is the
+        // only focus treatment, like other buttons.
+        .focusEffectDisabled()
         .focused($focus, equals: "skip")
         .accessibilityLabel(store.tr("تخطي المقدمة",
                                      "Skip intro"))
@@ -449,11 +479,11 @@ struct SplashView: View {
         errorText = nil
         selectedOption = option
         formRevealed = false
-        withAnimation(film(0.25)) { pushIn = 0.72 }
+        withAnimation(film(0.25)) { pushIn = 0.85 }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(260))
             withAnimation(film(reduceMotion ? 0.3 : 0.95)) {
-                pushIn = 1.12
+                pushIn = 1.15
             }
             try? await Task.sleep(
                 for: .milliseconds(reduceMotion ? 320 : 980))
@@ -757,6 +787,7 @@ private struct IntroPrimaryLabel: View {
 /// behind «من يشاهد؟» when the splash itself is off,
 /// so profiles never sit over Home.
 struct IntroBackgroundView: View {
+    @State private var slide: CGFloat = 0
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -767,7 +798,16 @@ struct IntroBackgroundView: View {
                     IntroVideoView(url: url)
                         .frame(width: geo.size.width,
                                height: geo.size.height)
-                        .scaleEffect(1.05)
+                        .scaleEffect(1.14)
+                        .offset(x: geo.size.width * 0.045
+                                - geo.size.width * 0.09 * slide)
+                        .onAppear {
+                            withAnimation(.timingCurve(
+                                0.25, 0.1, 0.25, 1.0,
+                                duration: 4.5)) {
+                                slide = 1
+                            }
+                        }
                 }
                 // Very light darkening only — no blur,
                 // background quality stays full.
@@ -806,7 +846,10 @@ private struct SkipIntroLabel: View {
         .padding(.vertical, 15)
         .background(
             Capsule(style: .continuous)
-                .fill(.ultraThinMaterial.opacity(0.72)))
+                .fill(.ultraThinMaterial.opacity(0.55)))
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.black.opacity(0.28)))
         .overlay(
             Capsule(style: .continuous)
                 .stroke(
@@ -820,10 +863,10 @@ private struct SkipIntroLabel: View {
                         endPoint: .trailing),
                     lineWidth: isFocused ? 2.5 : 1.5))
         .shadow(color: isFocused
-                ? Self.gold.opacity(0.40)
-                : .black.opacity(0.35),
-                radius: isFocused ? 20 : 12, y: 4)
-        .scaleEffect(isFocused ? 1.06 : 1)
+                ? Self.gold.opacity(0.25)
+                : .black.opacity(0.30),
+                radius: isFocused ? 12 : 8, y: 3)
+        .scaleEffect(isFocused ? 1.03 : 1)
         .animation(.easeOut(duration: 0.22),
                    value: isFocused)
     }

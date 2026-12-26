@@ -306,6 +306,10 @@ struct RootView: View {
     @State private var showLaunchProfilePicker = false
     @State private var launchProfilePickerShown = false
     @FocusState private var launchProfileFocus: String?
+    /// Accounts slide in from the right and settle
+    /// (approved sample C), never pop in suddenly.
+    @State private var pickerSlideOffset: CGFloat = 560
+    @State private var pickerOpacity: Double = 0
     /// Picker selection needed a PIN: land on Home once the
     /// PIN sheet resolves instead of stranding focus.
     @State private var pendingHomeFocusAfterPIN = false
@@ -1126,7 +1130,7 @@ struct RootView: View {
         // artwork with only a subtle top gradient for
         // legibility. Order (RTL, physical right→left):
         // clock corner reserve, profile picture, ومضة
-        // logo (same size/font, unchanged, focusable),
+        // logo (same size/font, unchanged, decorative),
         // then الرئيسية … إعدادات. The cursor is a light,
         // smooth, thin gold underline that follows focus
         // ONLY (selected section is just bold white, so
@@ -1161,20 +1165,14 @@ struct RootView: View {
 
     /// ومضة logo in the nav row, between the profile
     /// picture and الرئيسية. Same size and font as
-    /// before, logo itself unchanged; focusable with
-    /// the poster-style warm glow. Pressing it goes Home.
+    /// before, logo itself unchanged. DECORATIVE ONLY
+    /// (2026-12-26): not focusable, so moving from
+    /// الرئيسية to the profile picture jumps directly
+    /// instead of landing on the logo in between.
     private var logoButton: some View {
-        Button {
-            CrashBreadcrumb.mark("press:logo")
-            DispatchQueue.main.async { section = .home }
-        } label: {
-            LogoNavLabel()
-        }
-        .buttonStyle(WamdaScaleFocusButtonStyle(
-            scale: 1.06, glassBorder: false))
-        .focused($chromeFocus, equals: "logo")
-        .accessibilityLabel(store.tr("ومضة — الرئيسية",
-                                     "Wamda — Home"))
+        LogoNavLabel()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder
@@ -1382,8 +1380,13 @@ struct RootView: View {
         chromeFocus = nil
         NotificationCenter.default.post(
             name: .wamdaResignHomeFocus, object: nil)
-        withAnimation(.easeInOut(duration: 0.35)) {
-            showLaunchProfilePicker = true
+        pickerSlideOffset = 560
+        pickerOpacity = 0
+        showLaunchProfilePicker = true
+        withAnimation(.timingCurve(0.22, 0.61, 0.21, 1.0,
+                                   duration: 1.2)) {
+            pickerSlideOffset = 0
+            pickerOpacity = 1
         }
         // Splash-off: fireplace audio still plays (and
         // loops) while idle on «من يشاهد؟».
@@ -1401,7 +1404,11 @@ struct RootView: View {
             player.setVolume(0.22, fadeDuration: 1.6)
             pickerFirePlayer = player
         }
-        claimLaunchProfileFocus(attempt: 0)
+        // Focus lands after the slide settles.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.95) {
+            claimLaunchProfileFocus(attempt: 0)
+        }
     }
 
     /// Assign picker focus, retrying while it has not stuck.
@@ -1490,6 +1497,8 @@ struct RootView: View {
             .padding(.vertical, 56)
             .padding(.horizontal, 90)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(x: pickerSlideOffset)
+            .opacity(pickerOpacity)
         }
         .ignoresSafeArea()
         .onExitCommand { dismissLaunchProfilePicker() }
@@ -1605,7 +1614,13 @@ struct RootView: View {
             deadline: .now() + 0.55) {
             fadingPlayer?.stop()
         }
-        withAnimation(.easeInOut(duration: 0.3)) {
+        withAnimation(.timingCurve(0.22, 0.61, 0.21, 1.0,
+                                   duration: 0.55)) {
+            pickerOpacity = 0
+            pickerSlideOffset = -160
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.55) {
             showLaunchProfilePicker = false
         }
         // Cinematic fade-out of the Tommy layer (and its
@@ -1629,13 +1644,13 @@ struct RootView: View {
     /// Dismissal lands on the Home banner (Home claims it
     /// now or as soon as one loads), never in the nav pill.
     private func focusHomeAfterLaunchPicker() {
-        guard !showLaunchProfilePicker else { return }
+        guard !showLaunchProfilePicker || pickerOpacity == 0 else { return }
         if section == .home {
             // After the picker fade + disabled-flip settle;
             // claiming during the transition was dropped
             // intermittently and focus was stranded.
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.35) {
+                deadline: .now() + 0.75) {
                 NotificationCenter.default.post(
                     name: .wamdaFocusHomeBanner, object: nil)
             }
@@ -1803,12 +1818,7 @@ struct LogoNavLabel: View {
 
     var body: some View {
         WamdaLogoView(size: 40)
-            .shadow(color: isFocused
-                    ? Self.gold.opacity(0.55) : .clear,
-                    radius: 18)
-            .shadow(color: isFocused
-                    ? Self.gold.opacity(0.30) : .clear,
-                    radius: 36)
+            .shadow(color: .black.opacity(0.45), radius: 10, y: 2)
             .animation(.easeOut(duration: 0.25),
                        value: isFocused)
     }

@@ -38,12 +38,27 @@ private enum SettingsMetrics {
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
+    /// Last section + row across Settings visits within
+    /// the launch (switching section destroys this view,
+    /// which used to restart Settings at the top — the
+    /// back-button complaint, 2026-12-26).
+    static var rememberedSection: SettingsSection?
+    static var rememberedRows:
+        [SettingsSection: String] = [:]
+
     /// First section rendered. RootView passes Add-ons when
     /// that was the requested/first-run target, so entry never
     /// renders Profiles first and then rebuilds into Add-ons
     /// one runloop later (entry-crash pattern).
     init(initialSection: SettingsSection = .profiles) {
-        _selectedSection = State(initialValue: initialSection)
+        // Restore where the user left Settings, unless a
+        // specific section was requested (Add-ons route).
+        let restored = initialSection == .addons
+            ? initialSection
+            : (Self.rememberedSection ?? initialSection)
+        _selectedSection = State(initialValue: restored)
+        _lastContentFocus = State(
+            initialValue: Self.rememberedRows)
     }
 
     @State private var newProfileName = ""
@@ -531,6 +546,14 @@ struct SettingsView: View {
         .sheet(item: $activePopup) { popup in
             popupView(popup)
         }
+        // Back inside a section returns to that section's
+        // sidebar row (the last place), not the top of
+        // Settings / Home. Back on the sidebar itself
+        // falls through to RootView's section exit.
+        .onExitCommand(perform: contentFocus != nil
+                       && activePopup == nil
+                       ? { claimSideFocus(selectedSection) }
+                       : nil)
         .onAppear {
             CrashBreadcrumb.mark(
                 "settings:appear stage=\(mountStage) section="
@@ -559,13 +582,21 @@ struct SettingsView: View {
                     // contention that exited the app on entry.
                     claimSideFocus(target)
                 } else if !didInitialSection {
-                    if store.addons.isEmpty {
+                    if Self.rememberedSection != nil,
+                       store.requestedSettingsSection == nil {
+                        // Returning to Settings: land back
+                        // on the remembered section/row.
+                        claimSideFocus(selectedSection)
+                        enterContent(selectedSection)
+                    } else if store.addons.isEmpty {
                         // First run: land on Add-ons, the one
                         // section that makes the app show
                         // content. Otherwise Profiles.
                         selectedSection = .addons
+                        claimSideFocus(selectedSection)
+                    } else {
+                        claimSideFocus(selectedSection)
                     }
-                    claimSideFocus(selectedSection)
                 }
                 // Later appearances (screensaver dismissed,
                 // auto-theme tick, returning from a sheet)
@@ -635,7 +666,8 @@ struct SettingsView: View {
                 claimContentFocus(target)
             }
         }
-        .onChange(of: selectedSection) { _, _ in
+        .onChange(of: selectedSection) { _, section in
+            Self.rememberedSection = section
             refreshRatingLinkedCache()
         }
         .onChange(of: ratingStatusTick) { _, _ in
@@ -648,6 +680,7 @@ struct SettingsView: View {
             let section = selectedSection
             DispatchQueue.main.async {
                 lastContentFocus[section] = focused
+                Self.rememberedRows[section] = focused
             }
         }
     }

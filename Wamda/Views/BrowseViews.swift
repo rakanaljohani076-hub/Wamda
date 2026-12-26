@@ -1,4 +1,7 @@
 import SwiftUI
+import Network
+import Darwin
+import CoreImage.CIFilterBuiltins
 
 // MARK: - Discover
 //
@@ -994,6 +997,8 @@ struct SearchView: View {
     /// microphone access, so dictation is the real
     /// in-app voice route).
     @State private var showVoiceSearch = false
+    @State private var showPhoneSearch = false
+    @StateObject private var phoneSearch = PhoneSearchServer()
     @State private var voiceQuery = ""
     /// Result filters: type (all/movies/series) + genre.
     /// Client-side over the live results, so they apply
@@ -1245,7 +1250,7 @@ struct SearchView: View {
     private var utilityKeyIDs: [String] {
         ["key-lang", "key-numbers", "key-space",
          "key-delete", "key-clear", "key-results",
-         "key-voice"]
+         "key-voice", "key-phone"]
     }
 
     private var currentKeyIDs: Set<String> {
@@ -1378,7 +1383,11 @@ struct SearchView: View {
     private func keyboardPanel(width: CGFloat) -> some View {
         VStack(spacing: 16) {
             queryField
-            voiceSearchButton
+            HStack(spacing: 12) {
+                voiceSearchButton
+                phoneSearchButton
+            }
+            .frame(height: 68)
             // LTR geometry inside the panel: key order and
             // left/right focus movement match what is drawn,
             // in both UI languages.
@@ -1435,7 +1444,6 @@ struct SearchView: View {
         }
         .buttonStyle(SearchGlassKeyStyle(cornerRadius: 20))
         .focused($focusedKeyID, equals: "key-voice")
-        .frame(height: 68)
         .sheet(isPresented: $showVoiceSearch) {
             VStack(spacing: 36) {
                 Image(systemName: "mic.fill")
@@ -1477,6 +1485,94 @@ struct SearchView: View {
                 // Live: dictated text searches as it lands.
                 query = newValue
             }
+        }
+    }
+
+    /// «اكتب من الجوال» — QR code; scanning opens a
+    /// page served by the app on the local network,
+    /// typing there updates the search live.
+    private var phoneSearchButton: some View {
+        Button {
+            showPhoneSearch = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "qrcode")
+                    .font(.system(size: 27, weight: .semibold))
+                Text(store.tr("اكتب من الجوال",
+                              "Type from Phone"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28,
+                        weight: .bold))
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 20))
+        .focused($focusedKeyID, equals: "key-phone")
+        .sheet(isPresented: $showPhoneSearch) {
+            VStack(spacing: 32) {
+                Text(store.tr(
+                    "امسح الرمز بجوالك واكتب منه",
+                    "Scan the code with your phone and type there"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 34,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                if let url = phoneSearch.url {
+                    if let qr = PhoneSearchServer
+                        .qrImage(for: url) {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 420, height: 420)
+                            .background(Color.white)
+                            .cornerRadius(24)
+                    }
+                    Text(url)
+                        .font(.system(size: 28,
+                                      design: .monospaced))
+                        .foregroundColor(.white.opacity(0.75))
+                    Text(store.tr(
+                        "لازم الجوال والتلفزيون على نفس الشبكة. النص يوصل هنا مباشرة وانت تكتب.",
+                        "Phone and TV must be on the same network. Text arrives here live as you type."))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 27))
+                        .foregroundColor(.white.opacity(0.65))
+                        .multilineTextAlignment(.center)
+                } else {
+                    ProgressView().tint(.white)
+                    Text(store.tr(
+                        "جارٍ تجهيز الرابط… إذا ما ظهر، تأكد من سماح الشبكة المحلية للتطبيق.",
+                        "Preparing the link… If it never appears, allow Local Network access for the app."))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 27))
+                        .foregroundColor(.white.opacity(0.65))
+                        .multilineTextAlignment(.center)
+                }
+                if !query.isEmpty {
+                    Text(query)
+                        .font(WamdaTypography.font(
+                            store.settings, size: 36,
+                            weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                }
+                Button(store.tr("إغلاق", "Close"),
+                       role: .cancel) {
+                    showPhoneSearch = false
+                }
+            }
+            .padding(80)
+            .frame(maxWidth: .infinity,
+                   maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
+            .onAppear {
+                phoneSearch.onText = { text in
+                    query = String(text.prefix(80))
+                }
+                phoneSearch.start()
+            }
+            .onDisappear { phoneSearch.stop() }
         }
     }
 
@@ -2841,5 +2937,154 @@ struct TonightView: View {
             DetailView(preview: meta)
         }
         }
+    }
+}
+
+// MARK: - Phone typing (QR) local server
+
+/// Tiny local-network HTTP server for QR phone typing:
+/// the phone opens the page, every keystroke POSTs the
+/// text back and it becomes the search query live.
+/// Runs only while the QR sheet is open. Needs
+/// NSLocalNetworkUsageDescription (Info.plist); tvOS
+/// asks the user for local-network permission once.
+@MainActor
+final class PhoneSearchServer: ObservableObject {
+    @Published var url: String?
+    var onText: ((String) -> Void)?
+    private var listener: NWListener?
+    private nonisolated let queue = DispatchQueue(
+        label: "wamda.phone-search")
+
+    func start() {
+        guard listener == nil else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let listener = try? NWListener(
+            using: params, on: .any) else { return }
+        self.listener = listener
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            guard case .ready = state,
+                  let port = listener.port else { return }
+            let ip = Self.localIPv4() ?? "apple-tv.local"
+            Task { @MainActor in
+                self?.url = "http://\(ip):\(port.rawValue)/"
+            }
+        }
+        listener.start(queue: queue)
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        url = nil
+    }
+
+    private nonisolated func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1,
+                     maximumLength: 65536) {
+            [weak self] data, _, _, _ in
+            guard let self, let data,
+                  let request = String(
+                    data: data, encoding: .utf8) else {
+                conn.cancel(); return
+            }
+            if request.hasPrefix("POST /q") {
+                if let range = request.range(of: "\r\n\r\n") {
+                    let body = String(
+                        request[range.upperBound...])
+                    let text = body
+                        .removingPercentEncoding ?? body
+                    Task { @MainActor in
+                        self.onText?(text)
+                    }
+                }
+                self.respond(conn, body: "ok",
+                             type: "text/plain")
+            } else {
+                self.respond(conn, body: Self.page,
+                             type: "text/html; charset=utf-8")
+            }
+        }
+    }
+
+    private nonisolated func respond(
+        _ conn: NWConnection, body: String, type: String) {
+        let bytes = Data(body.utf8)
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: \(type)\r\n"
+            + "Content-Length: \(bytes.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(bytes)
+        conn.send(content: payload,
+                  completion: .contentProcessed { _ in
+                      conn.cancel()
+                  })
+    }
+
+    private nonisolated static let page = """
+    <!doctype html><html lang="ar" dir="rtl"><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>ومضة — بحث</title>
+    <style>body{font-family:system-ui;background:#0b100e;color:#fff;
+    display:flex;flex-direction:column;gap:16px;padding:32px}
+    h1{font-size:28px}input{font-size:24px;padding:16px;border-radius:14px;
+    border:2px solid #e9c46a;background:#16201b;color:#fff;width:100%;
+    box-sizing:border-box}</style></head><body>
+    <h1>اكتب وبيوصل للتلفزيون مباشرة</h1>
+    <input id="q" autofocus placeholder="ابحث عن فيلم أو مسلسل…">
+    <script>let t;const q=document.getElementById('q');
+    q.addEventListener('input',()=>{clearTimeout(t);
+    t=setTimeout(()=>fetch('/q',{method:'POST',
+    body:encodeURIComponent(q.value)}),150)});</script>
+    </body></html>
+    """
+
+    private nonisolated static func localIPv4() -> String? {
+        var address: String?
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0,
+              let first = interfaces else { return nil }
+        defer { freeifaddrs(interfaces) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let iface = current.pointee
+            if iface.ifa_addr.pointee.sa_family
+                == UInt8(AF_INET),
+               let name = iface.ifa_name,
+               String(cString: name) == "en0" {
+                var host = [CChar](
+                    repeating: 0, count: Int(NI_MAXHOST))
+                getnameinfo(
+                    iface.ifa_addr,
+                    socklen_t(iface.ifa_addr.pointee.sa_len),
+                    &host, socklen_t(host.count),
+                    nil, 0, NI_NUMERICHOST)
+                address = String(cString: host)
+            }
+            ptr = iface.ifa_next
+        }
+        return address
+    }
+
+    static func qrImage(for text: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else {
+            return nil
+        }
+        let scaled = output.transformed(
+            by: CGAffineTransform(scaleX: 12, y: 12))
+        let context = CIContext()
+        guard let cg = context.createCGImage(
+            scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }
