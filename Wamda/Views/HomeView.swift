@@ -2693,7 +2693,7 @@ struct HomeView: View {
     private func heroInfo(_ meta: MetaPreview) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             heroTitle(meta)
-            Text(heroMetaLine(meta))
+            heroMetaLine(meta)
                 .font(WamdaTypography.font(
                     store.settings, size: heroTextSize(27),
                     weight: .semibold))
@@ -2905,14 +2905,22 @@ struct HomeView: View {
     /// plain join read right-to-left in pieces. Rating
     /// source is honest: TMDB for tmdb:-keyed titles
     /// (their vote is TMDB's), IMDb otherwise.
-    private func heroMetaLine(_ meta: MetaPreview) -> String {
+    private func heroMetaLine(_ meta: MetaPreview) -> Text {
         var parts: [String] = []
+        var ratingPart: Text?
         if let rating = meta.imdbRating {
             let source = meta.id.hasPrefix("tmdb:")
                 ? "TMDB" : "IMDb"
-            parts.append("★ "
-                + String(format: "%.1f", rating.value)
-                + " " + source)
+            // Build 42: gold star like the detail page's
+            // IMDb mark (IMDbStarRating.imdbYellow), same
+            // place in the banner meta line.
+            ratingPart = Text("\u{2068}")
+                + Text("★ ")
+                    .foregroundColor(
+                        IMDbStarRating.imdbYellow)
+                + Text(String(format: "%.1f",
+                              rating.value)
+                    + " " + source + "\u{2069}")
         }
         // Years: a range ("2011–2019") when the meta
         // carries one, else the single year.
@@ -2946,9 +2954,15 @@ struct HomeView: View {
                 separator: store.settings.language == .arabic
                     ? "، " : ", "))
         }
-        return parts
+        let rest = parts
             .map { "\u{2068}\($0)\u{2069}" }
             .joined(separator: "  •  ")
+        if let ratingPart {
+            return rest.isEmpty
+                ? ratingPart
+                : ratingPart + Text("  •  " + rest)
+        }
+        return Text(rest)
     }
 
     /// «متابعة المشاهدة» with the saved percent when this

@@ -364,10 +364,16 @@ private final class HoldDirectionGestureRecognizer:
 /// the key window for as long as RootView is alive.
 private struct HoldToScrollObserver: UIViewRepresentable {
     var enabled: Bool
+    /// Every remote press (arrows/select/menu/play-pause),
+    /// observed non-consumingly. RootView uses it to disarm
+    /// the double-press-to-exit window on any press that is
+    /// not Menu itself; nil for other mounts.
+    var onUserPress: ((UIPress.PressType) -> Void)?
 
     final class Coordinator: NSObject,
         UIGestureRecognizerDelegate {
         private var enabled: Bool
+        var onUserPress: ((UIPress.PressType) -> Void)?
         private var recognizer: HoldDirectionGestureRecognizer?
         private var detached = false
         private var heldDirection: UIPress.PressType?
@@ -400,6 +406,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
 
         func detach() {
             detached = true
+            onUserPress = nil
             stopRepeating()
             if let recognizer {
                 recognizer.view?
@@ -415,6 +422,10 @@ private struct HoldToScrollObserver: UIViewRepresentable {
         ) -> Bool { true }
 
         private func pressBegan(_ type: UIPress.PressType) {
+            // Reported even while repeating is disabled
+            // (playback/PIN/screensaver): the exit-arm
+            // disarm must not depend on hold-to-scroll.
+            onUserPress?(type)
             switch type {
             case .upArrow, .downArrow, .leftArrow, .rightArrow:
                 guard enabled else { return }
@@ -628,7 +639,9 @@ private struct HoldToScrollObserver: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(enabled: enabled)
+        let coordinator = Coordinator(enabled: enabled)
+        coordinator.onUserPress = onUserPress
+        return coordinator
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -644,6 +657,11 @@ private struct HoldToScrollObserver: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.setEnabled(enabled)
+        // Refresh every render: the closure captures the
+        // current exitArmed value, so it can guard against
+        // state writes (root invalidations) on presses
+        // while nothing is armed.
+        context.coordinator.onUserPress = onUserPress
         let coordinator = context.coordinator
         DispatchQueue.main.async {
             coordinator.attach(to: uiView)
@@ -667,6 +685,24 @@ struct RootView: View {
     /// section. Settings is never a back target.
     @State private var sectionHistory: [AppSection] = []
     @State private var suppressSectionHistory = false
+    /// Double-press-to-exit (2026-12-26): at the true root
+    /// (Home, nowhere back to go) the first Menu press only
+    /// arms this and shows the hint toast; while armed the
+    /// root onExitCommand handler is REMOVED (nil), so a
+    /// second Menu press inside the window falls through
+    /// to tvOS and exits, exactly as a single press did
+    /// before. Expiry, any other press, any focus move or
+    /// any section/surface change disarms (see disarmExit
+    /// call sites), so the next press starts over.
+    @State private var exitArmed = false
+    /// Bumped on every arm; keys the expiry/focus-watch
+    /// task so a stale timer can never disarm a later arm.
+    @State private var exitArmNonce = 0
+    /// Window-frame of the focused item when armed. The
+    /// watch task polls it: a swipe moves focus without a
+    /// press the observer can see, but it always moves
+    /// this frame.
+    @State private var exitArmedFocusFrame: CGRect = .zero
     /// مسلسلات/أفلام stay mounted once visited so back
     /// (and bar switches) restore scroll/focus state
     /// instead of rebuilding the section from scratch.
@@ -944,22 +980,25 @@ struct RootView: View {
             }
             // Menu/back at section level (settings/search/etc. are
             // sections, not pushed pages): return to the last
-            // top-nav page instead of exiting. At Home root
-            // there is no handler, so Menu keeps its system
-            // behaviour (exit). CRITICAL: while a detail/person
-            // page is pushed this handler must NOT exist —
-            // the root content stays in the hierarchy under
-            // the pushed page, so the same Menu press reached
-            // BOTH DetailView's pop and this handler, which
-            // flipped the section to الرئيسية underneath
-            // (back from a title opened in مسلسلات landed
-            // on Home, filmed 2026-12-26). With no root
-            // handler, the pushed page pops alone and the
-            // section/scroll/focus underneath are untouched.
-            .onExitCommand(perform: section == .home
-                           || !navPath.isEmpty
-                           || detailPageVisible
-                           ? nil : { handleSectionExit() })
+            // top-nav page instead of exiting. At the true
+            // root (Home, empty back history) the first press
+            // only arms double-press-to-exit and the handler
+            // then disappears, so the second press keeps its
+            // system behaviour (exit) — see rootExitCommand.
+            // CRITICAL: while a detail/person page is pushed
+            // this handler must NOT exist — the root content
+            // stays in the hierarchy under the pushed page, so
+            // the same Menu press reached BOTH DetailView's
+            // pop and this handler, which flipped the section
+            // to الرئيسية underneath (back from a title
+            // opened in مسلسلات landed on Home, filmed
+            // 2026-12-26). With no root handler, the pushed
+            // page pops alone and the section/scroll/focus
+            // underneath are untouched. Sheets/covers (PIN,
+            // profile switcher, player, «وش أشوف الليلة»)
+            // are presented outside this branch, so Menu
+            // there never reaches this handler either.
+            .onExitCommand(perform: rootExitCommand)
             .sheet(isPresented: $showProfileSwitcher) {
                 ProfileSwitcherView()
                     .environmentObject(store)
@@ -988,6 +1027,10 @@ struct RootView: View {
             }
         }
         .onChange(of: section) { oldSection, newSection in
+            // Any section change cancels a pending exit:
+            // the armed window belongs to the exact root
+            // state it was armed in.
+            disarmExit()
             CrashBreadcrumb.mark("section:" + newSection.rawValue)
             if newSection == .series || newSection == .movies {
                 visitedCatalogSections.insert(newSection)
@@ -1065,12 +1108,26 @@ struct RootView: View {
                     .allowsHitTesting(false)
             }
         }
+        // Double-press-to-exit hint: small glassy capsule,
+        // bottom-centre, only while armed. Hit-testing off
+        // and nothing focusable inside, so it can never
+        // steal focus or swallow the second Menu press.
+        .overlay(alignment: .bottom) {
+            if exitArmed {
+                exitHintToast
+                    .padding(.bottom, 64)
+                    .transition(.opacity.combined(
+                        with: .move(edge: .bottom)))
+            }
+        }
+        .animation(.easeOut(duration: 0.25), value: exitArmed)
         // DetailView announces itself from ANY entry route;
         // the count keeps the clock hidden while any stacked
         // title page remains on screen.
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaDetailPageAppeared)) { _ in
             detailPageCount += 1
+            disarmExit()
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaDetailPageDisappeared)) { _ in
@@ -1230,6 +1287,32 @@ struct RootView: View {
                 }
             }
         }
+        // Double-press-to-exit window: 2.5 s from the arm,
+        // matching the hint toast. Polls the focused
+        // item's frame so a swipe (focus move with no
+        // press for the observer to see) also disarms.
+        // Keyed by the arm nonce: re-arming cancels the
+        // previous window outright.
+        .task(id: exitArmNonce) {
+            guard exitArmed else { return }
+            let armedFrame = exitArmedFocusFrame
+            let deadline = Date().addingTimeInterval(2.5)
+            while Date() < deadline {
+                try? await Task.sleep(
+                    nanoseconds: 120_000_000)
+                if Task.isCancelled { return }
+                let frame = Self.currentFocusedFrame()
+                if abs(frame.minX - armedFrame.minX) > 3
+                    || abs(frame.minY - armedFrame.minY) > 3
+                    || abs(frame.width - armedFrame.width) > 3
+                    || abs(frame.height
+                           - armedFrame.height) > 3 {
+                    disarmExit()
+                    return
+                }
+            }
+            disarmExit()
+        }
         // Every interaction surface resets the idle timer:
         // section switches, push/pop, playback start/stop,
         // sheets, guest mode, returning to the app.
@@ -1245,15 +1328,24 @@ struct RootView: View {
         }
         .onChange(of: navPath.count) { _, _ in
             idle.note()
+            disarmExit()
         }
         .onChange(of: store.isPlaybackActive) { _, active in
             if active {
                 screensaverActive = false
             }
             idle.note()
+            disarmExit()
+        }
+        .onChange(of: screensaverActive) { _, _ in
+            disarmExit()
+        }
+        .onChange(of: showLaunchProfilePicker) { _, _ in
+            disarmExit()
         }
         .onChange(of: showProfileSwitcher) { _, shown in
             idle.note()
+            disarmExit()
             if !shown, navPath.isEmpty, section != .settings {
                 // Sheet dismissal returns focus to the profile
                 // button that opened it (guest-mode exit focus,
@@ -1268,6 +1360,7 @@ struct RootView: View {
         }
         .onChange(of: store.pinChallenge?.id) { _, challengeID in
             idle.note()
+            disarmExit()
             if challengeID == nil, pendingHomeFocusAfterPIN {
                 pendingHomeFocusAfterPIN = false
                 focusHomeAfterLaunchPicker()
@@ -1309,9 +1402,25 @@ struct RootView: View {
                             || introGateDone)
                     && !store.isPlaybackActive
                     && store.pinChallenge == nil
-                    && !screensaverActive))
+                    && !screensaverActive,
+                // Any press that is not Menu itself cancels
+                // a pending exit (arrows move focus, select
+                // opens something, play/pause acts). The
+                // captured exitArmed guard keeps this from
+                // writing state — and invalidating the whole
+                // root — on every press while unarmed; the
+                // closure is refreshed on each render.
+                onUserPress: { type in
+                    guard type != .menu, exitArmed else {
+                        return
+                    }
+                    disarmExit()
+                }))
         .onChange(of: chromeFocus) { _, newValue in
             idle.note()
+            // Focus entered/left/moved within the chrome:
+            // not the state the exit was armed in.
+            disarmExit()
             // Stale-claim guard: chrome focus must never be
             // non-nil while Settings (sidebar owns focus) or
             // the launch picker is up, however it got set.
@@ -1339,6 +1448,7 @@ struct RootView: View {
             // the same hosting view across SwiftUI moves, so
             // polling it let the screensaver fire mid-use).
             idle.note()
+            disarmExit()
             if chromeFocus != nil {
                 chromeFocus = nil
             }
@@ -1346,6 +1456,10 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 idle.note()
+            } else {
+                // Backgrounded mid-window: returning must
+                // never find a live armed exit waiting.
+                disarmExit()
             }
         }
         .onChange(of: store.settings.screensaverMinutes) {
@@ -1399,6 +1513,131 @@ struct RootView: View {
             && store.externalPlaybackMessage == nil
             && section != .settings
             && section != .search
+    }
+
+    /// A back target exists in the section history: some
+    /// earlier top-nav page that is neither the current
+    /// section nor Settings (never a back target). At
+    /// Home this is what separates "back goes to the last
+    /// page" from the true root, where Menu means exit.
+    private var hasSectionBackTarget: Bool {
+        sectionHistory.contains {
+            $0 != section && $0 != .settings
+        }
+    }
+
+    /// Nothing modal/intro/playback owns the screen, so a
+    /// Menu press at Home is really aimed at Home itself.
+    /// splashDone is the strict gate: it only turns true
+    /// after intro + login + accounts picker have fully
+    /// finished (or immediately, splash-off signed-in),
+    /// so the arm handler can never sit under the login
+    /// gate or the picker.
+    private var rootSurfaceClear: Bool {
+        splashDone
+            && !showLaunchProfilePicker
+            && !showProfileSwitcher
+            && store.pinChallenge == nil
+            && !store.isPlaybackActive
+            && !screensaverActive
+            && crashReport == nil
+    }
+
+    /// The root Menu/back handler, or nil to let tvOS
+    /// handle the press (pop is owned by the pushed page;
+    /// exit is owned by the system). Order matters:
+    /// 1. Pushed detail/person page: NO handler (the
+    ///    filmed double-handling bug; see the modifier).
+    /// 2. Another section: back to the last top-nav page,
+    ///    exactly as before — modal/playback states keep
+    ///    their previous behaviour untouched here.
+    /// 3. Home with a back target (he reached Home via
+    ///    the pill from another section): back unwinds
+    ///    to that page first; exit is only for when
+    ///    there is nowhere back to go.
+    /// 4. True root, not yet armed: consume the press
+    ///    and arm. While armed this returns nil, so the
+    ///    second press exits through the system — the
+    ///    same nil-handler path a single Home press took
+    ///    before this feature, now reached one press
+    ///    later. The toast appearing proves the re-render
+    ///    (and handler removal) already happened before
+    ///    a human second press can land.
+    private var rootExitCommand: (() -> Void)? {
+        if !navPath.isEmpty || detailPageVisible {
+            return nil
+        }
+        if section != .home {
+            return { handleSectionExit() }
+        }
+        guard rootSurfaceClear else { return nil }
+        if hasSectionBackTarget {
+            return { handleSectionExit() }
+        }
+        if exitArmed {
+            return nil
+        }
+        return { armExit() }
+    }
+
+    /// First Menu press at the true root: show the hint
+    /// and open the 2.5 s window (the nonce-keyed task
+    /// in rootWithLifecycle expires it and watches for
+    /// swipe focus moves).
+    private func armExit() {
+        exitArmedFocusFrame = Self.currentFocusedFrame()
+        exitArmNonce += 1
+        withAnimation(.easeOut(duration: 0.25)) {
+            exitArmed = true
+        }
+        idle.note()
+    }
+
+    /// Cancel a pending exit. Guarded so the many call
+    /// sites (every focus/section/surface change) never
+    /// write state — and invalidate the root — while
+    /// nothing is armed.
+    private func disarmExit() {
+        guard exitArmed else { return }
+        withAnimation(.easeIn(duration: 0.2)) {
+            exitArmed = false
+        }
+    }
+
+    /// «اضغط رجوع مرة ثانية للخروج» — glassy capsule in
+    /// the clock's style (ultra-thin material, gold→white
+    /// «شاهد الآن» border). Never focusable, never
+    /// hit-tested: it must not steal focus or the press.
+    private var exitHintToast: some View {
+        Text(store.tr("اضغط رجوع مرة ثانية للخروج",
+                      "Press Back again to exit"))
+            .font(WamdaTypography.font(
+                store.settings, size: 28))
+            .foregroundColor(.white)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 32)
+            .padding(.vertical, 16)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial.opacity(0.72)))
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 233 / 255,
+                                      green: 196 / 255,
+                                      blue: 106 / 255)
+                                    .opacity(0.85),
+                                Color.white.opacity(0.75)],
+                            startPoint: .leading,
+                            endPoint: .trailing),
+                        lineWidth: 1.5))
+            .shadow(color: .black.opacity(0.35),
+                    radius: 14, y: 4)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     /// Menu/back at section level: return to the LAST
@@ -1455,6 +1694,20 @@ struct RootView: View {
         guard let window else { return nil }
         return UIFocusSystem.focusSystem(for: window)?
             .focusedItem as? UIView
+    }
+
+    /// Window-frame of the focused item (.zero when focus
+    /// is dropped). Frame, not identity: SwiftUI focus
+    /// moves usually keep the same hosting UIView, but
+    /// the focused item's frame always moves with them.
+    /// Used by the double-press-to-exit watch.
+    @MainActor
+    private static func currentFocusedFrame() -> CGRect {
+        guard let focused = currentFocusedItem(),
+              let window = focused.window else {
+            return .zero
+        }
+        return focused.convert(focused.bounds, to: window)
     }
 
     // MARK: Clock placement (clear of profile/sidebar, item 7)
