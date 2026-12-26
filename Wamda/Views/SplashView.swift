@@ -948,7 +948,13 @@ private final class IntroVideoUIView: UIView {
             layer.backgroundColor =
                 UIColor.black.cgColor
         }
-        queuePlayer.preroll(atRate: 1) { _ in }
+        // Do NOT preroll here: preroll(atRate:) throws
+        // an NSException when the player is not yet
+        // readyToPlay (Apple docs), and in init the
+        // status is always .unknown — that crashed the
+        // app instantly at launch in rounds 4/5
+        // (2026-12-26). play() alone starts playback
+        // as soon as the local file is ready.
         queuePlayer.play()
     }
 
