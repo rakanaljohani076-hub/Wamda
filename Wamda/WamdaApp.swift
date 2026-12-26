@@ -12,6 +12,9 @@ struct WamdaApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                // First frame is pure black; the intro
+                // fades Tommy in cinematically from it.
+                .background(Color.black.ignoresSafeArea())
                 // App-wide focus treatment (2026-12-22): no
                 // system focus effect anywhere, and every
                 // Button/NavigationLink without a closer style

@@ -308,8 +308,8 @@ struct RootView: View {
     @FocusState private var launchProfileFocus: String?
     /// Accounts slide in from the right and settle
     /// (approved sample C), never pop in suddenly.
-    @State private var pickerSlideOffset: CGFloat = 560
-    @State private var pickerOpacity: Double = 0
+    @State private var pickerSlideOffset: CGFloat = 1100
+    @State private var pickerOpacity: Double = 1
     /// Picker selection needed a PIN: land on Home once the
     /// PIN sheet resolves instead of stranding focus.
     @State private var pendingHomeFocusAfterPIN = false
@@ -1380,13 +1380,16 @@ struct RootView: View {
         chromeFocus = nil
         NotificationCenter.default.post(
             name: .wamdaResignHomeFocus, object: nil)
-        pickerSlideOffset = 560
-        pickerOpacity = 0
+        // Full natural size, off-screen right, slides
+        // in and settles centre — no fade, no pop/scale.
+        pickerSlideOffset = 1100
+        pickerOpacity = 1
         showLaunchProfilePicker = true
-        withAnimation(.timingCurve(0.22, 0.61, 0.21, 1.0,
-                                   duration: 1.2)) {
-            pickerSlideOffset = 0
-            pickerOpacity = 1
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(
+                0.22, 0.61, 0.21, 1.0, duration: 1.2)) {
+                pickerSlideOffset = 0
+            }
         }
         // Splash-off: fireplace audio still plays (and
         // loops) while idle on «من يشاهد؟».
@@ -1406,7 +1409,7 @@ struct RootView: View {
         }
         // Focus lands after the slide settles.
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.95) {
+            deadline: .now() + 1.3) {
             claimLaunchProfileFocus(attempt: 0)
         }
     }
@@ -1614,24 +1617,23 @@ struct RootView: View {
             deadline: .now() + 0.55) {
             fadingPlayer?.stop()
         }
-        withAnimation(.timingCurve(0.22, 0.61, 0.21, 1.0,
-                                   duration: 0.55)) {
+        withAnimation(.easeInOut(duration: 0.9)) {
             pickerOpacity = 0
-            pickerSlideOffset = -160
+            pickerSlideOffset = -80
         }
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.55) {
+            deadline: .now() + 0.95) {
             showLaunchProfilePicker = false
         }
         // Cinematic fade-out of the Tommy layer (and its
         // fireplace audio stops on removal), revealing
         // Home only after a profile was chosen.
         if !splashDone {
-            withAnimation(.easeInOut(duration: 0.55)) {
+            withAnimation(.easeInOut(duration: 0.9)) {
                 splashOpacity = 0
             }
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.6) {
+                deadline: .now() + 0.95) {
                 splashDone = true
             }
         }
@@ -1650,7 +1652,7 @@ struct RootView: View {
             // claiming during the transition was dropped
             // intermittently and focus was stranded.
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.75) {
+                deadline: .now() + 1.0) {
                 NotificationCenter.default.post(
                     name: .wamdaFocusHomeBanner, object: nil)
             }

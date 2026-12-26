@@ -3046,31 +3046,53 @@ final class PhoneSearchServer: ObservableObject {
     </body></html>
     """
 
+    /// Real LAN IPv4 of the TV: scan EVERY interface
+    /// (en0 Wi-Fi, en1/en2/ethernet…), prefer a private
+    /// address on a named LAN interface. The old en0-only
+    /// lookup failed on ethernet and fell back to
+    /// apple-tv.local, which phones could not open.
     private nonisolated static func localIPv4() -> String? {
-        var address: String?
         var interfaces: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&interfaces) == 0,
               let first = interfaces else { return nil }
         defer { freeifaddrs(interfaces) }
+        var candidates: [(score: Int, address: String)] = []
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
             let iface = current.pointee
-            if iface.ifa_addr.pointee.sa_family
-                == UInt8(AF_INET),
-               let name = iface.ifa_name,
-               String(cString: name) == "en0" {
-                var host = [CChar](
-                    repeating: 0, count: Int(NI_MAXHOST))
-                getnameinfo(
-                    iface.ifa_addr,
-                    socklen_t(iface.ifa_addr.pointee.sa_len),
-                    &host, socklen_t(host.count),
-                    nil, 0, NI_NUMERICHOST)
-                address = String(cString: host)
+            guard let addr = iface.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET),
+                  iface.ifa_flags & UInt32(IFF_UP) != 0,
+                  iface.ifa_flags & UInt32(IFF_LOOPBACK) == 0
+            else { continue }
+            var host = [CChar](
+                repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &host, socklen_t(host.count),
+                nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let address = String(cString: host)
+            // Skip link-local / unspecified.
+            guard !address.hasPrefix("169.254."),
+                  address != "0.0.0.0" else { continue }
+            let name = iface.ifa_name.map {
+                String(cString: $0)
+            } ?? ""
+            var score = 0
+            if address.hasPrefix("192.168.")
+                || address.hasPrefix("10.")
+                || address.hasPrefix("172.") {
+                score += 10
             }
-            ptr = iface.ifa_next
+            if ["en0", "en1", "en2", "eth0"]
+                .contains(name) { score += 5 }
+            candidates.append((score, address))
         }
-        return address
+        return candidates
+            .sorted { $0.score > $1.score }
+            .first?.address
     }
 
     static func qrImage(for text: String) -> UIImage? {

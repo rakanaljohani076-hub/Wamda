@@ -136,8 +136,8 @@ struct SplashView: View {
     @State private var phase: Phase = .background
     @State private var pushIn: CGFloat = 0
     @State private var slideProgress: CGFloat = 0
-    @State private var loginOffset: CGFloat = 560
-    @State private var loginOpacity: CGFloat = 0
+    @State private var loginOffset: CGFloat = 1100
+    @State private var loginOpacity: CGFloat = 1
     @State private var backgroundOpacity: CGFloat = 0
     @State private var exitOpacity: CGFloat = 1
     @State private var selectedOption: LoginOption?
@@ -230,9 +230,9 @@ struct SplashView: View {
         // from the right over it. Slight overscale so
         // the slide never exposes an edge; no blur, so
         // quality stays full.
-        let scale = 1.14 + pushIn * 0.04
-        let shiftX = size.width * 0.045
-            - size.width * 0.09 * slideProgress
+        let scale = 1.24 + pushIn * 0.04
+        let shiftX = size.width * 0.075
+            - size.width * 0.15 * slideProgress
             - size.width * 0.02 * pushIn
         let shiftY: CGFloat = 0
         Group {
@@ -268,7 +268,14 @@ struct SplashView: View {
         // Cinematic lead-in from black (Tommy must not
         // appear abruptly like a photo) + slow sideways
         // slide across the whole 4.5 s intro.
-        withAnimation(film(1.4)) { backgroundOpacity = 1 }
+        // Hold pure black briefly so the first frame is
+        // never Tommy at full brightness, then fade in.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.3) {
+            withAnimation(self.film(1.4)) {
+                self.backgroundOpacity = 1
+            }
+        }
         withAnimation(.timingCurve(0.25, 0.1, 0.25, 1.0,
                                    duration: reduceMotion
                                        ? 0.4 : 4.5)) {
@@ -347,10 +354,14 @@ struct SplashView: View {
             SkipIntroLabel(
                 title: store.tr("تخطي", "Skip"),
                 font: WamdaTypography.font(
-                    store.settings, size: 27,
+                    store.settings, size: 26,
                     weight: .semibold))
         }
-        .buttonStyle(.plain)
+        // NOT .plain: on tvOS it draws the white focus
+        // pill itself. Scale 1 + no glass border = no
+        // focus treatment at all, per approved mock.
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1, glassBorder: false))
         // Kill the system white focus blob he filmed;
         // the label's own subtle gold border is the
         // only focus treatment, like other buttons.
@@ -798,9 +809,9 @@ struct IntroBackgroundView: View {
                     IntroVideoView(url: url)
                         .frame(width: geo.size.width,
                                height: geo.size.height)
-                        .scaleEffect(1.14)
-                        .offset(x: geo.size.width * 0.045
-                                - geo.size.width * 0.09 * slide)
+                        .scaleEffect(1.24)
+                        .offset(x: geo.size.width * 0.075
+                                - geo.size.width * 0.15 * slide)
                         .onAppear {
                             withAnimation(.timingCurve(
                                 0.25, 0.1, 0.25, 1.0,
@@ -825,50 +836,32 @@ struct IntroBackgroundView: View {
 /// style gradient border (gold → white), gold glow
 /// while focused.
 private struct SkipIntroLabel: View {
-    @Environment(\.isFocused) private var isFocused
+    // Approved mock exactly: small light-glass pill,
+    // white 11% fill, thin white 43% border, white
+    // text/icon, NO focus highlight/glow/scale ever.
     let title: String
     let font: Font
-    private static let gold = Color(
-        red: 233 / 255, green: 196 / 255, blue: 106 / 255)
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Text(title)
                 .font(font)
-                .foregroundColor(.white)
+                .foregroundColor(.white.opacity(0.94))
                 .lineLimit(1)
                 .fixedSize()
             Image(systemName: "forward.end.fill")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundColor(.white)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(.white.opacity(0.92))
         }
-        .padding(.horizontal, 30)
-        .padding(.vertical, 15)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 11)
         .background(
             Capsule(style: .continuous)
-                .fill(.ultraThinMaterial.opacity(0.55)))
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.28)))
+                .fill(Color.white.opacity(0.11)))
         .overlay(
             Capsule(style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            Self.gold.opacity(
-                                isFocused ? 1 : 0.75),
-                            Color.white.opacity(
-                                isFocused ? 0.95 : 0.55)],
-                        startPoint: .leading,
-                        endPoint: .trailing),
-                    lineWidth: isFocused ? 2.5 : 1.5))
-        .shadow(color: isFocused
-                ? Self.gold.opacity(0.25)
-                : .black.opacity(0.30),
-                radius: isFocused ? 12 : 8, y: 3)
-        .scaleEffect(isFocused ? 1.03 : 1)
-        .animation(.easeOut(duration: 0.22),
-                   value: isFocused)
+                .stroke(Color.white.opacity(0.43),
+                        lineWidth: 1))
     }
 }
 
