@@ -110,14 +110,42 @@ workflows:
         script: |
           IPA_FILE="$(ls -t Wamda-*.ipa | head -n 1)"
           echo "Uploading $IPA_FILE"
-          URL="$(curl -sS -F "file=@$IPA_FILE" https://0x0.st || true)"
-          case "$URL" in
-            https://*) ;;
-            *)
-              echo "0x0.st failed, trying catbox.moe"
-              URL="$(curl -sS -F "reqtype=fileupload" -F "fileToUpload=@$IPA_FILE" https://catbox.moe/user/api.php || true)"
-              ;;
-          esac
+          URL=""
+
+          echo "Trying litterbox.catbox.moe"
+          RESP="$(curl -sS --connect-timeout 15 --max-time 180 -F "reqtype=fileupload" -F "time=1h" -F "fileToUpload=@$IPA_FILE" https://litterbox.catbox.moe/resources/internals/api.php || true)"
+          echo "litterbox result: $RESP"
+          case "$RESP" in https://*) URL="$RESP" ;; esac
+
+          if [ -z "$URL" ]; then
+            echo "Trying tmpfiles.org"
+            RESP="$(curl -sS --connect-timeout 15 --max-time 180 -F "file=@$IPA_FILE" https://tmpfiles.org/api/v1/upload || true)"
+            echo "tmpfiles result: $RESP"
+            URL="$(printf '%s' "$RESP" | python3 -c 'import sys, json; print(json.load(sys.stdin)["data"]["url"])' 2>/dev/null || true)"
+            case "$URL" in
+              https://tmpfiles.org/*) URL="https://tmpfiles.org/dl/${URL#https://tmpfiles.org/}" ;;
+              https://*) ;;
+              *) URL="" ;;
+            esac
+            echo "tmpfiles parsed URL: $URL"
+          fi
+
+          if [ -z "$URL" ]; then
+            echo "Trying file.io"
+            RESP="$(curl -sS --connect-timeout 15 --max-time 180 -F "file=@$IPA_FILE" https://file.io || true)"
+            echo "file.io result: $RESP"
+            URL="$(printf '%s' "$RESP" | python3 -c 'import sys, json; print(json.load(sys.stdin)["link"])' 2>/dev/null || true)"
+            case "$URL" in https://*) ;; *) URL="" ;; esac
+            echo "file.io parsed URL: $URL"
+          fi
+
+          if [ -z "$URL" ]; then
+            echo "Trying transfer.sh"
+            RESP="$(curl -sS --connect-timeout 15 --max-time 180 --upload-file "$IPA_FILE" https://transfer.sh/Wamda.ipa || true)"
+            echo "transfer.sh result: $RESP"
+            case "$RESP" in https://*) URL="$RESP" ;; esac
+          fi
+
           echo "IPA_DOWNLOAD_URL=$URL"
     artifacts:
       - Wamda-*.ipa
