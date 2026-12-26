@@ -282,13 +282,23 @@ struct SplashView: View {
         // slide across the whole 4.5 s intro.
         // Hold pure black briefly so the first frame is
         // never Tommy at full brightness, then fade in.
+        // Longer black hold + slower fade: Tommy
+        // emerges cinematically, never pops. Fade
+        // completes before accounts arrive at 2.8 s,
+        // inside the same 4.5 s intro total.
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.3) {
-            withAnimation(self.film(1.4)) {
+            deadline: .now() + (reduceMotion ? 0.1 : 0.55)) {
+            withAnimation(self.film(
+                self.reduceMotion ? 0.4 : 1.9)) {
                 self.backgroundOpacity = 1
             }
         }
-        withAnimation(.timingCurve(0.25, 0.1, 0.25, 1.0,
+        // Slide starts under the black hold with a
+        // gentle ease-in, so from the first visible
+        // frame the sideways motion is already
+        // continuous — no start hitch, no velocity
+        // jump when the fade begins.
+        withAnimation(.timingCurve(0.30, 0.0, 0.20, 1.0,
                                    duration: reduceMotion
                                        ? 0.4 : 4.5)) {
             slideProgress = 1
@@ -811,6 +821,7 @@ private struct IntroPrimaryLabel: View {
 /// so profiles never sit over Home.
 struct IntroBackgroundView: View {
     @State private var slide: CGFloat = 0
+    @State private var fadeIn: CGFloat = 0
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -824,11 +835,24 @@ struct IntroBackgroundView: View {
                         .scaleEffect(1.24)
                         .offset(x: geo.size.width * 0.075
                                 - geo.size.width * 0.15 * slide)
+                        .opacity(fadeIn)
                         .onAppear {
+                            // Same cinematic lead-in as
+                            // the splash: black hold,
+                            // slow fade, slide already
+                            // moving underneath.
                             withAnimation(.timingCurve(
-                                0.25, 0.1, 0.25, 1.0,
+                                0.30, 0.0, 0.20, 1.0,
                                 duration: 4.5)) {
                                 slide = 1
+                            }
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.55) {
+                                withAnimation(.timingCurve(
+                                    0.22, 0.61, 0.21, 1.0,
+                                    duration: 1.9)) {
+                                    fadeIn = 1
+                                }
                             }
                         }
                 }
@@ -901,6 +925,11 @@ private final class IntroVideoUIView: UIView {
 
     init(url: URL) {
         let item = AVPlayerItem(url: url)
+        // Pre-warm: buffer ahead so the first visible
+        // frame is already moving, never a hitch or
+        // a frozen poster while the decoder spins up.
+        // The view/layer stay pure black until then.
+        item.preferredForwardBufferDuration = 2
         queuePlayer = AVQueuePlayer(playerItem: item)
         super.init(frame: .zero)
         looper = AVPlayerLooper(player: queuePlayer,
@@ -916,7 +945,10 @@ private final class IntroVideoUIView: UIView {
             layer.player = queuePlayer
             layer.videoGravity = .resizeAspectFill
             layer.isOpaque = true
+            layer.backgroundColor =
+                UIColor.black.cgColor
         }
+        queuePlayer.preroll(atRate: 1) { _ in }
         queuePlayer.play()
     }
 

@@ -310,10 +310,12 @@ struct RootView: View {
     /// (approved sample C), never pop in suddenly.
     @State private var pickerSlideOffset: CGFloat = 1200
     @State private var pickerOpacity: Double = 1
-    /// Home stays uncomposited (opacity 0) under the
-    /// intro/picker so its banner/posters/preview never
-    /// compete with the accounts slide; revealed by the
-    /// same crossfade that dismisses the picker.
+    /// Home is pre-rendered but invisible (opacity 0)
+    /// under the intro/picker: banner/posters lay out
+    /// during the intro so revealing Home has no
+    /// layout pop, yet nothing competes visually with
+    /// the accounts slide. Revealed by the same long
+    /// crossfade that dismisses the picker.
     @State private var homeRevealOpacity: Double = 0
     /// Picker selection needed a PIN: land on Home once the
     /// PIN sheet resolves instead of stranding focus.
@@ -1646,31 +1648,36 @@ struct RootView: View {
     private func dismissLaunchProfilePicker(
         focusHome: Bool = true) {
         launchProfileFocus = nil
-        pickerFirePlayer?.setVolume(0, fadeDuration: 0.5)
+        pickerFirePlayer?.setVolume(0, fadeDuration: 1.1)
         let fadingPlayer = pickerFirePlayer
         pickerFirePlayer = nil
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.55) {
+            deadline: .now() + 1.15) {
             fadingPlayer?.stop()
         }
-        withAnimation(.easeInOut(duration: 0.9)) {
+        // Long gentle crossfade only — no slide offset,
+        // no hard cut. Picker/Tommy fade out as the
+        // pre-rendered Home fades in underneath, all
+        // on one shared timing curve.
+        let reveal = Animation.timingCurve(
+            0.25, 0.1, 0.25, 1.0, duration: 1.25)
+        withAnimation(reveal) {
             pickerOpacity = 0
-            pickerSlideOffset = -80
             homeRevealOpacity = 1
         }
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.95) {
+            deadline: .now() + 1.3) {
             showLaunchProfilePicker = false
         }
         // Cinematic fade-out of the Tommy layer (and its
         // fireplace audio stops on removal), revealing
         // Home only after a profile was chosen.
         if !splashDone {
-            withAnimation(.easeInOut(duration: 0.9)) {
+            withAnimation(reveal) {
                 splashOpacity = 0
             }
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.95) {
+                deadline: .now() + 1.3) {
                 splashDone = true
             }
         }
@@ -1688,8 +1695,10 @@ struct RootView: View {
             // After the picker fade + disabled-flip settle;
             // claiming during the transition was dropped
             // intermittently and focus was stranded.
+            // After the 1.25 s Home crossfade settles;
+            // claiming focus mid-fade read as a jump.
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 1.0) {
+                deadline: .now() + 1.35) {
                 NotificationCenter.default.post(
                     name: .wamdaFocusHomeBanner, object: nil)
             }
