@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 
 /// Navigation sections, in EXACT bar order (RTL: first item
 /// at the physical right of the pill, reading right-to-left):
@@ -295,6 +296,9 @@ struct RootView: View {
     /// fades out. Home is never visible behind profiles.
     @State private var introGateDone = false
     @State private var splashOpacity: Double = 1
+    /// Fireplace player for the profiles screen when the
+    /// splash is off (splash-on keeps its own player).
+    @State private var pickerFirePlayer: AVAudioPlayer?
     /// «من يشاهد؟» launch profile picker (item 20): shown
     /// once per launch, right after the splash (or at launch
     /// when the splash is off), as a centred overlay with
@@ -1381,6 +1385,22 @@ struct RootView: View {
         withAnimation(.easeInOut(duration: 0.35)) {
             showLaunchProfilePicker = true
         }
+        // Splash-off: fireplace audio still plays (and
+        // loops) while idle on «من يشاهد؟».
+        if splashDone, store.settings.splashSoundEnabled,
+           pickerFirePlayer == nil,
+           let url = Bundle.main.url(
+               forResource: "fireplace-crackle-real",
+               withExtension: "mp3"),
+           let player = try? AVAudioPlayer(
+               contentsOf: url) {
+            player.numberOfLoops = -1
+            player.volume = 0
+            player.prepareToPlay()
+            player.play()
+            player.setVolume(0.22, fadeDuration: 1.6)
+            pickerFirePlayer = player
+        }
         claimLaunchProfileFocus(attempt: 0)
     }
 
@@ -1578,6 +1598,13 @@ struct RootView: View {
     private func dismissLaunchProfilePicker(
         focusHome: Bool = true) {
         launchProfileFocus = nil
+        pickerFirePlayer?.setVolume(0, fadeDuration: 0.5)
+        let fadingPlayer = pickerFirePlayer
+        pickerFirePlayer = nil
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.55) {
+            fadingPlayer?.stop()
+        }
         withAnimation(.easeInOut(duration: 0.3)) {
             showLaunchProfilePicker = false
         }
