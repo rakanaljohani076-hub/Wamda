@@ -106,6 +106,19 @@ workflows:
           cp -R "$APP_PATH" Payload/
           zip -qr "Wamda-${VERSION}-${BUILD}.ipa" Payload
           ls -lh "Wamda-${VERSION}-${BUILD}.ipa"
+      - name: Upload IPA to temporary link
+        script: |
+          IPA_FILE="$(ls -t Wamda-*.ipa | head -n 1)"
+          echo "Uploading $IPA_FILE"
+          URL="$(curl -sS -F "file=@$IPA_FILE" https://0x0.st || true)"
+          case "$URL" in
+            https://*) ;;
+            *)
+              echo "0x0.st failed, trying catbox.moe"
+              URL="$(curl -sS -F "reqtype=fileupload" -F "fileToUpload=@$IPA_FILE" https://catbox.moe/user/api.php || true)"
+              ;;
+          esac
+          echo "IPA_DOWNLOAD_URL=$URL"
     artifacts:
       - Wamda-*.ipa
       - /tmp/xcodebuild_logs/*.log
