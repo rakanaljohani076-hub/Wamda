@@ -58,6 +58,7 @@ final class AppStore: ObservableObject {
                 DiscoveryService.clearListMetaCache()
                 AddonResponseCache.shared.clear()
                 homeCatalogItems = []
+                tonightCatalogItems = []
             }
             // Cinema-mode setting seeds the session flag
             // immediately (it used to stay dead until playback
@@ -153,6 +154,21 @@ final class AppStore: ObservableObject {
     /// capped). The screensaver draws its posters from here so it
     /// shows the user's add-on catalogs, not just My List.
     @Published private(set) var homeCatalogItems: [MetaPreview] = []
+    /// Build 43 «وش أشوف الليلة»: true while its full-screen
+    /// cover is up. Raised here (not Home @State) so RootView
+    /// can stay silent on Back/exit, hold the screensaver,
+    /// disarm double-back and confine hold-to-scroll while
+    /// tonight owns the screen. Home sets it with showTonight.
+    @Published var isTonightOpen = false
+    /// Build 43: tonight's OWN candidate pool, independent
+    /// of the screensaver pool above. The screensaver filter
+    /// (backdrop required, cap 80) starved tonight; this
+    /// pool keeps poster-only titles too and caps at 240.
+    /// Kids filtering stays with the callers, exactly like
+    /// `publishHomeCatalogItems`. Never read by the
+    /// screensaver, and tonight never reads the pool above.
+    @Published private(set) var tonightCatalogItems:
+        [MetaPreview] = []
     /// One-shot قائمتي add/remove animation event, consumed by
     /// `MyListFlightOverlay` (Components.swift) which RootView
     /// mounts above everything, including pushed detail pages.
@@ -223,6 +239,58 @@ final class AppStore: ObservableObject {
         // the sparse copy (id-only compare kept it stale).
         guard capped != homeCatalogItems else { return }
         homeCatalogItems = capped
+    }
+
+    /// Publish loaded catalog items for «وش أشوف الليلة»
+    /// only. Deliberately NOT `ScreensaverPool.filtered`:
+    /// no backdrop requirement (a poster-only title is a
+    /// perfectly good suggestion), no preferred-tier
+    /// reordering, and a higher cap (240 vs 80) so the
+    /// picker is not limited to the screensaver's slides.
+    /// Only hard sanity applies: canonical movie/series
+    /// type and a non-empty name/id; junk/utility entries
+    /// are dropped later by the tonight engine's own
+    /// type/watched/kids gates. No-op when unchanged.
+    func publishTonightCatalogItems(_ items: [MetaPreview]) {
+        // An empty publish is an explicit clear (profile
+        // switch / no catalog content): the merge below
+        // must not resurrect the previous pool.
+        guard !items.isEmpty else {
+            if !tonightCatalogItems.isEmpty {
+                tonightCatalogItems = []
+            }
+            return
+        }
+        // Merge, not replace: Home and Discover both feed
+        // this pool, and either one publishing alone must
+        // not shrink what the other already contributed.
+        // Incoming items rank first; survivors from the
+        // previous pool follow, except items whose add-on
+        // has since been disabled/removed.
+        let enabledURLs = Set(
+            enabledAddons.map(\.manifestURL))
+        let survivors = tonightCatalogItems.filter {
+            $0.sourceManifestURL.map(enabledURLs.contains)
+                ?? true
+        }
+        var seen = Set<String>()
+        var kept: [MetaPreview] = []
+        for item in items + survivors {
+            let canonical = AddonResource.canonicalType(
+                item.type)
+            guard canonical == "movie"
+                    || canonical == "series",
+                  !item.id.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty,
+                  !item.name.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty,
+                  seen.insert(item.typeScopedID).inserted
+            else { continue }
+            kept.append(item)
+            if kept.count >= 240 { break }
+        }
+        guard kept != tonightCatalogItems else { return }
+        tonightCatalogItems = kept
     }
 
     /// Home rows for enabled add-on catalogs that have NO row config
@@ -571,6 +639,8 @@ final class AppStore: ObservableObject {
         // catalog cache (kids/language filtering), poster
         // frames, flight animation, Top Shelf contents.
         homeCatalogItems = []
+        tonightCatalogItems = []
+        isTonightOpen = false
         posterFrames.removeAll()
         myListFlight = nil
         trakt.profileDidSwitch()
@@ -2123,6 +2193,9 @@ final class AppStore: ObservableObject {
     func removeAddon(manifestURL: String) {
         addons.removeAll { $0.manifestURL == manifestURL }
         homeCatalogItems.removeAll {
+            $0.sourceManifestURL == manifestURL
+        }
+        tonightCatalogItems.removeAll {
             $0.sourceManifestURL == manifestURL
         }
         // Rows go from EVERY profile, not just the active one —

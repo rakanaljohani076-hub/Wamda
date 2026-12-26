@@ -402,23 +402,21 @@ enum DiscoveryService {
 
     /// A trailer AVPlayer can actually play inline: direct
     /// http(s) media URL. `isPlayable` alone also accepted
-    /// youtube.com/vimeo watch pages and .html links, which
-    /// AVPlayer fails on silently — the preview "started"
-    /// as a black rectangle. Same rule as DetailView.
-    /// Build 42: an extracted YouTube *file* URL
-    /// (…googlevideo.com, from TrailerService's innertube
-    /// lookup of the official trailer) IS direct media and
-    /// plays muted in-app; a YouTube watch page never does.
+    /// watch pages and .html links, which AVPlayer fails
+    /// on silently — the preview "started" as a black
+    /// rectangle. Same rule as DetailView. Build 43:
+    /// YouTube extraction is deleted entirely, so an
+    /// extracted-file host (…googlevideo.com) is rejected
+    /// too; only add-on direct links (a Vimeo *file* host
+    /// among them) and the iTunes preview play.
     static func isDirectTrailer(_ stream: AddonStream) -> Bool {
         guard stream.isPlayable, let urlString = stream.url,
               let url = URL(string: urlString.trimmingCharacters(
                 in: .whitespacesAndNewlines)),
               let host = url.host?.lowercased() else { return false }
-        // Watch-page hosts are never direct media. A Vimeo
-        // *file* host (…vimeocdn.com / akamaized progressive)
-        // and an extracted googlevideo file host are fine;
-        // vimeo.com / youtube.com themselves are only pages.
         if host.contains("youtube.") || host == "youtu.be"
+            || host == "googlevideo.com"
+            || host.hasSuffix(".googlevideo.com")
             || host == "vimeo.com"
             || host.hasSuffix(".vimeo.com") {
             return false
@@ -427,15 +425,13 @@ enum DiscoveryService {
         return !path.hasSuffix(".html") && !path.hasSuffix(".htm")
     }
 
-    /// Build 42 trailer-kind rank from a stream's labels,
-    /// source-independent: Official Trailer (0) > Trailer
-    /// (1) > Teaser (2) > Clip/Featurette/Spot/… (3). An
-    /// unlabelled add-on trailerStream counts as a trailer
-    /// (1) — that is what the field means — but a stream
-    /// LABELLED clip/teaser can never outrank an official
-    /// trailer from any source (the old bug: an add-on's
-    /// trivial clip beat the official YouTube trailer
-    /// simply because it was direct).
+    /// Trailer-kind rank from a stream's labels:
+    /// Official Trailer (0) > Trailer (1) > Teaser (2) >
+    /// Clip/Featurette/Spot/… (3). An unlabelled add-on
+    /// trailerStream counts as a trailer (1) — that is
+    /// what the field means — but a stream LABELLED
+    /// clip/teaser can never outrank an official full
+    /// trailer among the add-on direct links.
     static func trailerLabelRank(_ stream: AddonStream) -> Int {
         let label = [stream.name, stream.title,
                      stream.description]
@@ -473,13 +469,21 @@ enum DiscoveryService {
         return 1
     }
 
-    /// Playable trailer for a catalog item: add-on meta and
-    /// the official trailer (TMDB/KinoCheck, YouTube
-    /// extracted) ranked by kind. Cached 30 min (including
-    /// misses) so focus movement doesn't refetch.
+    /// Playable trailer for a catalog item (build 43):
+    /// add-on direct links first, official full trailer
+    /// priority among them (kind, then quality); the
+    /// iTunes 30-second preview is the fallback when
+    /// `includeITunesFallback` (poster/banner preview —
+    /// the detail press path runs its standalone/Debrid
+    /// phases before iTunes, so it opts out). No YouTube
+    /// extraction, no TMDB/KinoCheck video lookup.
+    /// Cached 30 min (including misses) so focus
+    /// movement doesn't refetch.
     @MainActor
-    static func directTrailer(for preview: MetaPreview,
-                              store: AppStore) async -> AddonStream? {
+    static func directTrailer(
+        for preview: MetaPreview, store: AppStore,
+        includeITunesFallback: Bool = true
+    ) async -> AddonStream? {
         // Add-on set in the key: a miss cached before a
         // trailer-capable add-on was installed must not stick.
         let addonFingerprint = SHA256.hash(data: Data(
@@ -490,6 +494,7 @@ enum DiscoveryService {
         let key = "\(preview.type):\(preview.id)"
             + "|\(preview.resolvedIMDbID ?? "")"
             + "|\(addonFingerprint)"
+            + "|itunes:\(includeITunesFallback)"
         if let cached = trailerCache[key],
            Date().timeIntervalSince(cached.at) < 1_800 {
             return cached.stream
@@ -530,23 +535,14 @@ enum DiscoveryService {
         // Bound the fan-out: 100 installed add-ons must not
         // become 100 parallel meta fetches per poster focus.
         candidates = Array(candidates.prefix(6))
-        // Build 42: add-on metas and the OFFICIAL trailer
-        // (TMDB videos + KinoCheck -> extracted YouTube /
-        // Vimeo file, see TrailerService.officialTrailer)
-        // are fetched in parallel and ranked by KIND first,
-        // source second: Official Trailer > Trailer >
-        // Teaser > Clip. The old order returned the first
-        // add-on's direct stream whatever it was, so a
-        // trivial add-on clip beat the official trailer.
-        let officialTask = Task {
-            await TrailerService.officialTrailer(
-                metaIDs: candidateIDs, type: preview.type)
-        }
-        // Fetch candidate metas in parallel; every direct
+        // Add-on metas in parallel; every direct
         // trailerStream is kept for ranking (not just the
-        // first candidate's best).
+        // first candidate's best). A ytId-only entry is
+        // metadata only (proof a trailer exists on
+        // YouTube) — it never plays and never blocks the
+        // iTunes fallback.
         let results = await withTaskGroup(
-            of: (Int, [AddonStream]).self
+            of: (Int, [AddonStream], Bool).self
         ) { group in
             for (index, candidate) in candidates.enumerated() {
                 group.addTask {
@@ -556,19 +552,26 @@ enum DiscoveryService {
                     let detail = await client.trailerMeta(
                         addon: candidate.addon,
                         type: preview.type, id: candidate.id)
-                    let direct = (detail?.trailerStreams ?? [])
+                    let streams = detail?.trailerStreams ?? []
+                    let direct = streams
                         .filter { Self.isDirectTrailer($0) }
-                    return (index, direct)
+                    let hasYTID = streams.contains {
+                        !($0.ytId?.isEmpty ?? true)
+                    }
+                    return (index, direct, hasYTID)
                 }
             }
-            var collected: [(Int, [AddonStream])] = []
+            var collected: [(Int, [AddonStream], Bool)] = []
             for await result in group { collected.append(result) }
             return collected.sorted { $0.0 < $1.0 }
         }
-        // Best add-on stream: kind rank, then source
-        // add-on first, then resolution hint.
+        // Best add-on stream: kind rank (official full
+        // trailer first), then source add-on first, then
+        // resolution hint.
         var addonBest: (stream: AddonStream, rank: Int)?
-        for (_, streams) in results {
+        var sawYTIDOnly = false
+        for (_, streams, hasYTID) in results {
+            if hasYTID { sawYTIDOnly = true }
             for stream in streams {
                 let rank = Self.trailerLabelRank(stream)
                 guard let current = addonBest else {
@@ -584,33 +587,27 @@ enum DiscoveryService {
                 }
             }
         }
-        // An add-on stream already labelled Official
-        // Trailer cannot be beaten on kind; don't make the
-        // preview wait on the official lookup for a tie.
-        let officialBest: (stream: AddonStream, rank: Int)?
-        if addonBest?.rank == 0 {
-            officialTask.cancel()
-            officialBest = nil
-        } else {
-            officialBest = await officialTask.value
-        }
-        var found: AddonStream?
-        switch (addonBest, officialBest) {
-        case let (.some(addon), .some(official)):
-            // Kind decides; on a tie the official source
-            // wins (known provenance, known quality) over
-            // an add-on stream that merely claims the label.
-            found = official.rank <= addon.rank
-                ? official.stream : addon.stream
-        case let (.some(addon), .none):
-            found = addon.stream
-        case let (.none, .some(official)):
-            found = official.stream
-        case (.none, .none):
-            found = nil
+        var found = addonBest?.stream
+        if found == nil {
+            TrailerService.logDiagnostic(
+                sawYTIDOnly
+                    ? "poster-preview: addon ytId metadata only, no direct link"
+                    : "poster-preview: no addon direct trailer")
+            if includeITunesFallback, !Task.isCancelled {
+                found = await TrailerService.iTunesPreview(
+                    titles: [preview.name],
+                    year: preview.yearValue,
+                    type: preview.type)
+                if found == nil {
+                    TrailerService.logDiagnostic(
+                        "poster-preview: itunes fallback no match")
+                }
+            }
         }
         if let candidate = found,
            !Self.isDirectTrailer(candidate) {
+            TrailerService.logDiagnostic(
+                "poster-preview: candidate rejected as non-direct")
             found = nil
         }
         if trailerCache.count > 60 {
@@ -1069,9 +1066,38 @@ enum TonightCondition: String, CaseIterable, Identifiable {
 /// (and the why-it-fits line is built from).
 struct TonightCandidate: Identifiable, Hashable {
     var preview: MetaPreview
+    /// Known runtime only. Nil = unknown; the time filter
+    /// then uses a stated assumption for eligibility, but
+    /// the card must never present it as a fact.
     var runtimeMinutes: Int?
     var isInMyList: Bool
     var id: String { preview.typeScopedID }
+    var runtimeIsAssumed: Bool { runtimeMinutes == nil }
+}
+
+/// Why tonight found nothing — the empty card names the
+/// actual cause instead of one generic "no match".
+enum TonightEmptyReason {
+    /// Catalog pool has not loaded yet (or TMDB rows
+    /// failed) — retrying in a moment may work.
+    case poolNotLoaded
+    /// No enabled add-ons, no list, no TMDB token: there
+    /// is literally nothing to suggest from.
+    case noAddons
+    /// Everything in the pool is watched/finished or in
+    /// أكمل المشاهدة.
+    case allWatchedOrInProgress
+    /// Titles matched, but Arabic subtitles could not be
+    /// verified for any of them (incl. verification
+    /// timeout) — not the same as "none have Arabic".
+    case subtitlesUnverified
+    /// Real pool, real filters, zero matches.
+    case noMatch
+}
+
+struct TonightResult {
+    var candidates: [TonightCandidate]
+    var emptyReason: TonightEmptyReason?
 }
 
 extension DiscoveryService {
@@ -1127,38 +1153,52 @@ extension DiscoveryService {
             genres: best.genres)
     }
 
-    /// Build 42 «وش أشوف الليلة» pool: everything Home/
-    /// Discover already loaded (`homeCatalogItems`, junk-
-    /// filtered at publish) merged with قائمتي, unwatched
-    /// only, filtered by mood genre / time window / type /
-    /// conditions, best first with a shuffle inside similar
-    /// scores. The view walks the list for «اقتراح ثاني»
-    /// without repeats until it is exhausted.
-    ///
-    /// Honesty rules: a known genre that doesn't match the
-    /// mood excludes the title (unknown genres stay, scored
-    /// lower, and the why-line never claims them); rating
-    /// 7.5+ and «جديد» (this year or last) require known
-    /// values; «مو من قائمتي» excludes list ids from the
-    /// catalog pool; «ترجمة عربية» is verified per title
-    /// against subtitle add-ons (bounded to the best 14
-    /// candidates, checked in parallel) — unverified titles
-    /// never pass that condition.
+    /// Build 43 «وش أشوف الليلة» engine. Pool: tonight's
+    /// OWN catalog pool (`tonightCatalogItems` — no
+    /// backdrop requirement, cap 240, never the screensaver
+    /// pool) + قائمتي + TMDB trending/popular rows when a
+    /// token exists. Watched/finished and أكمل المشاهدة
+    /// titles are excluded across every identity form
+    /// (tt / tmdb: / episode forms / separate imdb_id).
+    /// Kids filtering applies to every source including
+    /// قائمتي, and horror-genre titles never reach a kids
+    /// profile. «ترجمة عربية» verifies progressively in
+    /// batches beyond the old first-14 cap, under an
+    /// overall timeout, so the button can never spin
+    /// forever. Empty results name their cause.
     @MainActor
     static func tonightCandidates(
         store: AppStore, mood: TonightMood,
         time: TonightTime, type: TonightType,
         conditions: Set<TonightCondition>
-    ) async -> [TonightCandidate] {
+    ) async -> TonightResult {
+        let isKids = store.activeProfile.isKidsProfile
         let myList = store.myListItems
         let myListIDs = Set(myList.map(\.metaID))
+        let catalogPool = store.kidsFiltered(
+            store.tonightCatalogItems)
+        let tmdbRows = await tonightTMDBRows(store: store)
+        if Task.isCancelled {
+            return TonightResult(candidates: [],
+                                 emptyReason: .noMatch)
+        }
+        if catalogPool.isEmpty, myList.isEmpty,
+           tmdbRows.isEmpty {
+            let nothingToSuggestFrom =
+                store.enabledAddons.isEmpty
+                && tmdbToken() == nil
+            return TonightResult(
+                candidates: [],
+                emptyReason: nothingToSuggestFrom
+                    ? .noAddons : .poolNotLoaded)
+        }
         var byKey: [String: TonightCandidate] = [:]
         var order: [String] = []
         func ingest(_ candidate: TonightCandidate) {
             let key = candidate.preview.typeScopedID
             if var existing = byKey[key] {
-                // Merge: catalog copy for artwork/source,
-                // list copy for runtime/genres it may carry.
+                // Merge copies: fill whatever one source
+                // lacks (runtime/genres/artwork/cert/ids).
                 if existing.runtimeMinutes == nil {
                     existing.runtimeMinutes =
                         candidate.runtimeMinutes
@@ -1171,6 +1211,31 @@ extension DiscoveryService {
                     existing.preview.description =
                         candidate.preview.description
                 }
+                if existing.preview.poster == nil {
+                    existing.preview.poster =
+                        candidate.preview.poster
+                }
+                if existing.preview.background == nil {
+                    existing.preview.background =
+                        candidate.preview.background
+                }
+                if existing.preview.certification == nil {
+                    existing.preview.certification =
+                        candidate.preview.certification
+                }
+                if existing.preview.imdbID == nil {
+                    existing.preview.imdbID =
+                        candidate.preview.imdbID
+                }
+                if existing.preview.runtime == nil {
+                    existing.preview.runtime =
+                        candidate.preview.runtime
+                    if existing.runtimeMinutes == nil {
+                        existing.runtimeMinutes =
+                            runtimeMinutes(
+                                from: candidate.preview.runtime)
+                    }
+                }
                 existing.isInMyList = existing.isInMyList
                     || candidate.isInMyList
                 byKey[key] = existing
@@ -1179,44 +1244,83 @@ extension DiscoveryService {
             byKey[key] = candidate
             order.append(key)
         }
-        for item in store.kidsFiltered(store.homeCatalogItems) {
+        for item in catalogPool + tmdbRows {
             ingest(TonightCandidate(
                 preview: item,
                 runtimeMinutes: runtimeMinutes(
                     from: item.runtime),
-                isInMyList: myListIDs.contains(item.id)))
+                isInMyList: myListIDs.contains(item.id)
+                    || (item.resolvedIMDbID.map(
+                        myListIDs.contains) ?? false)))
         }
         for item in myList {
+            // Kids filter applies to قائمتي too (build 43):
+            // a list title the catalog copy marks over the
+            // kids limit is dropped at scoring via the
+            // merged certification; the preview built here
+            // is filtered the same way as catalog items.
+            let preview = MetaPreview(
+                id: item.metaID, type: item.type,
+                name: item.name, poster: item.poster,
+                background: item.background,
+                description: item.overview,
+                releaseInfo: item.year.map(String.init),
+                imdbRating: item.rating.map(
+                    FlexibleDouble.init(value:)),
+                genres: item.genres,
+                imdbID: item.imdbID)
+            guard store.kidsAllows(preview) else { continue }
             ingest(TonightCandidate(
-                preview: MetaPreview(
-                    id: item.metaID, type: item.type,
-                    name: item.name, poster: item.poster,
-                    background: item.background,
-                    description: item.overview,
-                    releaseInfo: item.year.map(String.init),
-                    imdbRating: item.rating.map(
-                        FlexibleDouble.init(value:)),
-                    genres: item.genres,
-                    imdbID: item.imdbID),
+                preview: preview,
                 runtimeMinutes: item.runtimeMinutes,
                 isInMyList: true))
         }
+        let excluded = tonightExcludedTokens(store: store)
         let currentYear = Calendar.current.component(
             .year, from: Date())
+        var poolCount = 0
+        var afterExclusionCount = 0
         var scored: [(score: Double, candidate: TonightCandidate)]
             = []
         for key in order {
             guard let candidate = byKey[key] else { continue }
             let preview = candidate.preview
-            guard type.accepts(type: preview.type),
-                  !store.isWatched(videoID: preview.id)
+            guard type.accepts(type: preview.type)
             else { continue }
+            poolCount += 1
+            // Kids gate on the MERGED copy (certification
+            // may have arrived from the catalog twin of a
+            // قائمتي item), plus horror never for kids.
+            guard store.kidsAllows(preview) else { continue }
+            let genres = (preview.genres ?? [])
+                .map { $0.lowercased() }
+            if isKids, genres.contains(where: {
+                $0.contains("horror") || $0.contains("رعب")
+            }) { continue }
+            // Watched/finished + continue-watching, every
+            // identity form.
+            let tokens = tonightTokens(
+                id: preview.id, imdbID: preview.imdbID,
+                type: preview.type)
+            guard tokens.isDisjoint(with: excluded),
+                  !store.isWatched(
+                    videoID: preview.id,
+                    metaID: preview.imdbID,
+                    type: AddonResource.canonicalType(
+                        preview.type))
+            else { continue }
+            afterExclusionCount += 1
             let isSeries = TonightType.series
                 .accepts(type: preview.type)
-            let runtime = candidate.runtimeMinutes
+            // Unknown runtime: eligibility uses an explicit
+            // assumption (series episode ~45, movie ~110);
+            // `runtimeMinutes` stays nil so the card can be
+            // honest that the duration is unknown.
+            let runtimeForFilter = candidate.runtimeMinutes
                 ?? (isSeries ? 45 : 110)
-            guard time.accepts(runtimeMinutes: runtime,
-                               isSeries: isSeries)
+            guard time.accepts(
+                runtimeMinutes: runtimeForFilter,
+                isSeries: isSeries)
             else { continue }
             if conditions.contains(.notInMyList),
                candidate.isInMyList {
@@ -1233,8 +1337,6 @@ extension DiscoveryService {
             }
             var score = (rating ?? 6.5) * 10
             if mood != .any {
-                let genres = (preview.genres ?? [])
-                    .map { $0.lowercased() }
                 if genres.isEmpty {
                     score -= 10
                 } else if mood.genreWords.contains(where: {
@@ -1247,6 +1349,7 @@ extension DiscoveryService {
             }
             if candidate.isInMyList { score += 8 }
             if preview.poster != nil { score += 4 }
+            if candidate.runtimeMinutes != nil { score += 2 }
             // Shuffle inside similar scores so «اقتراح ثاني»
             // and re-asking feel alive, best still first-ish.
             score += Double.random(in: 0...22)
@@ -1255,65 +1358,374 @@ extension DiscoveryService {
         var ranked = scored
             .sorted { $0.score > $1.score }
             .map(\.candidate)
-        if conditions.contains(.arabicSubtitles) {
-            // Verify Arabic tracks for the best candidates
-            // only (each check is a subtitle add-on sweep);
-            // keep verified ones in ranked order.
-            let probe = Array(ranked.prefix(14))
-            let verified = await withTaskGroup(
-                of: (Int, Bool).self
-            ) { group in
-                for (index, candidate) in probe.enumerated() {
-                    group.addTask { @MainActor in
-                        // Series subtitles key by episode:
-                        // also probe S1E1 for IMDb ids.
-                        var videoIDs = [candidate.preview.id]
-                        if TonightType.series.accepts(
-                            type: candidate.preview.type),
-                           candidate.preview.id
-                            .hasPrefix("tt") {
-                            videoIDs.append(
-                                candidate.preview.id + ":1:1")
-                        }
-                        let available =
-                            await arabicSubtitlesAvailable(
-                                store: store,
-                                type: candidate.preview.type,
-                                videoIDs: videoIDs)
-                        return (index, available)
-                    }
-                }
-                var flags: [Int: Bool] = [:]
-                for await (index, available) in group {
-                    flags[index] = available
-                }
-                return flags
-            }
-            ranked = probe.enumerated().compactMap {
-                verified[$0.offset] == true ? $0.element : nil
+        if conditions.contains(.arabicSubtitles),
+           !ranked.isEmpty {
+            ranked = await verifyArabicSubtitles(
+                ranked: ranked, store: store)
+            if ranked.isEmpty {
+                return TonightResult(
+                    candidates: [],
+                    emptyReason: .subtitlesUnverified)
             }
         }
-        return Array(ranked.prefix(30))
+        let result = Array(ranked.prefix(40))
+        if result.isEmpty {
+            let reason: TonightEmptyReason =
+                poolCount > 0 && afterExclusionCount == 0
+                ? .allWatchedOrInProgress : .noMatch
+            return TonightResult(candidates: [],
+                                 emptyReason: reason)
+        }
+        return TonightResult(candidates: result,
+                             emptyReason: nil)
     }
 
-    /// "142 min" / "2h 22m" / "142" -> minutes.
+    /// Progressive Arabic-subtitle verification (build
+    /// 43): batches of 7 in ranked order, well beyond the
+    /// old first-14 cap, stopping once 10 verified titles
+    /// are in hand, 42 candidates were probed, or the
+    /// 25-second overall deadline passes — whichever comes
+    /// first. A batch that outlives the deadline is
+    /// cancelled and counts as unverified, never as a
+    /// hang: the suggest button always comes back.
+    @MainActor
+    private static func verifyArabicSubtitles(
+        ranked: [TonightCandidate], store: AppStore
+    ) async -> [TonightCandidate] {
+        let deadline = Date().addingTimeInterval(25)
+        var verified: [TonightCandidate] = []
+        var probed = 0
+        var index = 0
+        while index < ranked.count, verified.count < 10,
+              probed < 42, !Task.isCancelled {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            let batch = Array(
+                ranked[index..<min(index + 7, ranked.count)])
+            index += batch.count
+            probed += batch.count
+            let flags = await withTaskGroup(
+                of: [Int: Bool]?.self
+            ) { group in
+                group.addTask { @MainActor in
+                    var result: [Int: Bool] = [:]
+                    await withTaskGroup(
+                        of: (Int, Bool).self
+                    ) { inner in
+                        for (offset, candidate)
+                            in batch.enumerated() {
+                            inner.addTask { @MainActor in
+                                var videoIDs =
+                                    [candidate.preview.id]
+                                if let imdb =
+                                    candidate.preview
+                                        .resolvedIMDbID,
+                                   imdb != candidate.preview.id {
+                                    videoIDs.append(imdb)
+                                }
+                                if TonightType.series.accepts(
+                                    type: candidate.preview
+                                        .type),
+                                   let imdb = candidate
+                                       .preview.resolvedIMDbID {
+                                    // Series subtitles key
+                                    // by episode: probe S1E1.
+                                    videoIDs.append(
+                                        imdb + ":1:1")
+                                }
+                                let available = await
+                                    arabicSubtitlesAvailable(
+                                        store: store,
+                                        type: candidate.preview
+                                            .type,
+                                        videoIDs: videoIDs)
+                                return (offset, available)
+                            }
+                        }
+                        for await (offset, available)
+                            in inner {
+                            result[offset] = available
+                        }
+                    }
+                    return result
+                }
+                group.addTask {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(
+                            max(remaining, 0.1)
+                                * 1_000_000_000))
+                    return nil
+                }
+                // First finisher wins; the loser is
+                // cancelled (a hung add-on sweep must not
+                // hold the picker hostage).
+                var outcome: [Int: Bool]?
+                for await value in group {
+                    outcome = value
+                    group.cancelAll()
+                    break
+                }
+                return outcome ?? [:]
+            }
+            for (offset, candidate) in batch.enumerated()
+            where flags[offset] == true {
+                verified.append(candidate)
+            }
+        }
+        return verified
+    }
+
+    /// TMDB rows for tonight (token only, never kids —
+    /// same gate as Home's TMDB content): trending this
+    /// week + popular, series and movies. Genres are
+    /// mapped from genre_ids so mood filtering works on
+    /// these rows exactly like catalog rows.
+    @MainActor
+    private static func tonightTMDBRows(
+        store: AppStore) async -> [MetaPreview] {
+        guard !store.activeProfile.isKidsProfile,
+              let token = tmdbToken() else { return [] }
+        let arabic = store.settings.language == .arabic
+        let language = arabic ? "ar-SA" : "en-US"
+        let jobs: [(path: String, type: String)] = [
+            ("/trending/tv/week?page=1", "series"),
+            ("/trending/movie/week?page=1", "movie"),
+            ("/discover/tv?sort_by=popularity.desc"
+                + "&vote_count.gte=200"
+                + "&include_adult=false&page=1", "series"),
+            ("/discover/movie?sort_by=popularity.desc"
+                + "&vote_count.gte=300"
+                + "&include_adult=false&page=1", "movie"),
+        ]
+        var collected: [MetaPreview] = []
+        await withTaskGroup(of: [MetaPreview].self) { group in
+            for job in jobs {
+                group.addTask {
+                    guard let json = await tmdbGET(
+                            path: job.path, token: token,
+                            language: language),
+                          let results = json["results"]
+                            as? [[String: Any]]
+                    else { return [] }
+                    return results.compactMap { object in
+                        if let mediaType = object["media_type"]
+                            as? String,
+                           mediaType != "tv",
+                           mediaType != "movie" {
+                            return nil
+                        }
+                        guard var preview = tmdbPreview(
+                                object, type: job.type)
+                        else { return nil }
+                        let genreIDs =
+                            (object["genre_ids"]
+                                as? [NSNumber])?
+                            .map(\.intValue) ?? []
+                        preview.genres = tonightGenreNames(
+                            genreIDs, arabic: arabic)
+                        return preview
+                    }
+                }
+            }
+            for await items in group {
+                collected.append(contentsOf: items)
+            }
+        }
+        return collected.deduplicatedByTypeScopedID(limit: 120)
+    }
+
+    private static func tonightGenreNames(
+        _ ids: [Int], arabic: Bool) -> [String]? {
+        let english: [Int: String] = [
+            28: "Action", 12: "Adventure",
+            16: "Animation", 35: "Comedy", 80: "Crime",
+            99: "Documentary", 18: "Drama",
+            10751: "Family", 14: "Fantasy",
+            36: "History", 27: "Horror", 10402: "Music",
+            9648: "Mystery", 10749: "Romance",
+            878: "Sci-Fi", 10770: "TV Movie",
+            53: "Thriller", 10752: "War", 37: "Western",
+            10759: "Action & Adventure", 10762: "Kids",
+            10763: "News", 10764: "Reality",
+            10765: "Sci-Fi & Fantasy", 10766: "Soap",
+            10767: "Talk", 10768: "War & Politics",
+        ]
+        let arabicNames: [Int: String] = [
+            28: "أكشن", 12: "مغامرة", 16: "أنيميشن",
+            35: "كوميديا", 80: "جريمة", 99: "وثائقي",
+            18: "دراما", 10751: "عائلي", 14: "خيال",
+            36: "تاريخي", 27: "رعب", 10402: "موسيقى",
+            9648: "غموض", 10749: "رومانسي",
+            878: "خيال علمي", 10770: "فيلم تلفزيوني",
+            53: "إثارة", 10752: "حرب", 37: "غربي",
+            10759: "أكشن ومغامرة", 10762: "أطفال",
+            10763: "أخبار", 10764: "واقعي",
+            10765: "خيال علمي وخيال",
+            10766: "دراما يومية", 10767: "حواري",
+            10768: "حرب وسياسة",
+        ]
+        let names = ids.compactMap {
+            (arabic ? arabicNames : english)[$0]
+        }
+        return names.isEmpty ? nil : Array(names.prefix(4))
+    }
+
+    /// Identity tokens for one title/episode id in every
+    /// spelling the app stores: raw id (type-scoped), IMDb
+    /// (bare — one IMDb id is one work), TMDB numeric
+    /// (type-scoped — movie/series share the number space),
+    /// and episode forms reduced to their title. Two
+    /// titles are the same work iff their token sets meet.
+    private static func tonightTokens(
+        id: String, imdbID: String?, type: String
+    ) -> Set<String> {
+        var tokens: Set<String> = []
+        let canonical = AddonResource.canonicalType(type)
+        func add(_ raw: String, scopedType: String?) {
+            let value = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines).lowercased()
+            guard !value.isEmpty else { return }
+            if let scopedType {
+                tokens.insert(scopedType + "|" + value)
+            }
+            if let imdb = TraktIdentity.normalizedIMDb(value) {
+                tokens.insert("imdb|" + imdb)
+            }
+            if let tmdb = TraktIdentity.normalizedTMDB(value),
+               let scopedType {
+                tokens.insert(
+                    scopedType + "|tmdb:" + String(tmdb))
+            }
+            // Episode form tt…:S:E / tmdb:…:S:E reduces to
+            // its title tokens (series-scoped for TMDB).
+            let parts = value.split(separator: ":")
+                .map(String.init)
+            if parts.count >= 3,
+               Int(parts[parts.count - 2]) != nil,
+               Int(parts[parts.count - 1]) != nil {
+                let base = parts.dropLast(2)
+                    .joined(separator: ":")
+                if let imdb = TraktIdentity
+                    .normalizedIMDb(base) {
+                    tokens.insert("imdb|" + imdb)
+                }
+                if let tmdb = TraktIdentity
+                    .normalizedTMDB(base) {
+                    tokens.insert(
+                        "series|tmdb:" + String(tmdb))
+                }
+                tokens.insert("series|" + base)
+            }
+        }
+        add(id, scopedType: canonical)
+        if let imdbID { add(imdbID, scopedType: canonical) }
+        return tokens
+    }
+
+    /// Tokens of everything watched/finished or in أكمل
+    /// المشاهدة for the active profile: watched ids,
+    /// continue items (meta + video forms), saved progress
+    /// keys, and hidden-continue keys.
+    @MainActor
+    private static func tonightExcludedTokens(
+        store: AppStore) -> Set<String> {
+        let profile = store.activeProfile
+        var tokens: Set<String> = []
+        for videoID in profile.watchedVideoIDs {
+            // Bare watched id: episode forms scope
+            // themselves; a bare tmdb: id is a movie (a
+            // watched series is stored per episode).
+            let scoped = videoID.lowercased()
+                .hasPrefix("tmdb:")
+                && videoID.split(separator: ":").count == 2
+                ? "movie" : "series"
+            tokens.formUnion(tonightTokens(
+                id: videoID, imdbID: nil, type: scoped))
+            // IMDb watched ids also match bare, either type.
+            tokens.formUnion(tonightTokens(
+                id: videoID, imdbID: nil, type: "movie"))
+        }
+        for item in profile.continueItems {
+            tokens.formUnion(tonightTokens(
+                id: item.metaID, imdbID: nil, type: item.type))
+            tokens.formUnion(tonightTokens(
+                id: item.videoID, imdbID: item.metaID,
+                type: item.type))
+        }
+        for (videoID, progress) in profile.progress
+        where progress > 0 {
+            tokens.formUnion(tonightTokens(
+                id: videoID, imdbID: nil, type: "series"))
+            tokens.formUnion(tonightTokens(
+                id: videoID, imdbID: nil, type: "movie"))
+        }
+        for key in profile.hiddenContinue.keys {
+            // Stored as "type|metaID".
+            let parts = key.split(
+                separator: "|", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                tokens.formUnion(tonightTokens(
+                    id: parts[1], imdbID: nil, type: parts[0]))
+            }
+        }
+        return tokens
+    }
+
+    /// Duration text -> minutes. Handles "142 min",
+    /// "2h 22m", "142", Arabic "2 ساعة 22 دقيقة" /
+    /// "ساعتين" / "45 دقيقة", and clock forms "1:42" /
+    /// "1:42:30". Arabic-Indic digits are normalized.
+    /// Anything unparseable is nil (unknown), never a
+    /// guessed number.
     private static func runtimeMinutes(from raw: String?)
         -> Int? {
         guard let raw else { return nil }
-        let text = raw.lowercased()
+        var text = raw.lowercased()
+        // Normalize Arabic-Indic digits ٠-٩ to 0-9.
+        text = String(text.map { character in
+            if let value = character.unicodeScalars.first?
+                .value, (0x660...0x669).contains(value) {
+                return Character(
+                    UnicodeScalar(value - 0x660 + 48)!)
+            }
+            return character
+        })
         let numbers = text
             .components(separatedBy:
                 CharacterSet.decimalDigits.inverted)
             .compactMap(Int.init)
-        guard let first = numbers.first, first > 0 else {
-            return nil
-        }
-        if text.contains("h") {
-            let minutes = numbers.count > 1 ? numbers[1] : 0
-            let total = first * 60 + minutes
+        // Clock form H:MM[:SS] with no unit words.
+        if text.contains(":"),
+           !text.contains("h"), !text.contains("ساع"),
+           numbers.count >= 2,
+           text.allSatisfy({
+               $0.isNumber || $0 == ":" || $0.isWhitespace
+           }) {
+            let total = numbers[0] * 60 + numbers[1]
             return (1...1_440).contains(total) ? total : nil
         }
-        return (1...1_440).contains(first) ? first : nil
+        let hasHours = text.contains("h")
+            || text.contains("ساع") || text.contains("ساعة")
+        let hasMinutes = text.contains("min")
+            || text.contains("دقيق") || text.contains("دقائق")
+            || text.contains("m")
+        if hasHours {
+            // "ساعتين" with no digits means two hours.
+            if numbers.isEmpty, text.contains("ساعتين") {
+                return 120
+            }
+            guard let hours = numbers.first, hours > 0
+            else { return nil }
+            let minutes = numbers.count > 1 ? numbers[1] : 0
+            let total = hours * 60 + minutes
+            return (1...1_440).contains(total) ? total : nil
+        }
+        if hasMinutes || !numbers.isEmpty {
+            guard let first = numbers.first, first > 0
+            else { return nil }
+            return (1...1_440).contains(first) ? first : nil
+        }
+        return nil
     }
 
     /// Finale badge for an episode, from episode data + show status.
@@ -1739,13 +2151,15 @@ extension DiscoveryService {
     }
 }
 
-// MARK: - Trailer service (round 8 item 7, round 9 item 6)
+// MARK: - Trailer service (build 43: add-on direct + iTunes)
 
-/// A trailer DetailView can present: a direct stream plays
-/// in-app (build 42: including the official trailer's
-/// extracted googlevideo file, muted, never a redirect to
-/// the YouTube app); a bare YouTube id is reported only
-/// when extraction failed, as proof a trailer exists.
+/// A trailer DetailView can present: a direct add-on
+/// stream (or the iTunes preview clip) plays in-app,
+/// muted for previews, never a redirect out. A bare
+/// add-on ytId is carried as metadata only — proof a
+/// trailer exists on YouTube for the honest note; it is
+/// never extracted or played (build 43 deleted YouTube
+/// extraction entirely).
 struct TrailerInfo: Hashable {
     var directStream: AddonStream?
     var youtubeID: String?
@@ -1762,8 +2176,9 @@ struct TrailerInfo: Hashable {
 
 /// Result of the standalone "<title> Trailer" add-on search:
 /// a truly direct stream if one exists, else a
-/// Debrid-resolvable one, else proof a YouTube-only trailer
-/// exists. All nil = the search found no trailer title.
+/// Debrid-resolvable one, else ytId metadata only (proof
+/// a trailer exists; never played). All nil = the search
+/// found no trailer title.
 struct StandaloneTrailerResult {
     var direct: AddonStream?
     var debrid: AddonStream?
@@ -1782,31 +2197,39 @@ enum TrailerService {
     private static var iTunesCache:
         [String: (stream: AddonStream?, at: Date)] = [:]
 
-    /// Trailer for a loaded detail page, ranked by KIND
-    /// across every source (build 42): add-on
-    /// trailerStreams (direct or ytId), TMDB videos and
-    /// KinoCheck — Official Trailer > Trailer > Teaser >
-    /// Clip, whichever source carries it. A direct add-on
-    /// clip no longer beats the official YouTube trailer:
-    /// the official one is extracted to a playable file.
+    /// Bounded diagnostic log of trailer failure reasons
+    /// (build 43): reason strings only — never URLs,
+    /// tokens, add-on keys or titles. Newest last, capped
+    /// at 40 entries so a long session cannot grow it.
+    @MainActor
+    private(set) static var diagnosticLog: [String] = []
+
+    @MainActor
+    static func logDiagnostic(_ reason: String) {
+        diagnosticLog.append(reason)
+        if diagnosticLog.count > 40 {
+            diagnosticLog.removeFirst(
+                diagnosticLog.count - 40)
+        }
+    }
+
+    /// Trailer for a loaded detail page (build 43):
+    /// add-on trailerStreams only — best direct link by
+    /// kind (official full trailer first), then quality.
+    /// A ytId entry is metadata only (honest-note proof),
+    /// never extracted/played. The iTunes fallback is the
+    /// caller's last phase, after standalone/Debrid.
     @MainActor
     static func trailer(for detail: MetaDetail) async
         -> TrailerInfo? {
-        // Token presence in the key: a miss cached before the
-        // user saved a TMDB token must not stick for 30 min.
         let key = "\(detail.type):\(detail.id)"
             + "|\(detail.resolvedIMDbID ?? "")"
-            + "|tmdb:\(DiscoveryService.tmdbToken() != nil)"
         if let cached = cache[key],
            Date().timeIntervalSince(cached.at) < 1_800 {
             return cached.info
         }
-        async let official = officialTrailer(
-            metaIDs: [detail.id, detail.resolvedIMDbID]
-                .compactMap { $0 },
-            type: detail.type)
-        // Best add-on direct stream by kind, then quality.
-        let addonDirect = (detail.trailerStreams ?? [])
+        let streams = detail.trailerStreams ?? []
+        let addonDirect = streams
             .filter(DiscoveryService.isDirectTrailer)
             .min(by: {
                 let rank0 = DiscoveryService
@@ -1817,48 +2240,28 @@ enum TrailerService {
                 return StreamParser.parse($0).qualityRank
                     > StreamParser.parse($1).qualityRank
             })
-        let addonRank = addonDirect.map(
-            DiscoveryService.trailerLabelRank)
-        let officialBest = await official
-        var info: TrailerInfo?
-        var infoRank = 99
-        if let officialBest,
-           addonRank == nil
-            || officialBest.rank <= (addonRank ?? 99) {
-            info = TrailerInfo(
-                directStream: officialBest.stream,
-                name: officialBest.stream.title
-                    ?? officialBest.stream.name)
-            infoRank = officialBest.rank
-        } else if let addonDirect {
-            info = TrailerInfo(
-                directStream: addonDirect,
-                name: addonDirect.title ?? addonDirect.name)
-            infoRank = addonRank ?? 99
-        }
-        // Add-on ytId entries ranked the same way: an
-        // official-trailer ytId extracts and beats a
-        // lower-kind direct stream; if extraction fails it
-        // is still proof of a YouTube trailer.
-        let ytCandidates = (detail.trailerStreams ?? [])
-            .filter { $0.ytId != nil }
-            .sorted {
+        // Best ytId by kind, metadata only.
+        let ytMetadata = streams
+            .filter { !($0.ytId?.isEmpty ?? true) }
+            .min(by: {
                 DiscoveryService.trailerLabelRank($0)
                     < DiscoveryService.trailerLabelRank($1)
-            }
-        if let yt = ytCandidates.first,
-           let ytID = yt.ytId,
-           DiscoveryService.trailerLabelRank(yt) < infoRank {
-            if let extracted = await youtubeDirectStream(
-                videoID: ytID,
-                name: yt.title ?? yt.name) {
-                info = TrailerInfo(
-                    directStream: extracted.stream,
-                    name: yt.title ?? yt.name)
-            } else if info == nil {
-                info = TrailerInfo(youtubeID: ytID,
-                                   name: yt.title ?? yt.name)
-            }
+            })
+        var info: TrailerInfo?
+        if let addonDirect {
+            info = TrailerInfo(
+                directStream: addonDirect,
+                youtubeID: ytMetadata?.ytId,
+                name: addonDirect.title ?? addonDirect.name)
+        } else if let ytMetadata {
+            info = TrailerInfo(
+                youtubeID: ytMetadata.ytId,
+                name: ytMetadata.title ?? ytMetadata.name)
+            logDiagnostic(
+                "detail-trailer: addon ytId metadata only, no direct link")
+        } else {
+            logDiagnostic(
+                "detail-trailer: no addon trailer streams")
         }
         if cache.count > 60 {
             let oldest = cache.sorted {
@@ -1872,22 +2275,25 @@ enum TrailerService {
         return info
     }
 
-    /// Trailer for a catalog preview (poster focus / hero /
-    /// detail press): direct stream via add-on meta (which
-    /// itself falls back to a TMDB Vimeo direct trailer),
-    /// else TMDB videos (Vimeo direct, else YouTube key).
+    /// Trailer for a catalog preview: add-on direct link
+    /// via DiscoveryService (official full trailer
+    /// priority among direct links). iTunes is NOT run
+    /// here — the detail press path tries standalone and
+    /// Debrid phases before its iTunes last resort; the
+    /// poster/banner preview asks DiscoveryService for
+    /// the iTunes fallback itself.
     @MainActor
     static func trailer(for preview: MetaPreview,
                         store: AppStore) async -> TrailerInfo? {
         if let direct = await DiscoveryService.directTrailer(
-            for: preview, store: store) {
+            for: preview, store: store,
+            includeITunesFallback: false) {
             return TrailerInfo(directStream: direct,
                                name: direct.title ?? direct.name)
         }
-        return await tmdbTrailer(
-            metaIDs: [preview.id, preview.resolvedIMDbID]
-                .compactMap { $0 },
-            type: preview.type)
+        logDiagnostic(
+            "preview-trailer: no addon direct trailer")
+        return nil
     }
 
     @MainActor
@@ -1895,615 +2301,8 @@ enum TrailerService {
         cache.removeAll()
         standaloneCache.removeAll()
         iTunesCache.removeAll()
-        candidateCacheLock.withLock {
-            candidateCache.removeAll()
-        }
-        extractedCacheLock.withLock {
-            extractedCache.removeAll()
-        }
-        officialCacheLock.withLock {
-            officialCache.removeAll()
-        }
+        diagnosticLog.removeAll()
         DiscoveryService.clearTrailerCache()
-    }
-
-    // MARK: Official trailer (TMDB + KinoCheck -> playable file)
-
-    /// One official-source video candidate, ranked by kind
-    /// (0 official trailer … 3 clip/featurette).
-    private struct TrailerCandidate {
-        var rank: Int
-        var youtubeID: String?
-        var vimeoID: String?
-        var name: String?
-    }
-
-    private static let candidateCacheLock = NSLock()
-    nonisolated(unsafe) private static var candidateCache:
-        [String: (candidates: [TrailerCandidate], at: Date)]
-        = [:]
-    private static let extractedCacheLock = NSLock()
-    nonisolated(unsafe) private static var extractedCache:
-        [String: (stream: AddonStream, expiresAt: Date)] = [:]
-    private static let officialCacheLock = NSLock()
-    nonisolated(unsafe) private static var officialCache:
-        [String: (result: (stream: AddonStream, rank: Int)?,
-                  expiresAt: Date)] = [:]
-
-    /// The official trailer as a directly playable stream,
-    /// best kind first across TMDB videos and KinoCheck
-    /// (keyless, by TMDB/IMDb id): a YouTube official
-    /// trailer is extracted to its best video-only file
-    /// (≤1080p, muted preview needs no audio track), a
-    /// Vimeo one resolves via its public player config.
-    /// Teasers/clips are tried ONLY when no trailer-kind
-    /// candidate could be made playable. Best-effort
-    /// throughout: any failure returns nil and callers fall
-    /// back to add-on streams / poster — never a hang
-    /// (every request is timeout-bounded) and never a
-    /// watch page. Results (incl. misses, 10 min) cache;
-    /// extracted URLs cache until shortly before the
-    /// expiry YouTube itself reports.
-    static func officialTrailer(metaIDs: [String], type: String)
-        async -> (stream: AddonStream, rank: Int)? {
-        let key = "\(type)|" + metaIDs.joined(separator: "|")
-            + "|tmdb:\(DiscoveryService.tmdbToken() != nil)"
-        if let cached = officialCacheLock.withLock({
-            officialCache[key]
-        }), cached.expiresAt > Date() {
-            return cached.result
-        }
-        let candidates = await trailerCandidates(
-            metaIDs: metaIDs, type: type)
-        var result: (stream: AddonStream, rank: Int)?
-        var expiresAt = Date().addingTimeInterval(600)
-        // Bounded attempts, best kind first, deduped ids.
-        var tried: Set<String> = []
-        for candidate in candidates.prefix(6) {
-            if Task.isCancelled { break }
-            if let youtubeID = candidate.youtubeID {
-                guard tried.insert("yt:" + youtubeID).inserted
-                else { continue }
-                if let extracted = await youtubeDirectStream(
-                    videoID: youtubeID, name: candidate.name) {
-                    result = (extracted.stream, candidate.rank)
-                    expiresAt = extracted.expiresAt
-                    break
-                }
-            } else if let vimeoID = candidate.vimeoID {
-                guard tried.insert("vm:" + vimeoID).inserted
-                else { continue }
-                if let stream = await vimeoDirectStream(
-                    videoID: vimeoID, name: candidate.name) {
-                    result = (stream, candidate.rank)
-                    expiresAt = Date()
-                        .addingTimeInterval(1_800)
-                    break
-                }
-            }
-        }
-        if !Task.isCancelled {
-            officialCacheLock.withLock {
-                if officialCache.count > 80 {
-                    officialCache.removeAll()
-                }
-                officialCache[key] = (result, expiresAt)
-            }
-        }
-        return result
-    }
-
-    /// Ranked official candidates from TMDB + KinoCheck in
-    /// parallel, deduped by video id, best kind first.
-    /// Cached 30 min (candidates don't expire; the
-    /// extracted file URLs do, handled above).
-    private static func trailerCandidates(
-        metaIDs: [String], type: String
-    ) async -> [TrailerCandidate] {
-        let key = "\(type)|" + metaIDs.joined(separator: "|")
-            + "|tmdb:\(DiscoveryService.tmdbToken() != nil)"
-        if let cached = candidateCacheLock.withLock({
-            candidateCache[key]
-        }), Date().timeIntervalSince(cached.at) < 1_800 {
-            return cached.candidates
-        }
-        async let tmdb = tmdbVideoCandidates(
-            metaIDs: metaIDs, type: type)
-        async let kino = kinoCheckCandidates(
-            metaIDs: metaIDs, type: type)
-        var merged: [TrailerCandidate] = []
-        var indexByIdentity: [String: Int] = [:]
-        for candidate in (await tmdb) + (await kino) {
-            let identity = candidate.youtubeID
-                .map { "yt:" + $0 }
-                ?? candidate.vimeoID.map { "vm:" + $0 }
-            guard let identity else { continue }
-            // Same video from both sources: keep the
-            // better (lower) kind rank.
-            if let index = indexByIdentity[identity] {
-                if candidate.rank < merged[index].rank {
-                    merged[index] = candidate
-                }
-                continue
-            }
-            indexByIdentity[identity] = merged.count
-            merged.append(candidate)
-        }
-        merged.sort { $0.rank < $1.rank }
-        if !Task.isCancelled {
-            candidateCacheLock.withLock {
-                if candidateCache.count > 80 {
-                    candidateCache.removeAll()
-                }
-                candidateCache[key] = (merged, Date())
-            }
-        }
-        return merged
-    }
-
-    /// TMDB videos (ar-SA + en-US) as ranked candidates.
-    /// Needs the user's saved TMDB token; without one this
-    /// is empty and KinoCheck (keyless) still applies.
-    private static func tmdbVideoCandidates(
-        metaIDs: [String], type: String
-    ) async -> [TrailerCandidate] {
-        guard let token = DiscoveryService.tmdbToken()
-        else { return [] }
-        var tmdbID: Int?
-        for metaID in metaIDs where tmdbID == nil {
-            tmdbID = await DiscoveryService.resolveTMDBID(
-                metaID: metaID,
-                type: AddonResource.canonicalType(type),
-                token: token)
-        }
-        guard let tmdbID else { return [] }
-        let kind = AddonResource.canonicalType(type) == "series"
-            ? "tv" : "movie"
-        var seen: Set<String> = []
-        var candidates: [TrailerCandidate] = []
-        for language in ["ar-SA", "en-US"] {
-            guard let json = await DiscoveryService.tmdbGET(
-                path: "/\(kind)/\(tmdbID)/videos", token: token,
-                language: language),
-                  let results = json["results"]
-                    as? [[String: Any]]
-            else { continue }
-            for video in results.prefix(100) {
-                guard let site = video["site"] as? String,
-                      let key = video["key"] as? String,
-                      seen.insert(site + "|" + key).inserted
-                else { continue }
-                let videoType = video["type"] as? String ?? ""
-                let official = video["official"] as? Bool
-                    ?? false
-                let name = (video["name"] as? String)
-                    .map { String($0.prefix(200)) }
-                let rank: Int
-                switch videoType {
-                case "Trailer":
-                    rank = official ? 0 : 1
-                case "Teaser":
-                    rank = 2
-                default:
-                    // Clip / Featurette / Behind the
-                    // Scenes / Bloopers / Opening Credits.
-                    rank = 3
-                }
-                // A name that says "Official Trailer" is
-                // official even if the flag is missing.
-                let labelRank = DiscoveryService
-                    .trailerLabelRank(label: name ?? "")
-                let effective = videoType == "Trailer"
-                    ? min(rank, labelRank) : rank
-                if site == "YouTube", Self.isValidYouTubeID(key) {
-                    candidates.append(TrailerCandidate(
-                        rank: effective, youtubeID: key,
-                        name: name))
-                } else if site == "Vimeo" {
-                    candidates.append(TrailerCandidate(
-                        rank: effective, vimeoID: key,
-                        name: name))
-                }
-            }
-        }
-        return candidates
-    }
-
-    /// KinoCheck (api.kinocheck.com, no key, ~1000 req/day
-    /// per client): official trailers by TMDB or IMDb id.
-    /// `trailer` is their auto-selected sole-Trailer video
-    /// (rank 0); `videos` adds the rest, Trailer before
-    /// Teaser; clips/featurettes are excluded at the
-    /// source via `categories`.
-    private static func kinoCheckCandidates(
-        metaIDs: [String], type: String
-    ) async -> [TrailerCandidate] {
-        let isSeries = AddonResource.canonicalType(type)
-            == "series"
-        var query: URLQueryItem?
-        for metaID in metaIDs where query == nil {
-            if metaID.hasPrefix("tmdb:"),
-               let head = metaID.dropFirst(5)
-                .split(separator: ":").first,
-               let value = Int(head),
-               (1...999_999_999).contains(value) {
-                query = URLQueryItem(name: "tmdb_id",
-                                     value: String(value))
-            }
-        }
-        if query == nil {
-            for metaID in metaIDs where query == nil {
-                let imdb = metaID
-                    .trimmingCharacters(in: .whitespaces)
-                    .lowercased()
-                let digits = imdb.dropFirst(2)
-                if imdb.hasPrefix("tt"),
-                   (7...10).contains(digits.count),
-                   digits.allSatisfy({ $0.isNumber }) {
-                    query = URLQueryItem(name: "imdb_id",
-                                         value: imdb)
-                }
-            }
-        }
-        guard let query else { return [] }
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "api.kinocheck.com"
-        components.path = isSeries ? "/shows" : "/movies"
-        components.queryItems = [
-            query,
-            URLQueryItem(name: "language", value: "en"),
-            URLQueryItem(name: "categories",
-                         value: "Trailer,Teaser"),
-        ]
-        guard let url = components.url else { return [] }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 8
-        request.setValue("application/json",
-                         forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await BoundedHTTP.data(
-                for: request, limit: 1_000_000),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(
-                with: data) as? [String: Any]
-        else { return [] }
-        var candidates: [TrailerCandidate] = []
-        func add(_ video: [String: Any], rank: Int) {
-            guard let youtubeID = video["youtube_video_id"]
-                    as? String,
-                  Self.isValidYouTubeID(youtubeID)
-            else { return }
-            let name = (video["title"] as? String)
-                .map { String($0.prefix(200)) }
-            candidates.append(TrailerCandidate(
-                rank: rank, youtubeID: youtubeID, name: name))
-        }
-        if let trailer = json["trailer"] as? [String: Any] {
-            add(trailer, rank: 0)
-        }
-        for video in (json["videos"] as? [[String: Any]])
-            ?? [] {
-            let categories = (video["categories"]
-                as? [String]) ?? []
-            let title = (video["title"] as? String) ?? ""
-            if categories.contains("Trailer") {
-                add(video, rank: DiscoveryService
-                    .trailerLabelRank(label: title) == 0
-                    ? 0 : 1)
-            } else if categories.contains("Teaser") {
-                add(video, rank: 2)
-            }
-            // Clip/Featurette-only entries never enter.
-        }
-        return candidates
-    }
-
-    private static func isValidYouTubeID(_ key: String) -> Bool {
-        (6...20).contains(key.count)
-            && key.allSatisfy {
-                $0.isLetter || $0.isNumber
-                    || $0 == "-" || $0 == "_"
-            }
-    }
-
-    /// Best silent-playable file for a YouTube video via
-    /// the innertube player API (the approach yt-dlp's
-    /// clients use): try embedded-TV, Android and iOS
-    /// client identities until one returns plain-URL
-    /// formats, then pick the best VIDEO-ONLY mp4/avc1
-    /// format ≤1080p (the preview is muted, so no audio
-    /// track is needed; avc1 because tvOS AVPlayer cannot
-    /// decode VP9/AV1 in mp4). Formats offered only as
-    /// signatureCipher are skipped — no deciphering.
-    /// Any refusal (age/region/embed block, LOGIN_REQUIRED,
-    /// bot check) just moves to the next client, then nil.
-    private static func youtubeDirectStream(
-        videoID: String, name: String?
-    ) async -> (stream: AddonStream, expiresAt: Date)? {
-        guard Self.isValidYouTubeID(videoID) else { return nil }
-        if let cached = extractedCacheLock.withLock({
-            extractedCache[videoID]
-        }), cached.expiresAt > Date() {
-            return cached
-        }
-        struct Client {
-            var name: String
-            var version: String
-            var numericID: String
-            var userAgent: String
-            var extra: [String: Any]
-        }
-        let clients: [Client] = [
-            Client(
-                name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                version: "2.0", numericID: "85",
-                userAgent: "Mozilla/5.0 (PlayStation 4 3.11) "
-                    + "AppleWebKit/537.73 (KHTML, like Gecko)",
-                extra: ["thirdParty": [
-                    "embedUrl": "https://www.youtube.com/"]]),
-            Client(
-                name: "ANDROID", version: "19.09.37",
-                numericID: "3",
-                userAgent: "com.google.android.youtube/"
-                    + "19.09.37 (Linux; U; Android 11) gzip",
-                extra: ["androidSdkVersion": 30]),
-            Client(
-                name: "IOS", version: "19.09.3",
-                numericID: "5",
-                userAgent: "com.google.ios.youtube/19.09.3 "
-                    + "(iPhone16,2; U; CPU iOS 17_5_1 "
-                    + "like Mac OS X)",
-                extra: ["deviceModel": "iPhone16,2"]),
-        ]
-        for client in clients {
-            if Task.isCancelled { return nil }
-            if let found = await youtubePlayerFormats(
-                videoID: videoID, name: name, client: (
-                    name: client.name,
-                    version: client.version,
-                    numericID: client.numericID,
-                    userAgent: client.userAgent,
-                    extra: client.extra)) {
-                extractedCacheLock.withLock {
-                    if extractedCache.count > 80 {
-                        extractedCache.removeAll()
-                    }
-                    extractedCache[videoID] = found
-                }
-                return found
-            }
-        }
-        return nil
-    }
-
-    private static func youtubePlayerFormats(
-        videoID: String, name: String?,
-        client: (name: String, version: String,
-                 numericID: String, userAgent: String,
-                 extra: [String: Any])
-    ) async -> (stream: AddonStream, expiresAt: Date)? {
-        var clientObject: [String: Any] = [
-            "clientName": client.name,
-            "clientVersion": client.version,
-            "hl": "en", "gl": "US",
-        ]
-        for (key, value) in client.extra {
-            clientObject[key] = value
-        }
-        let body: [String: Any] = [
-            "context": ["client": clientObject],
-            "videoId": videoID,
-            "playbackContext": [
-                "contentPlaybackContext": [
-                    "html5Preference": "HTML5_PREF_WANTS"]],
-            "racyCheckOk": true,
-            "contentCheckOk": true,
-        ]
-        guard let payload = try? JSONSerialization.data(
-                withJSONObject: body),
-              let url = URL(string:
-                "https://www.youtube.com/youtubei/v1/player"
-                + "?prettyPrint=false")
-        else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = payload
-        request.timeoutInterval = 10
-        request.setValue("application/json",
-                         forHTTPHeaderField: "Content-Type")
-        request.setValue(client.userAgent,
-                         forHTTPHeaderField: "User-Agent")
-        request.setValue(client.numericID,
-                         forHTTPHeaderField:
-                            "X-YouTube-Client-Name")
-        request.setValue(client.version,
-                         forHTTPHeaderField:
-                            "X-YouTube-Client-Version")
-        guard let (data, response) = try? await BoundedHTTP.data(
-                for: request, limit: 4_000_000),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(
-                with: data) as? [String: Any],
-              let status = (json["playabilityStatus"]
-                as? [String: Any])?["status"] as? String,
-              status == "OK",
-              let streaming = json["streamingData"]
-                as? [String: Any]
-        else { return nil }
-        let adaptive = (streaming["adaptiveFormats"]
-            as? [[String: Any]]) ?? []
-        let muxed = (streaming["formats"]
-            as? [[String: Any]]) ?? []
-        // Video-only first (adaptive without audio), muxed
-        // only as a last resort; both mp4/avc1, plain URL,
-        // googlevideo host, ≤1080p preferred.
-        func best(in formats: [[String: Any]],
-                  videoOnly: Bool)
-            -> (height: Int, bitrate: Int, url: String)? {
-            var winner: (height: Int, bitrate: Int, url: String)?
-            for format in formats {
-                guard let mime = format["mimeType"] as? String,
-                      mime.hasPrefix("video/mp4"),
-                      mime.contains("avc1"),
-                      let rawURL = format["url"] as? String,
-                      let parsed = URL(string: rawURL),
-                      parsed.scheme?.lowercased() == "https",
-                      let host = parsed.host?.lowercased(),
-                      host == "googlevideo.com"
-                        || host.hasSuffix(".googlevideo.com")
-                else { continue }
-                let hasAudio = format["audioQuality"] != nil
-                    || format["audioSampleRate"] != nil
-                guard hasAudio != videoOnly else { continue }
-                let height = (format["height"] as? NSNumber)?
-                    .intValue ?? 0
-                guard height > 0 else { continue }
-                let bitrate = (format["bitrate"] as? NSNumber)?
-                    .intValue ?? 0
-                // Cap at 1080: taller formats score below
-                // every ≤1080 one, smallest overshoot first.
-                let capped = height > 1080
-                    ? 1080 - (height - 1080) : height
-                if winner == nil
-                    || capped > (winner?.height ?? 0)
-                    || (capped == winner?.height
-                        && bitrate > (winner?.bitrate ?? 0)) {
-                    winner = (capped, bitrate, rawURL)
-                }
-            }
-            return winner
-        }
-        guard let chosen = best(in: adaptive, videoOnly: true)
-                ?? best(in: muxed, videoOnly: false)
-        else { return nil }
-        let expiresSeconds: Double = {
-            if let number = streaming["expiresInSeconds"]
-                as? NSNumber {
-                return number.doubleValue
-            }
-            if let text = streaming["expiresInSeconds"]
-                as? String, let value = Double(text) {
-                return value
-            }
-            return 3_600
-        }()
-        // Refresh two minutes before YouTube's own expiry.
-        let ttl = min(max(expiresSeconds - 120, 300), 21_600)
-        let stream = AddonStream(
-            name: "YouTube",
-            title: name ?? "Official Trailer",
-            url: chosen.url,
-            behaviorHints: AddonStream.BehaviorHints(
-                proxyHeaders: AddonStream.BehaviorHints
-                    .ProxyHeaders(request: [
-                        "User-Agent": client.userAgent])))
-        return (stream, Date().addingTimeInterval(ttl))
-    }
-
-    /// TMDB/KinoCheck trailer for callers that only need
-    /// TrailerInfo: the playable official stream when
-    /// extraction works, else the best YouTube id as proof
-    /// a trailer exists (never opened as a watch page).
-    static func tmdbTrailer(metaIDs: [String], type: String)
-        async -> TrailerInfo? {
-        if let official = await officialTrailer(
-            metaIDs: metaIDs, type: type) {
-            return TrailerInfo(
-                directStream: official.stream,
-                name: official.stream.title)
-        }
-        let candidates = await trailerCandidates(
-            metaIDs: metaIDs, type: type)
-        if let best = candidates.first(where: {
-            $0.youtubeID != nil
-        }), let youtubeID = best.youtubeID {
-            return TrailerInfo(youtubeID: youtubeID,
-                               name: best.name)
-        }
-        return nil
-    }
-
-    /// Direct file for a public Vimeo video, only when Vimeo's
-    /// own public player config (the JSON the official embed
-    /// player itself loads, no auth/cookies) explicitly lists
-    /// a progressive MP4 / HLS file. Any refusal (401/403,
-    /// private, domain-restricted) or a config without files
-    /// returns nil — nothing is bypassed and the watch page
-    /// is never scraped or opened.
-    private static func vimeoDirectStream(
-        videoID rawID: String, name: String?
-    ) async -> AddonStream? {
-        // TMDB Vimeo keys are the numeric video id; anything
-        // else is not interpolated into a URL.
-        let id = rawID.trimmingCharacters(in: .whitespaces)
-        guard (5...15).contains(id.count),
-              id.allSatisfy({ $0.isNumber }),
-              let url = URL(string:
-                "https://player.vimeo.com/video/\(id)/config")
-        else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 10
-        request.setValue("application/json",
-                         forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await BoundedHTTP.data(
-                for: request, limit: 2_000_000),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(
-                with: data) as? [String: Any],
-              let requestObject = json["request"]
-                as? [String: Any],
-              let files = requestObject["files"]
-                as? [String: Any]
-        else { return nil }
-
-        func validated(_ raw: String?) -> String? {
-            guard let raw,
-                  let parsed = URL(string: raw),
-                  parsed.scheme?.lowercased() == "https",
-                  let host = parsed.host?.lowercased(),
-                  host.hasSuffix(".vimeocdn.com")
-                    || host.hasSuffix(".akamaized.net")
-                    || host.hasSuffix(".cloudfront.net")
-            else { return nil }
-            return raw
-        }
-        // Best progressive MP4 the config offers (≤1080p is
-        // plenty for a trailer; taller renditions only waste
-        // bandwidth on the TV).
-        var best: (height: Int, url: String)?
-        for entry in (files["progressive"]
-            as? [[String: Any]]) ?? [] {
-            let mime = (entry["mime"] as? String) ?? ""
-            guard mime.isEmpty || mime.contains("mp4"),
-                  let fileURL = validated(entry["url"] as? String)
-            else { continue }
-            let height = (entry["height"] as? NSNumber)?
-                .intValue ?? 0
-            let capped = height > 1080 ? 1080 - (height - 1080)
-                : height
-            if best == nil || capped > (best?.height ?? 0) {
-                best = (capped, fileURL)
-            }
-        }
-        if let best {
-            return AddonStream(
-                name: "Vimeo",
-                title: name ?? "Trailer",
-                url: best.url)
-        }
-        // HLS playlist from the same public config.
-        if let hls = files["hls"] as? [String: Any],
-           let playlist = validated(
-            (hls["cdns"] as? [String: Any])?.values
-                .compactMap { ($0 as? [String: Any])?["url"]
-                    as? String }.first
-                ?? (hls["url"] as? String)) {
-            return AddonStream(
-                name: "Vimeo",
-                title: name ?? "Trailer",
-                url: playlist)
-        }
-        return nil
     }
 
     // MARK: Standalone "<title> Trailer" add-on search
@@ -2624,9 +2423,10 @@ enum TrailerService {
                     $0.isDebridResolvable
                 }
             }
+            // ytId: metadata only, never played.
             if result.youtubeID == nil {
                 result.youtubeID = streams.first {
-                    $0.ytId != nil
+                    !($0.ytId?.isEmpty ?? true)
                 }?.ytId
             }
         }
@@ -2637,6 +2437,11 @@ enum TrailerService {
             for stale in oldest {
                 standaloneCache.removeValue(forKey: stale)
             }
+        }
+        if result.direct == nil, result.debrid == nil {
+            logDiagnostic(result.youtubeID != nil
+                ? "standalone-trailer: ytId metadata only"
+                : "standalone-trailer: no trailer title found")
         }
         // A cancelled sweep must not cache a false miss.
         if !Task.isCancelled {
@@ -2747,7 +2552,10 @@ enum TrailerService {
             !containsArabic($0) && containsArabic($1)
         }
         ordered = Array(ordered.prefix(2))
-        guard !ordered.isEmpty else { return nil }
+        guard !ordered.isEmpty else {
+            logDiagnostic("itunes-preview: no title to search")
+            return nil
+        }
         let key = "\(type)|" + ordered.joined(separator: "|")
             + "|\(year ?? 0)"
         if let cached = iTunesCache[key],
@@ -2775,6 +2583,10 @@ enum TrailerService {
             for stale in oldest {
                 iTunesCache.removeValue(forKey: stale)
             }
+        }
+        if found == nil, !Task.isCancelled {
+            logDiagnostic(
+                "itunes-preview: no exact title/year match")
         }
         if !Task.isCancelled {
             iTunesCache[key] = (found, Date())

@@ -5048,14 +5048,15 @@ struct SignOutSidebarLabel: View {
             RoundedRectangle(
                 cornerRadius: SettingsMetrics.cardRadius,
                 style: .continuous)
-                .fill(isFocused
-                      ? Color.white.opacity(0.18) : .clear)
+                // Build 43: no wash behind the focused
+                // row; border inside the bounds.
+                .fill(Color.clear)
                 .overlay(
                     RoundedRectangle(
                         cornerRadius:
                             SettingsMetrics.cardRadius,
                         style: .continuous)
-                        .stroke(isFocused
+                        .strokeBorder(isFocused
                                 ? Color(red: 233 / 255,
                                         green: 196 / 255,
                                         blue: 106 / 255)
@@ -5098,23 +5099,20 @@ struct SettingsSectionLabel: View {
         .background(
             RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
                              style: .continuous)
-                // Selected = bold text only; the fill is
-                // the cursor's alone (a selected fill was
-                // the stuck second indicator).
-                .fill(isFocused ? Color.white.opacity(0.18)
-                      : Color.clear))
+                // Selected = bold text only; build 43:
+                // no fill wash under focus either — the
+                // inside border is the cursor.
+                .fill(Color.clear))
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         style: .continuous)
-                        .stroke(isFocused
+                        .strokeBorder(isFocused
                                 ? Color(red: 233 / 255,
                                         green: 196 / 255,
                                         blue: 106 / 255)
                                 : Color.white.opacity(0.10),
                                 lineWidth: isFocused ? 3 : 1))
-        .shadow(color: isFocused ? Color.black.opacity(0.45) : .clear,
-                radius: 18, y: 4)
         .scaleEffect(isFocused ? 1.03 : 1.0)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
@@ -5152,13 +5150,10 @@ private struct SettingsGlassFocusButtonStyle: ButtonStyle {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(Color(red: 233 / 255,
+                        .strokeBorder(Color(red: 233 / 255,
                                       green: 196 / 255,
                                       blue: 106 / 255),
                                 lineWidth: ring && isFocused ? 3 : 0))
-                .shadow(color: isFocused
-                        ? Color.black.opacity(0.45) : .clear,
-                        radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98
                              : (isFocused ? max(scale, 1.0) : 1))
@@ -5211,13 +5206,10 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.chipRadius,
                         style: .continuous)
-                        .stroke(Color(red: 233 / 255,
+                        .strokeBorder(Color(red: 233 / 255,
                                       green: 196 / 255,
                                       blue: 106 / 255),
                                 lineWidth: isFocused ? 3 : 0))
-                .shadow(color: isFocused
-                        ? Color.black.opacity(0.45) : .clear,
-                        radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? 1.03 : 1))
                 .opacity(isEnabled ? 1 : 0.45)

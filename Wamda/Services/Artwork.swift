@@ -202,9 +202,16 @@ enum ArtworkURL {
 enum ArtworkLoadPriority: Sendable {
     case visible
     case prefetch
+    /// Build 43, item 7: the CURRENT title's clearlogo in
+    /// the player session only. Jumps the fetch queue
+    /// (evicting prefetch) and bypasses the negative
+    /// cache, so a transient failure moments earlier does
+    /// not block the player's capped retry for five
+    /// minutes. Nothing else may use this priority.
+    case playerLogo
 
     var gatePriority: GatePriority {
-        self == .visible ? .high : .low
+        self == .prefetch ? .low : .high
     }
 }
 
@@ -372,14 +379,15 @@ final class ArtworkImageCache: @unchecked Sendable {
                 inFlight[key] = existing
                 return .joined(existing.task)
             }
-            if let failedAt = failures[urlString],
+            if priority != .playerLogo,
+               let failedAt = failures[urlString],
                Date().timeIntervalSince(failedAt)
                    < Self.failureTTL {
                 return .recentlyFailed
             }
             let taskPriority: TaskPriority =
-                priority == .visible
-                ? .userInitiated : .utility
+                priority == .prefetch
+                ? .utility : .userInitiated
             let task = Task.detached(
                 priority: taskPriority) { [self] in
                 await self.fetch(
@@ -482,7 +490,7 @@ final class ArtworkImageCache: @unchecked Sendable {
             try await fetchGate.acquire(
                 priority: priority.gatePriority,
                 maxWaiters: Self.maxQueuedFetches,
-                evictLowerPriority: priority == .visible)
+                evictLowerPriority: priority != .prefetch)
         } catch is ConcurrencyGateError {
             return .dropped
         } catch {

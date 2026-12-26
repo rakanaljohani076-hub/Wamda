@@ -93,6 +93,8 @@ struct HomeView: View {
     /// then covers the load). Local rows still render.
     var deferHeavyLoad: Bool = false
     @EnvironmentObject private var store: AppStore
+    /// Foreground return re-checks trending age (build 43).
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.wamdaLeadingChromeInset)
     private var leadingChromeInset
     @State private var rowItems: [String: [MetaPreview]] = [:]
@@ -214,6 +216,26 @@ struct HomeView: View {
     /// entirely (no gap, no focus stop).
     @State private var tmdbTrendingSeries: [MetaPreview] = []
     @State private var tmdbTrendingMovies: [MetaPreview] = []
+    /// Build 43 trending refresh: identity (profile + kids
+    /// + language + token fingerprint) the showing rows
+    /// were fetched under. A publish whose identity no
+    /// longer matches is dropped, so adult trending can
+    /// never land on a kids profile (or another profile /
+    /// token / language) after a mid-flight switch.
+    @State private var trendingIdentityKey: String?
+    /// Fresh trending sides waiting for focus to leave the
+    /// trending rows: publishing under the cursor would
+    /// swap posters mid-navigation. Nil side = no update
+    /// for that side; the old side stays until a non-empty
+    /// new one is actually published.
+    @State private var pendingTrendingSeries: [MetaPreview]?
+    @State private var pendingTrendingMovies: [MetaPreview]?
+    @State private var pendingTrendingIdentity: String?
+    /// Set when tonight opens; consumed by the next Home
+    /// appear after it closes to restore focus to the
+    /// tonight button (scroll position is Home's own and
+    /// survives the cover untouched).
+    @State private var returningFromTonight = false
     /// Clearlogos fetched from TMDB images for banner
     /// titles whose add-on meta carries no `logo`, keyed by
     /// typeScopedID. Attempted ids are remembered so a
@@ -1597,7 +1619,9 @@ struct HomeView: View {
     /// under the cursor, and resting on it previews its
     /// trailer instead. Manual left/right always works.
     private var rotationPaused: Bool {
-        focusBlocked || deferHeavyLoad
+        // Build 43: banner rotation pauses while tonight
+        // covers Home (it must not churn behind the cover).
+        showTonight || focusBlocked || deferHeavyLoad
             || focus != nil || previewTrailer != nil
             || heroCandidates.count < 2
             || !store.settings.showHeroBanner
@@ -1905,6 +1929,12 @@ struct HomeView: View {
         .task(id: tmdbLoadSignature) {
             await loadTMDBHomeContent()
         }
+        // Weekly trending on its own 75-minute cadence
+        // (build 43), independent of the load above; the
+        // age gate inside makes restarts harmless.
+        .task(id: tmdbLoadSignature) {
+            await trendingRefreshLoop()
+        }
         // Clearlogo for the title now on the banner
         // (and record it as seen for the next launch —
         // the task also runs for the first title, which
@@ -1992,12 +2022,23 @@ struct HomeView: View {
             homeFocusBanner()
         }
         )
-        .sheet(isPresented: $showTonight) {
-            TonightView().environmentObject(store)
+        // Build 43: tonight is a full-screen cover (not a
+        // sheet), with its own NavigationStack inside; the
+        // work page pushes within tonight, never onto Home.
+        .fullScreenCover(isPresented: $showTonight) {
+            TonightView(onClose: { showTonight = false })
+                .environmentObject(store)
         }
         )
         .onChange(of: showTonight) { _, shown in
             homeShowTonightChanged(shown: shown)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Foreground return: age-gated trending check
+            // (no fetch unless a side is 75+ min old).
+            if phase == .active {
+                Task { await refreshTrendingIfStale() }
+            }
         }
         )
         )
@@ -2084,6 +2125,9 @@ struct HomeView: View {
                 bannerPinnedHero = nil
                 scheduleFocusWatchdog()
             }
+            // Deferred trending publish lands once focus is
+            // out of the trending rows.
+            flushPendingTrending()
             if newFocus == .banner {
                 // Resting on the banner previews its trailer.
                 if let hero = displayedHero {
@@ -2104,14 +2148,25 @@ struct HomeView: View {
             }
             }
 
-    private func homeShowTonightChanged(shown: Bool) {            // Sheet dismissal can drop focus to nil; land
-            // back on Tonight instead of stranding arrows.
-            if !shown, focus == nil, homeVisible,
-               !chromeOwnsFocus {
+    private func homeShowTonightChanged(shown: Bool) {
+            // Raise tonight-open to the root (AppStore) so
+            // RootView stays silent on Back/exit, holds the
+            // screensaver, disarms double-back and confines
+            // hold-to-scroll while the cover is up.
+            store.isTonightOpen = shown
+            if shown {
+                returningFromTonight = true
+                stopPreview()
+            } else {
+                // Focus restoration: back on the tonight
+                // button. Home (and its scroll position) was
+                // never destroyed under the cover; only focus
+                // needs landing. Deferred past the dismissal
+                // transition, and never yanked from chrome.
                 DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.25) {
-                    if focus == nil, homeVisible,
-                       !chromeOwnsFocus, !focusBlocked {
+                    deadline: .now() + 0.35) {
+                    if !showTonight, !chromeOwnsFocus,
+                       !focusBlocked {
                         focus = .tonight
                     }
                 }
@@ -2207,6 +2262,12 @@ struct HomeView: View {
                Date().timeIntervalSince(lastCatalogAttempt) > 30 {
                 reloadToken += 1
             }
+            if returningFromTonight, !showTonight {
+                returningFromTonight = false
+                if !chromeOwnsFocus, !focusBlocked {
+                    focus = .tonight
+                }
+            }
             claimInitialFocusIfNeeded()
             }
 
@@ -2234,7 +2295,18 @@ struct HomeView: View {
             // reloads from cache for the new profile.
             tmdbPlatforms = [:]
             tmdbHeroItems = []
+            // Trending belongs to the old profile identity;
+            // the refresher reloads it for the new one
+            // (kids: never).
+            tmdbTrendingSeries = []
+            tmdbTrendingMovies = []
+            pendingTrendingSeries = nil
+            pendingTrendingMovies = nil
+            pendingTrendingIdentity = nil
+            trendingIdentityKey = nil
+            returningFromTonight = false
             showTonight = false
+            store.isTonightOpen = false
             loadLocalRows()
             refreshRowsNow()
             if let lastHomeFocus,
@@ -2248,6 +2320,12 @@ struct HomeView: View {
 
     private func homeBodyHandler8() {            tmdbPlatforms = [:]
             tmdbHeroItems = []
+            tmdbTrendingSeries = []
+            tmdbTrendingMovies = []
+            pendingTrendingSeries = nil
+            pendingTrendingMovies = nil
+            pendingTrendingIdentity = nil
+            trendingIdentityKey = nil
             loadLocalRows()
             refreshRowsNow()
             }
@@ -2594,7 +2672,12 @@ struct HomeView: View {
                 FocusTrailerPreviewView(
                     url: url,
                     headers: trailer.requestHeaders,
-                    mode: store.settings.focusPreviewMode)
+                    mode: store.settings.focusPreviewMode,
+                    onFailure: {
+                        if previewTrailer?.url == trailer.url {
+                            stopPreview()
+                        }
+                    })
                     .frame(maxWidth: .infinity)
                     .frame(height: artworkHeight)
                     .transition(.opacity)
@@ -2771,14 +2854,10 @@ struct HomeView: View {
                 .padding(.vertical, 12)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(focus == .banner
-                              ? AnyShapeStyle(
-                                  store.palette.focusFillColor)
-                              : AnyShapeStyle(
-                                  Material.ultraThinMaterial)))
+                        .fill(Material.ultraThinMaterial))
                 .overlay(
                     Capsule(style: .continuous)
-                        .stroke(
+                        .strokeBorder(
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(
@@ -2791,10 +2870,6 @@ struct HomeView: View {
                                 endPoint: .bottomTrailing),
                             lineWidth: focus == .banner
                                 ? 2.5 : 1.5))
-                .shadow(color: focus == .banner
-                        ? Color.white.opacity(0.35)
-                        : .clear,
-                        radius: 14, y: 3)
             if store.isInMyList(metaID: meta.id) {
                 Label(store.tr("في قائمتي", "In My List"),
                       systemImage: "bookmark.fill")
@@ -3458,11 +3533,13 @@ struct HomeView: View {
 
     /// Banner trailer dwell: resting on the banner for the
     /// configured delay (off/1/3/5 s, default 3) plays its
-    /// trailer muted over the artwork (direct streams only;
-    /// YouTube-only trailers simply don't preview). No
-    /// history/Trakt pollution. The trailer
-    /// lookup runs during the wait so playback starts right at
-    /// the delay; moving focus cancels both.
+    /// trailer muted over the artwork (add-on direct link,
+    /// else iTunes 30-second preview; ytId-only never
+    /// previews). No history/Trakt pollution. The lookup
+    /// starts only after a 0.6 s focus rest (continuous
+    /// scroll protection) and runs during the remaining
+    /// wait so playback starts right at the delay; moving
+    /// focus cancels both.
     private func schedulePreview(for item: MetaPreview) {
         previewTask?.cancel()
         // Never dwell/play behind the splash or profile
@@ -3483,10 +3560,19 @@ struct HomeView: View {
         }
         stopPreview()
         previewTask = Task { @MainActor in
+            // 0.6 s focus-rest gate before fetching.
+            let rest = min(0.6, delay)
+            try? await Task.sleep(
+                nanoseconds: UInt64(rest * 1_000_000_000))
+            guard !Task.isCancelled, focus == .banner,
+                  displayedHero?.typeScopedID
+                    == item.typeScopedID else { return }
             async let fetchedTrailer = DiscoveryService.directTrailer(
                 for: item, store: store)
-            try? await Task.sleep(
-                nanoseconds: UInt64(delay * 1_000_000_000))
+            if delay > rest {
+                try? await Task.sleep(nanoseconds: UInt64(
+                    (delay - rest) * 1_000_000_000))
+            }
             guard !Task.isCancelled,
                   let trailer = await fetchedTrailer else { return }
             // Still resting on this exact banner title?
@@ -3495,15 +3581,10 @@ struct HomeView: View {
             guard !Task.isCancelled, focus == .banner,
                   displayedHero?.typeScopedID
                     == item.typeScopedID else { return }
-            // Direct media only. DiscoveryService accepts
-            // any http(s) trailer URL (isPlayable), including
-            // a YouTube/Vimeo WATCH PAGE or an .html link:
-            // AVPlayer then fails silently on the HTML and
-            // the preview looks simply dead (black layer
-            // over the artwork). DetailView already filters
-            // these (isDirectTrailer); Home must too — and
-            // must not publish a preview whose URL does not
-            // even parse, which also pinned rotationPaused.
+            // Direct media only: a watch page or .html
+            // link fails silently in AVPlayer (black layer
+            // over the artwork), and a preview whose URL
+            // does not parse pinned rotationPaused.
             guard Self.isDirectPreviewTrailer(trailer)
             else { return }
             withAnimation {
@@ -3514,10 +3595,9 @@ struct HomeView: View {
     }
 
     /// A trailer URL AVPlayer can actually play: direct
-    /// http(s) media, not a YouTube/Vimeo watch page or an
-    /// HTML document. An extracted googlevideo file URL
-    /// (official trailer, build 42) is direct media and
-    /// passes; watch pages never do.
+    /// http(s) media, not a watch page, an extracted-file
+    /// host (build 43: YouTube extraction deleted), or an
+    /// HTML document.
     private static func isDirectPreviewTrailer(
         _ stream: AddonStream) -> Bool {
         guard let raw = stream.url?
@@ -3529,7 +3609,10 @@ struct HomeView: View {
               !host.isEmpty
         else { return false }
         if host.contains("youtube.") || host == "youtu.be"
-            || host.contains("vimeo.com") {
+            || host == "googlevideo.com"
+            || host.hasSuffix(".googlevideo.com")
+            || host == "vimeo.com"
+            || host.hasSuffix(".vimeo.com") {
             return false
         }
         let path = url.path.lowercased()
@@ -4108,6 +4191,12 @@ struct HomeView: View {
         store.publishHomeCatalogItems(
             store.kidsFiltered(items)
                 .deduplicatedByTypeScopedID(limit: 80))
+        // Tonight pool (build 43): its own wider pool —
+        // same kids filter, but no screensaver backdrop
+        // rule and no 80 cap (see AppStore). Publishing
+        // here never touches the screensaver pool.
+        store.publishTonightCatalogItems(
+            store.kidsFiltered(items))
     }
 
     // MARK: TMDB home content (items 11 + 12)
@@ -4140,14 +4229,13 @@ struct HomeView: View {
         guard !store.activeProfile.isKidsProfile,
               let token = DiscoveryService.tmdbToken()
         else {
+            // Trending rows are NOT cleared here: their own
+            // refresher owns them (build 43) and clears them
+            // under the same kids/no-token gate.
             if !tmdbPlatforms.isEmpty
-                || !tmdbHeroItems.isEmpty
-                || !tmdbTrendingSeries.isEmpty
-                || !tmdbTrendingMovies.isEmpty {
+                || !tmdbHeroItems.isEmpty {
                 tmdbPlatforms = [:]
                 tmdbHeroItems = []
-                tmdbTrendingSeries = []
-                tmdbTrendingMovies = []
                 refreshCuratedRows()
                 refreshHeroCandidates()
             }
@@ -4162,74 +4250,288 @@ struct HomeView: View {
         let cachedPlatforms =
             HomeTMDBCache.platforms[cacheKey]
         let cachedHero = HomeTMDBCache.hero[cacheKey]
-        let cachedTrending =
-            HomeTMDBCache.trending[cacheKey]
-        if let cachedPlatforms, let cachedHero,
-           let cachedTrending {
-            // Stale-while-revalidate: show the cache now,
-            // refetch below only when it is older than 6 h.
-            if tmdbPlatforms != cachedPlatforms.value {
-                tmdbPlatforms = cachedPlatforms.value
-            }
-            if tmdbHeroItems != cachedHero.value {
-                tmdbHeroItems = cachedHero.value
-            }
-            if tmdbTrendingSeries
-                != cachedTrending.value.series {
-                tmdbTrendingSeries =
-                    cachedTrending.value.series
-            }
-            if tmdbTrendingMovies
-                != cachedTrending.value.movies {
-                tmdbTrendingMovies =
-                    cachedTrending.value.movies
-            }
+        // Stale-while-revalidate, per part: each part's age
+        // comes from ITS OWN cache stamp. (Build 43 fix:
+        // one shared age read from the platforms stamp
+        // decided freshness for everything, trending
+        // included — fresh platforms kept stale trending
+        // alive and vice versa.)
+        var publishedCached = false
+        if let cachedPlatforms,
+           tmdbPlatforms != cachedPlatforms.value {
+            tmdbPlatforms = cachedPlatforms.value
+            publishedCached = true
+        }
+        if let cachedHero,
+           tmdbHeroItems != cachedHero.value {
+            tmdbHeroItems = cachedHero.value
+            publishedCached = true
+        }
+        if publishedCached {
             refreshCuratedRows()
             refreshHeroCandidates()
-            let age = Date().timeIntervalSince(
-                cachedPlatforms.at)
-            if age < 6 * 3600 { return }
         }
-        async let platformsFetch = Self.fetchTMDBPlatforms(
-            token: token, language: language,
-            arabic: arabic)
-        async let heroFetch = Self.fetchTMDBHeroItems(
-            token: token, language: language,
-            arabic: arabic)
-        async let trendingFetch = Self.fetchTMDBTrending(
-            token: token, language: language,
-            arabic: arabic)
+        let platformsStale = cachedPlatforms.map {
+            Date().timeIntervalSince($0.at) >= 6 * 3600
+        } ?? true
+        let heroStale = cachedHero.map {
+            Date().timeIntervalSince($0.at) >= 6 * 3600
+        } ?? true
+        guard platformsStale || heroStale else { return }
+        // Fetch only the stale part(s); a fresh part is
+        // never dragged along by the other's refresh.
+        async let platformsFetch =
+            Self.fetchTMDBPlatformsIfStale(
+                platformsStale, token: token,
+                language: language, arabic: arabic)
+        async let heroFetch =
+            Self.fetchTMDBHeroItemsIfStale(
+                heroStale, token: token,
+                language: language, arabic: arabic)
         let platforms = await platformsFetch
         let heroItems = await heroFetch
-        let trending = await trendingFetch
         guard !Task.isCancelled else { return }
-        if !platforms.isEmpty {
+        var changed = false
+        if let platforms, !platforms.isEmpty {
             tmdbPlatforms = platforms
             HomeTMDBCache.platforms[cacheKey] =
                 (at: Date(), value: platforms)
+            changed = true
         }
-        if !heroItems.isEmpty {
+        if let heroItems, !heroItems.isEmpty {
             tmdbHeroItems = heroItems
             HomeTMDBCache.hero[cacheKey] =
                 (at: Date(), value: heroItems)
+            changed = true
         }
-        // Wholesale when either side arrived: a side that
-        // came back empty hides its row rather than keeping
-        // stale (possibly other-language) titles. Both
-        // empty = fetch failure, keep whatever is showing
-        // (stale-while-revalidate, like the hero pool).
-        if !trending.series.isEmpty
-            || !trending.movies.isEmpty {
-            tmdbTrendingSeries = trending.series
-            tmdbTrendingMovies = trending.movies
-            HomeTMDBCache.trending[cacheKey] =
-                (at: Date(), value: trending)
-        }
-        if !platforms.isEmpty || !heroItems.isEmpty {
+        if changed {
             refreshCuratedRows()
             refreshHeroCandidates()
         }
         await prefetchHeroLogos(token: token)
+    }
+
+    private static func fetchTMDBPlatformsIfStale(
+        _ stale: Bool, token: String,
+        language: String, arabic: Bool)
+        async -> [String: PlatformCollection]? {
+        guard stale else { return nil }
+        return await fetchTMDBPlatforms(
+            token: token, language: language,
+            arabic: arabic)
+    }
+
+    private static func fetchTMDBHeroItemsIfStale(
+        _ stale: Bool, token: String,
+        language: String, arabic: Bool)
+        async -> [MetaPreview]? {
+        guard stale else { return nil }
+        return await fetchTMDBHeroItems(
+            token: token, language: language,
+            arabic: arabic)
+    }
+
+    // MARK: Weekly trending refresh (build 43, item 4)
+    //
+    // The two trending rows refresh on their OWN cadence,
+    // independent of platforms/hero/catalogs: every
+    // 75 minutes while Home is alive, plus an age-gated
+    // check on foreground return and on Home re-entry.
+    // Publishing is per side (series/movies independent —
+    // an empty/failed side keeps its old row), deferred
+    // while focus is inside the trending rows, and gated
+    // on the profile/kids/language/token identity still
+    // matching at publish time. A trending publish touches
+    // ONLY the trending arrays: banner and curated rows
+    // are never republished by it.
+
+    /// Identity the trending rows must still match at
+    /// publish time; nil when trending must not show at
+    /// all (kids profile or no TMDB token).
+    private func currentTrendingIdentity() -> String? {
+        guard !store.activeProfile.isKidsProfile,
+              let token = DiscoveryService.tmdbToken()
+        else { return nil }
+        return store.activeProfileID
+            + "|" + store.settings.language.rawValue
+            + "|" + String(token.hashValue)
+    }
+
+    private var focusInsideTrendingRows: Bool {
+        guard case .poster(let rowID, _) = focus else {
+            return false
+        }
+        return rowID == "tmdb.trendingSeries"
+            || rowID == "tmdb.trendingMovies"
+    }
+
+    /// 60–90 minute cadence (75 chosen): sleep, then the
+    /// age gate decides — so cover/detail interruptions
+    /// that restart this task can never cause a refetch
+    /// storm, and a missed tick is caught by age, not by
+    /// the timer alone.
+    @MainActor
+    private func trendingRefreshLoop() async {
+        while !Task.isCancelled {
+            await refreshTrendingIfStale()
+            try? await Task.sleep(
+                nanoseconds: 75 * 60 * 1_000_000_000)
+        }
+    }
+
+    @MainActor
+    private func refreshTrendingIfStale() async {
+        guard !deferHeavyLoad else { return }
+        guard let identity = currentTrendingIdentity(),
+              let token = DiscoveryService.tmdbToken()
+        else {
+            // Kids / no token: rows come down now, pending
+            // publishes die with them.
+            if !tmdbTrendingSeries.isEmpty
+                || !tmdbTrendingMovies.isEmpty {
+                tmdbTrendingSeries = []
+                tmdbTrendingMovies = []
+            }
+            pendingTrendingSeries = nil
+            pendingTrendingMovies = nil
+            pendingTrendingIdentity = nil
+            trendingIdentityKey = nil
+            return
+        }
+        if trendingIdentityKey != identity {
+            // Profile/token/language changed under the
+            // showing rows: they belong to the old identity
+            // and come down before anything new publishes.
+            tmdbTrendingSeries = []
+            tmdbTrendingMovies = []
+            pendingTrendingSeries = nil
+            pendingTrendingMovies = nil
+            pendingTrendingIdentity = nil
+            trendingIdentityKey = identity
+        }
+        let arabic = store.settings.language == .arabic
+        let language = arabic ? "ar-SA" : "en-US"
+        let cacheKey = language + "|"
+            + String(token.hashValue)
+        var entry = HomeTMDBCache.trending[cacheKey]
+            ?? HomeTMDBCache.TrendingEntry()
+        // Show the cache first (stale-while-revalidate),
+        // per side, through the same deferred publish.
+        publishTrending(
+            series: entry.series.isEmpty
+                ? nil : entry.series,
+            movies: entry.movies.isEmpty
+                ? nil : entry.movies,
+            identity: identity)
+        let staleAfter: TimeInterval = 75 * 60
+        let seriesStale = entry.seriesAt.map {
+            Date().timeIntervalSince($0) >= staleAfter
+        } ?? true
+        let moviesStale = entry.moviesAt.map {
+            Date().timeIntervalSince($0) >= staleAfter
+        } ?? true
+        guard seriesStale || moviesStale else { return }
+        async let seriesFetch =
+            Self.fetchTMDBTrendingSideIfStale(
+                seriesStale, path: "/trending/tv/week?page=1",
+                type: "series", token: token,
+                language: language, arabic: arabic)
+        async let moviesFetch =
+            Self.fetchTMDBTrendingSideIfStale(
+                moviesStale,
+                path: "/trending/movie/week?page=1",
+                type: "movie", token: token,
+                language: language, arabic: arabic)
+        let freshSeries = await seriesFetch
+        let freshMovies = await moviesFetch
+        guard !Task.isCancelled else { return }
+        // Identity re-check BEFORE publish: a profile/kids/
+        // token/language switch mid-flight drops the whole
+        // result (no adult trending on a kids profile).
+        guard currentTrendingIdentity() == identity else {
+            return
+        }
+        // Per-side cache + publish: only a non-empty side
+        // replaces its row and its stamp; an empty/failed
+        // side keeps the old row and stays stale for the
+        // next check instead of hiding behind a fresh stamp.
+        if let freshSeries, !freshSeries.isEmpty {
+            entry.series = freshSeries
+            entry.seriesAt = Date()
+        }
+        if let freshMovies, !freshMovies.isEmpty {
+            entry.movies = freshMovies
+            entry.moviesAt = Date()
+        }
+        HomeTMDBCache.trending[cacheKey] = entry
+        publishTrending(
+            series: freshSeries?.isEmpty == false
+                ? freshSeries : nil,
+            movies: freshMovies?.isEmpty == false
+                ? freshMovies : nil,
+            identity: identity)
+    }
+
+    private static func fetchTMDBTrendingSideIfStale(
+        _ stale: Bool, path: String, type: String,
+        token: String, language: String, arabic: Bool)
+        async -> [MetaPreview]? {
+        guard stale else { return nil }
+        return await fetchTMDBTrendingSide(
+            path: path, type: type, token: token,
+            language: language, arabic: arabic)
+    }
+
+    /// Publish fresh trending sides — or park them while
+    /// focus is inside the trending rows, so posters never
+    /// swap under the cursor. Identity is re-verified
+    /// here too; a mismatch drops the publish outright.
+    private func publishTrending(
+        series: [MetaPreview]?,
+        movies: [MetaPreview]?,
+        identity: String) {
+        guard series != nil || movies != nil else { return }
+        guard currentTrendingIdentity() == identity else {
+            return
+        }
+        if focusInsideTrendingRows {
+            if let series { pendingTrendingSeries = series }
+            if let movies { pendingTrendingMovies = movies }
+            pendingTrendingIdentity = identity
+            return
+        }
+        applyTrending(series: series, movies: movies)
+    }
+
+    private func applyTrending(
+        series: [MetaPreview]?,
+        movies: [MetaPreview]?) {
+        if let series, !series.isEmpty,
+           series != tmdbTrendingSeries {
+            tmdbTrendingSeries = series
+        }
+        if let movies, !movies.isEmpty,
+           movies != tmdbTrendingMovies {
+            tmdbTrendingMovies = movies
+        }
+    }
+
+    /// Focus left the trending rows: land any deferred
+    /// publish (identity re-checked; stale identity drops).
+    private func flushPendingTrending() {
+        guard pendingTrendingSeries != nil
+                || pendingTrendingMovies != nil,
+              !focusInsideTrendingRows else { return }
+        let series = pendingTrendingSeries
+        let movies = pendingTrendingMovies
+        let identity = pendingTrendingIdentity
+        pendingTrendingSeries = nil
+        pendingTrendingMovies = nil
+        pendingTrendingIdentity = nil
+        guard let identity,
+              currentTrendingIdentity() == identity
+        else { return }
+        applyTrending(series: series, movies: movies)
     }
 
     /// All 13 platforms concurrently (4 at a time, the
@@ -4444,29 +4746,12 @@ struct HomeView: View {
         }
     }
 
-    /// مسلسلات ترند في المنصات + ترند الأفلام: TMDB
-    /// trending this week, page 1 each, kept in TMDB's
-    /// own trending order (separate awaits, never a task
-    /// group whose completion order would scramble the
-    /// ranking). Poster required — these are poster rows;
-    /// no vote/animation filter, the rows are the real
-    /// trending list. People entries are dropped.
-    private static func fetchTMDBTrending(
-        token: String, language: String, arabic: Bool)
-        async -> (series: [MetaPreview],
-                  movies: [MetaPreview]) {
-        async let series = fetchTMDBTrendingSide(
-            path: "/trending/tv/week?page=1",
-            type: "series", token: token,
-            language: language, arabic: arabic)
-        async let movies = fetchTMDBTrendingSide(
-            path: "/trending/movie/week?page=1",
-            type: "movie", token: token,
-            language: language, arabic: arabic)
-        return (series: await series,
-                movies: await movies)
-    }
-
+    /// One trending side: TMDB trending this week, page 1,
+    /// kept in TMDB's own trending order. Poster required
+    /// — these are poster rows; no vote/animation filter,
+    /// the row is the real trending list. People entries
+    /// are dropped. (Build 43: sides fetch/publish
+    /// independently; there is no both-sides fetch.)
     private static func fetchTMDBTrendingSide(
         path: String, type: String, token: String,
         language: String, arabic: Bool)
@@ -5334,7 +5619,7 @@ private struct PlatformTile: View {
         .overlay(
             RoundedRectangle(cornerRadius: 24,
                              style: .continuous)
-                .stroke(
+                .strokeBorder(
                     LinearGradient(
                         colors: [
                             Color.white.opacity(
@@ -5347,10 +5632,8 @@ private struct PlatformTile: View {
                     lineWidth: isFocused
                         ? store.palette.focusBorderWidth
                         : 1.5))
-        .shadow(color: isFocused
-                ? store.palette.focusGlowColor
-                : Color.black.opacity(0.35),
-                radius: isFocused ? 20 : 12, y: 5)
+        .shadow(color: Color.black.opacity(0.35),
+                radius: 12, y: 5)
         .animation(.easeOut(duration: 0.2), value: isFocused)
         .onAppear { refreshWallPosters() }
         .onChange(of: wallSignature) { _, _ in
@@ -5666,10 +5949,17 @@ private enum HomeTMDBCache {
                       HomeView.PlatformCollection])] = [:]
     @MainActor static var hero:
         [String: (at: Date, value: [MetaPreview])] = [:]
+    /// Build 43: per-side stamps — series and movies age
+    /// and refresh independently, and neither side's age
+    /// is ever read from the platforms/hero stamps.
+    struct TrendingEntry {
+        var series: [MetaPreview] = []
+        var movies: [MetaPreview] = []
+        var seriesAt: Date?
+        var moviesAt: Date?
+    }
     @MainActor static var trending:
-        [String: (at: Date,
-                  value: (series: [MetaPreview],
-                          movies: [MetaPreview]))] = [:]
+        [String: TrendingEntry] = [:]
     @MainActor static var logos: [String: String] = [:]
 }
 
@@ -5680,9 +5970,10 @@ private enum HomeTMDBCache {
 /// loops the whole file) so PosterCard/Home/Discover share
 /// one player honoring `focusPreviewMode`:
 ///   .shortClips — an exciting ~20 s segment starting at
-///     ~25% into the official trailer, looped by seeking
-///     back at the segment end (whole-file loop when the
-///     trailer is 30 s or shorter);
+///     ~25% into the trailer, looped by seeking back at
+///     the segment end. A file of 30 s or shorter (the
+///     iTunes preview) loops whole from the start — the
+///     segment logic must not seek into its middle;
 ///   .trailers — the full trailer from the start, looped;
 ///   .off — never mounted by callers (guarded anyway).
 /// No controls, no audio, never preroll (preroll before
@@ -5691,17 +5982,23 @@ struct FocusTrailerPreviewView: UIViewRepresentable {
     let url: URL
     let headers: [String: String]
     let mode: FocusPreviewMode
+    /// Playback failure (dead direct link / bad iTunes
+    /// clip): the caller collapses back to the poster
+    /// quietly — never a black expanded card.
+    var onFailure: (() -> Void)? = nil
 
     func makeUIView(context: Context)
         -> FocusTrailerPreviewUIView {
         let view = FocusTrailerPreviewUIView()
-        view.start(url: url, headers: headers, mode: mode)
+        view.start(url: url, headers: headers, mode: mode,
+                   onFailure: onFailure)
         return view
     }
 
     func updateUIView(_ view: FocusTrailerPreviewUIView,
                       context: Context) {
-        view.start(url: url, headers: headers, mode: mode)
+        view.start(url: url, headers: headers, mode: mode,
+                   onFailure: onFailure)
     }
 
     static func dismantleUIView(
@@ -5720,18 +6017,25 @@ final class FocusTrailerPreviewUIView: UIView {
     private var segmentStart: Double?
     private var segmentEnd: Double?
     private var seeking = false
+    private var onFailure: (() -> Void)?
+    private var statusObservation: NSKeyValueObservation?
+    private var failureReported = false
 
     override class var layerClass: AnyClass {
         AVPlayerLayer.self
     }
 
     func start(url: URL, headers: [String: String],
-               mode: FocusPreviewMode) {
+               mode: FocusPreviewMode,
+               onFailure: (() -> Void)? = nil) {
+        self.onFailure = onFailure
         guard mode != .off else { stop(); return }
         guard currentURL != url
                 || currentHeaders != headers
                 || currentMode != mode else { return }
+        let callback = onFailure
         stop()
+        self.onFailure = callback
         currentURL = url
         currentHeaders = headers
         currentMode = mode
@@ -5762,6 +6066,18 @@ final class FocusTrailerPreviewUIView: UIView {
             selector: #selector(itemDidFinish),
             name: .AVPlayerItemDidPlayToEndTime,
             object: item)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(itemFailed),
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item)
+        statusObservation = item.observe(
+            \.status, options: [.new]
+        ) { [weak self] item, _ in
+            if item.status == .failed {
+                self?.reportFailure()
+            }
+        }
         player.play()
     }
 
@@ -5809,7 +6125,26 @@ final class FocusTrailerPreviewUIView: UIView {
         seek(to: segmentStart ?? 0)
     }
 
+    @objc private func itemFailed() { reportFailure() }
+
+    /// Once per start: log the reason (no URL) and let
+    /// the caller fall back to the poster quietly.
+    private func reportFailure() {
+        guard !failureReported else { return }
+        failureReported = true
+        let callback = onFailure
+        Task { @MainActor in
+            TrailerService.logDiagnostic(
+                "preview-playback: stream failed, poster fallback")
+            callback?()
+        }
+    }
+
     func stop() {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        failureReported = false
+        onFailure = nil
         NotificationCenter.default.removeObserver(self)
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)

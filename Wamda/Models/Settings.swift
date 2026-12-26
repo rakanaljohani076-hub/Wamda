@@ -509,7 +509,8 @@ enum ClockPosition: String, Codable, CaseIterable, Identifiable {
 
 /// Muted trailer preview delay: how long focus must rest on a
 /// poster / hero / trailer tile before the preview starts.
-/// Direct-URL trailers only (YouTube-only never previews).
+/// Add-on direct links, else the iTunes preview (build 43:
+/// YouTube extraction deleted; ytId-only never previews).
 /// Raw value is the delay in seconds; 0 = off.
 enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     case off = 0
@@ -550,10 +551,12 @@ enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// What plays inside a focused poster (build 42): nothing,
-/// short muted clips (the default for every install/account
-/// unless the user changes it), or full official trailers.
-/// Raw values are stable storage keys — never renumber.
+/// What plays inside a focused poster: nothing, short
+/// muted clips (default ON for every install/account;
+/// the user can switch it off or to full trailers in
+/// Settings and that choice is respected, never forced
+/// back), or full trailers. Raw values are stable
+/// storage keys — never renumber.
 enum FocusPreviewMode: Int, Codable, CaseIterable, Identifiable {
     case off = 0
     case shortClips = 1

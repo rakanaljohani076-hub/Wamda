@@ -554,9 +554,11 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
                     RoundedRectangle(
                         cornerRadius: store.palette.cardCornerRadius,
                         style: .continuous)
-                        .stroke(
+                        .strokeBorder(
                             // Dexter-poster edges: warm
                             // white → gold, cursor only.
+                            // Build 43: inside the poster
+                            // bounds, never half outside.
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(
@@ -575,12 +577,7 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
                             height: WamdaMetrics.posterHeight(
                                 store.settings))
                 }
-                .shadow(color: isFocused
-                        ? Color(red: 233 / 255,
-                                green: 196 / 255,
-                                blue: 106 / 255)
-                            .opacity(0.35) : .clear,
-                        radius: 18, y: 6)
+                // Build 43: no coloured focus shadow.
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? 1.06 : 1))
                 .animation(.easeOut(duration: 0.16),
@@ -625,18 +622,14 @@ struct WamdaFocusButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .focusEffectDisabled()
+                // Build 43: border inside the bounds only —
+                // no glass/wash layer behind the button and
+                // no coloured focus shadow; scale stays.
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: max(cornerRadius - ringInset, 0),
                         style: .continuous)
-                        .fill(Color.white.opacity(
-                            isFocused ? 0.08 : 0))
-                        .overlay(
-                            RoundedRectangle(
-                                cornerRadius: max(
-                                    cornerRadius - ringInset, 0),
-                                style: .continuous)
-                                .stroke(
+                        .strokeBorder(
                                     LinearGradient(
                                         colors: [
                                             Color.white.opacity(
@@ -647,11 +640,8 @@ struct WamdaFocusButtonStyle: ButtonStyle {
                                                     ? 0.45 : 0)],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing),
-                                    lineWidth: isFocused ? 3 : 0))
+                            lineWidth: isFocused ? 3 : 0)
                         .padding(ringInset))
-                .shadow(color: isFocused
-                        ? Color.white.opacity(0.35) : .clear,
-                        radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? focusedScale : 1))
                 .animation(.easeOut(
@@ -989,11 +979,12 @@ struct PosterCard: View {
         }
         return height
     }
-    /// Muted focus-preview state. Focus rests for
-    /// `trailerPreviewDelay`, then the OFFICIAL trailer
-    /// (ranked across add-ons/TMDB/KinoCheck, YouTube
-    /// extracted to a playable file — see
-    /// DiscoveryService.directTrailer) plays muted inside
+    /// Muted focus-preview state. Focus rests 0.6 s
+    /// before any fetch, then for `trailerPreviewDelay`,
+    /// then the trailer (add-on direct link, official
+    /// full trailer first, else iTunes 30-second preview
+    /// — see DiscoveryService.directTrailer; build 43
+    /// deleted YouTube extraction) plays muted inside
     /// the expanded card. `focusPreviewMode` decides what
     /// plays: shortClips (default) loops a ~20 s segment
     /// from ~25% in, trailers plays it full from the
@@ -1096,7 +1087,13 @@ struct PosterCard: View {
                     FocusTrailerPreviewView(
                         url: url,
                         headers: trailer.requestHeaders,
-                        mode: store.settings.focusPreviewMode)
+                        mode: store.settings.focusPreviewMode,
+                        onFailure: {
+                            if previewTrailer?.url
+                                == trailer.url {
+                                stopTrailerPreview()
+                            }
+                        })
                         .frame(width: currentWidth,
                                height: height)
                         .allowsHitTesting(false)
@@ -1158,8 +1155,9 @@ struct PosterCard: View {
                 RoundedRectangle(
                     cornerRadius: store.palette.cardCornerRadius,
                     style: .continuous)
-                    .stroke(Color.white.opacity(cardBorderOpacity),
-                            lineWidth: 1))
+                    .strokeBorder(
+                        Color.white.opacity(cardBorderOpacity),
+                        lineWidth: 1))
             .overlay(alignment: .topLeading) {
                 badges
                     .padding(10)
@@ -1173,7 +1171,7 @@ struct PosterCard: View {
                         cornerRadius:
                             store.palette.cardCornerRadius,
                         style: .continuous)
-                        .stroke(
+                        .strokeBorder(
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(0.95),

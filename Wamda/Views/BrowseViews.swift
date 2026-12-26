@@ -382,7 +382,13 @@ struct DiscoverView: View {
                     FocusTrailerPreviewView(
                         url: url,
                         headers: trailer.requestHeaders,
-                        mode: store.settings.focusPreviewMode)
+                        mode: store.settings.focusPreviewMode,
+                        onFailure: {
+                            if bannerTrailer?.url
+                                == trailer.url {
+                                stopBannerPreview()
+                            }
+                        })
                         .frame(maxWidth: .infinity)
                         .frame(height: 1080)
                         .transition(.opacity)
@@ -567,7 +573,8 @@ struct DiscoverView: View {
     }
 
     /// Banner-focus preview: same delay/mode rules as Home
-    /// (official trailer, short-clip segment by default).
+    /// (add-on direct, else iTunes preview; short-clip
+    /// segment by default; 0.6 s focus rest before fetch).
     private func scheduleBannerPreview(for item: MetaPreview) {
         bannerPreviewTask?.cancel()
         guard store.settings.focusPreviewMode != .off,
@@ -578,10 +585,19 @@ struct DiscoverView: View {
         }
         bannerTrailer = nil
         bannerPreviewTask = Task { @MainActor in
+            // 0.6 s focus-rest gate before fetching.
+            let rest = min(0.6, delay)
+            try? await Task.sleep(
+                nanoseconds: UInt64(rest * 1_000_000_000))
+            guard !Task.isCancelled, bannerFocused,
+                  bannerHero?.typeScopedID
+                    == item.typeScopedID else { return }
             async let fetchedTrailer = DiscoveryService.directTrailer(
                 for: item, store: store)
-            try? await Task.sleep(
-                nanoseconds: UInt64(delay * 1_000_000_000))
+            if delay > rest {
+                try? await Task.sleep(nanoseconds: UInt64(
+                    (delay - rest) * 1_000_000_000))
+            }
             guard !Task.isCancelled, bannerFocused,
                   bannerHero?.typeScopedID
                     == item.typeScopedID,
@@ -698,6 +714,10 @@ struct DiscoverView: View {
         publish(loadedByOrder, generation: generation)
         // Share loaded catalog posters with the screensaver.
         store.publishHomeCatalogItems(
+            sections.flatMap { $0.items })
+        // Tonight's own wider pool (build 43) merges these
+        // in; sections are already kids-filtered above.
+        store.publishTonightCatalogItems(
             sections.flatMap { $0.items })
     }
 
@@ -2217,9 +2237,6 @@ private struct SearchFilterChipStyle: ButtonStyle {
                                            showsShadow: false)
                     }
                 }
-                .shadow(color: isFocused
-                        ? .white.opacity(0.30) : .clear,
-                        radius: 14, y: 4)
                 .focusEffectDisabled()
                 .scaleEffect(configuration.isPressed
                              ? 0.96
@@ -2717,9 +2734,91 @@ struct ServerComparisonView: View {
 
 // MARK: - وش أشوف الليلة؟
 
+/// Wrapping chip layout (build 43): chips keep their full
+/// natural width — text is never truncated — and wrap to
+/// a second row when a row runs out of width (large text
+/// / English labels), instead of squeezing or clipping.
+private struct TonightChipFlowLayout: Layout {
+    var spacing: CGFloat = 18
+    var rowSpacing: CGFloat = 16
+    /// Custom Layout placement is physical, not mirrored:
+    /// RTL rows must start from the right edge so chip
+    /// order matches reading order (and the label column).
+    var isRTL: Bool = false
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? 1_600
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widest: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(
+                ProposedViewSize(width: nil, height: nil))
+            if x > 0, x + size.width > maxWidth {
+                widest = max(widest, x - spacing)
+                x = 0
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        widest = max(widest, x > 0 ? x - spacing : 0)
+        return CGSize(
+            width: min(widest, maxWidth),
+            height: y + rowHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(
+                ProposedViewSize(width: nil, height: nil))
+            if x > bounds.minX,
+               x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            // x tracks the LTR cursor; RTL mirrors each
+            // chip's origin within the same row geometry.
+            let originX = isRTL
+                ? bounds.maxX - (x - bounds.minX) - size.width
+                : x
+            subview.place(
+                at: CGPoint(x: originX, y: y),
+                proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// «وش أشوف الليلة» (build 43 complete fix): presented
+/// by Home as a fullScreenCover, with its OWN
+/// NavigationStack and explicit path — the work page
+/// (and actor pages from it) push inside tonight, Back
+/// pops one step at a time, and only Back at tonight's
+/// root closes the cover. RootView stays silent while
+/// `store.isTonightOpen` (raised by Home), so section
+/// history / double-back / screensaver never interfere.
 struct TonightView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
+    /// Explicit close (sets Home's showTonight false) —
+    /// never the ambiguous dismiss().
+    var onClose: () -> Void = {}
     @State private var mood: TonightMood = .any
     @State private var time: TonightTime = .oneToTwoHours
     @State private var type: TonightType = .any
@@ -2733,7 +2832,19 @@ struct TonightView: View {
     @State private var tried = false
     @State private var loading = false
     @State private var reshuffled = false
+    @State private var emptyReason: TonightEmptyReason?
     @State private var suggestTask: Task<Void, Never>?
+    /// Monotonic suggest generation: a superseded load
+    /// (filter change / re-press / close) never publishes.
+    @State private var suggestGeneration = 0
+    /// Tonight's own navigation path: depth is known, so
+    /// Back is an explicit one-step pop, and the root
+    /// close handler can guard on path-empty.
+    @State private var navPath = NavigationPath()
+    /// Focus stop that opened the work page, restored
+    /// when the path empties back to tonight's root.
+    @State private var focusBeforePush: String?
+    @State private var didClaimInitialFocus = false
     @FocusState private var focus: String?
 
     private func moodLabel(_ mood: TonightMood) -> String {
@@ -2750,7 +2861,13 @@ struct TonightView: View {
     }
 
     private var moodOptions: [TonightMood] {
-        [.any, .thriller, .comedy, .drama, .horror, .light]
+        // Kids profile: no horror chip at all (build 43),
+        // and the engine also drops horror-genre titles.
+        if store.activeProfile.isKidsProfile {
+            return [.any, .thriller, .comedy, .drama, .light]
+        }
+        return [.any, .thriller, .comedy, .drama, .horror,
+                .light]
     }
 
     private func timeLabel(_ time: TonightTime) -> String {
@@ -2787,7 +2904,49 @@ struct TonightView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
+            tonightRoot
+                .navigationDestination(
+                    for: MetaPreview.self) { meta in
+                    // Explicit one-step pop from the work
+                    // page. (DetailView's own exit handler
+                    // closes its panels first and otherwise
+                    // pops this same single step; this
+                    // wrapper is the explicit contract, not
+                    // an ambiguous dismiss() of the cover.)
+                    DetailView(preview: meta)
+                        .onExitCommand { popOneStep() }
+                }
+                .navigationDestination(
+                    for: PersonRef.self) { person in
+                    // Actor destination registered INSIDE
+                    // tonight's stack (build 43): cast taps
+                    // from the work page stay in tonight
+                    // instead of resolving on Root's stack.
+                    PersonWorksView(person: person)
+                        .onExitCommand { popOneStep() }
+                }
+        }
+        .onChange(of: navPath.count) { oldCount, newCount in
+            // Path emptied back to tonight's root: restore
+            // focus to the stop that opened the work page.
+            if newCount == 0, oldCount > 0 {
+                let target = focusBeforePush ?? "suggest"
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.25) {
+                    if navPath.isEmpty {
+                        focus = target
+                    }
+                }
+            }
+        }
+    }
+
+    private var tonightRoot: some View {
+        // Vertical ScrollView safety: large text / wrapped
+        // chip rows scroll instead of overflowing the
+        // 1080 screen or pushing actions off-screen.
+        ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 24) {
                 header
                 chipRow(label: store.tr("المزاج", "Mood")) {
@@ -2823,7 +2982,8 @@ struct TonightView: View {
                 chipRow(label: store.tr("شروط", "Conditions")) {
                     ForEach(TonightCondition.allCases) { option in
                         chip(conditionLabel(option),
-                             selected: conditions.contains(option),
+                             selected:
+                                conditions.contains(option),
                              focusID:
                                 "cond.\(option.rawValue)") {
                             if conditions.contains(option) {
@@ -2837,33 +2997,75 @@ struct TonightView: View {
                 }
                 suggestionCard
                 actionRow
-                Spacer(minLength: 0)
             }
             .padding(.horizontal, WamdaMetrics.sideMargin)
             .padding(.top, 44)
             .padding(.bottom, 40)
-            .frame(maxWidth: .infinity, maxHeight: .infinity,
+            .frame(maxWidth: .infinity,
                    alignment: .topLeading)
-            .background(store.palette.background
-                .ignoresSafeArea())
-            .focusSection()
-            .defaultFocus($focus, "suggest")
-            .onAppear {
-                if focus == nil { focus = "suggest" }
-            }
-            .onDisappear { suggestTask?.cancel() }
-            .onChange(of: store.activeProfileID) { _, _ in
-                resetForProfile()
-            }
-            .onChange(of: store.activeProfile.isKidsProfile) {
-                _, _ in
-                resetForProfile()
-            }
-            .navigationDestination(for: MetaPreview.self) {
-                meta in
-                DetailView(preview: meta)
+        }
+        .background(store.palette.background
+            .ignoresSafeArea())
+        .focusSection()
+        .defaultFocus($focus, "suggest")
+        .onAppear { claimInitialFocusDeferred() }
+        .onDisappear {
+            // Root content disappears under a push too:
+            // only a truly empty path means tonight itself
+            // is going away, so only then cancel loading.
+            if navPath.isEmpty {
+                suggestTask?.cancel()
             }
         }
+        .onChange(of: store.activeProfileID) { _, _ in
+            resetForProfile()
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) {
+            _, isKids in
+            if isKids, mood == .horror { mood = .any }
+            resetForProfile()
+        }
+        // Two-stage Back, stage one: this handler lives on
+        // tonight's ROOT content (gone under a push) and
+        // additionally guards on path-empty, so it can
+        // only ever close the cover from the root — never
+        // pop-and-close in one press.
+        .onExitCommand {
+            guard navPath.isEmpty else { return }
+            closeTonight()
+        }
+    }
+
+    /// Initial focus on «اقترح لي», deferred like other
+    /// screens (assigning during the cover transition
+    /// drops the assignment).
+    private func claimInitialFocusDeferred() {
+        guard !didClaimInitialFocus else { return }
+        didClaimInitialFocus = true
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.2) {
+            if focus == nil, navPath.isEmpty {
+                focus = "suggest"
+            }
+        }
+    }
+
+    private func popOneStep() {
+        guard !navPath.isEmpty else { return }
+        navPath.removeLast()
+    }
+
+    private func closeTonight() {
+        suggestGeneration += 1
+        suggestTask?.cancel()
+        loading = false
+        onClose()
+    }
+
+    private func openPick(from focusID: String) {
+        guard let pick else { return }
+        focusBeforePush = focusID
+        navPath.append(pick.preview)
     }
 
     private var header: some View {
@@ -2877,7 +3079,7 @@ struct TonightView: View {
                 .minimumScaleFactor(0.7)
             Spacer()
             Button {
-                dismiss()
+                closeTonight()
             } label: {
                 Text(store.tr("إغلاق", "Close"))
                     .font(WamdaTypography.font(
@@ -2885,6 +3087,8 @@ struct TonightView: View {
                         weight: .semibold))
                     .foregroundColor(store.palette.primaryText)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true,
+                               vertical: false)
                     .padding(.horizontal, 34)
                     .frame(minHeight: WamdaMetrics.chipMinHeight)
                     .frostedGlass(cornerRadius: 14)
@@ -2899,14 +3103,21 @@ struct TonightView: View {
         label: String,
         @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .center, spacing: 18) {
+            // Wider label column, never truncated.
             Text(label)
                 .font(WamdaTypography.font(
                     store.settings, size: 27, weight: .bold))
                 .foregroundColor(store.palette.secondaryText)
                 .lineLimit(1)
-                .frame(width: 150, alignment: .leading)
-            content()
-            Spacer(minLength: 0)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 190, alignment: .leading)
+            TonightChipFlowLayout(
+                spacing: 18, rowSpacing: 16,
+                isRTL: store.settings.language
+                    .layoutDirection == .rightToLeft) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .focusSection()
     }
@@ -2917,19 +3128,25 @@ struct TonightView: View {
         -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 22, weight: .bold))
-                }
+                // Checkmark space is ALWAYS reserved, so
+                // selecting a chip never shifts the row.
+                Image(systemName: "checkmark")
+                    .font(.system(size: 22, weight: .bold))
+                    .frame(width: 26)
+                    .opacity(selected ? 1 : 0)
                 Text(title)
                     .font(WamdaTypography.font(
                         store.settings, size: 27,
                         weight: .semibold))
                     .lineLimit(1)
+                    // Full text, never truncated: the chip
+                    // grows (and the row wraps) instead.
+                    .fixedSize(horizontal: true,
+                               vertical: false)
             }
             .foregroundColor(selected ? .black
                              : store.palette.primaryText)
-            .padding(.horizontal, 30)
+            .padding(.horizontal, 26)
             .frame(minHeight: 60)
             .background(
                 Capsule(style: .continuous)
@@ -2948,6 +3165,8 @@ struct TonightView: View {
     @ViewBuilder
     private var suggestionCard: some View {
         if loading {
+            // Loading/empty card ~240 tall; 400 is only
+            // for an actual suggestion.
             HStack(spacing: 24) {
                 ProgressView()
                 Text(store.tr(
@@ -2957,104 +3176,161 @@ struct TonightView: View {
                         store.settings, size: 28))
                     .foregroundColor(
                         store.palette.secondaryText)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 400,
+            .padding(.horizontal, 60)
+            .frame(maxWidth: .infinity, minHeight: 240,
                    alignment: .center)
             .frostedGlass(cornerRadius: 24)
         } else if let pick {
-            HStack(alignment: .top, spacing: 36) {
-                PosterImage(urlString: pick.preview.poster,
-                            title: pick.preview.name,
-                            fallbackURLString:
-                                pick.preview.background,
-                            maxPixelSize: 720)
-                    .frame(width: 240, height: 360)
-                    .cornerRadius(18)
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(pick.preview.name)
-                        .font(WamdaTypography.displayFont(
-                            store.settings, size: 46,
-                            weight: .bold))
-                        .foregroundColor(
-                            store.palette.primaryText)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.7)
-                        .fixedSize(horizontal: false,
-                                   vertical: true)
-                    Text(metaLine(pick))
-                        .font(WamdaTypography.font(
-                            store.settings, size: 27,
-                            weight: .semibold))
-                        .foregroundColor(
-                            store.palette.secondaryText)
-                        .lineLimit(1)
-                    if let genres = pick.preview.genres,
-                       !genres.isEmpty {
-                        Text(genres.prefix(4)
-                            .joined(separator: "، "))
-                            .font(WamdaTypography.font(
-                                store.settings, size: 26))
+            // The card itself is pressable and opens the
+            // work (build 43); «افتح العمل» stays too.
+            Button {
+                openPick(from: "card")
+            } label: {
+                HStack(alignment: .top, spacing: 36) {
+                    PosterImage(
+                        urlString: pick.preview.poster,
+                        title: pick.preview.name,
+                        fallbackURLString:
+                            pick.preview.background,
+                        maxPixelSize: 720)
+                        .frame(width: 240, height: 360)
+                        .cornerRadius(18)
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(pick.preview.name)
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 46,
+                                weight: .bold))
                             .foregroundColor(
-                                store.palette.secondaryText)
-                            .lineLimit(1)
-                    }
-                    Text(whyLine(pick))
-                        .font(WamdaTypography.font(
-                            store.settings, size: 28,
-                            weight: .semibold))
-                        .foregroundColor(store.palette.accent)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false,
-                                   vertical: true)
-                    if let description = pick.preview.description,
-                       !description.isEmpty {
-                        Text(description)
-                            .font(WamdaTypography.font(
-                                store.settings, size: 26))
-                            .foregroundColor(
-                                store.palette.secondaryText)
-                            .lineLimit(3)
+                                store.palette.primaryText)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
                             .fixedSize(horizontal: false,
                                        vertical: true)
-                    }
-                    if reshuffled {
-                        Text(store.tr(
-                            "خلّصت الاقتراحات المناسبة، بدينا من جديد بترتيب مختلف.",
-                            "That was every match — reshuffled."))
+                        Text(metaLine(pick))
                             .font(WamdaTypography.font(
-                                store.settings, size: 24))
+                                store.settings, size: 27,
+                                weight: .semibold))
                             .foregroundColor(
                                 store.palette.secondaryText)
                             .lineLimit(1)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        if let genres = pick.preview.genres,
+                           !genres.isEmpty {
+                            Text(genres.prefix(4)
+                                .joined(separator: "، "))
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 26))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                        }
+                        Text(whyLine(pick))
+                            .font(WamdaTypography.font(
+                                store.settings, size: 28,
+                                weight: .semibold))
+                            .foregroundColor(
+                                store.palette.accent)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        if let description =
+                            pick.preview.description,
+                           !description.isEmpty {
+                            Text(description)
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 26))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                        }
+                        if reshuffled {
+                            Text(store.tr(
+                                "خلّصت الاقتراحات المناسبة، بدينا من جديد بترتيب مختلف.",
+                                "That was every match — reshuffled."))
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 24))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(30)
+                .frame(maxWidth: .infinity, minHeight: 400,
+                       alignment: .leading)
+                .frostedGlass(cornerRadius: 24)
+                .contentShape(RoundedRectangle(
+                    cornerRadius: 24, style: .continuous))
             }
-            .padding(30)
-            .frame(maxWidth: .infinity, minHeight: 400,
-                   alignment: .leading)
-            .frostedGlass(cornerRadius: 24)
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 24, scale: 1.015))
+            .focused($focus, equals: "card")
         } else {
-            Text(tried
-                 ? store.tr(
-                    "ما لقينا شيئًا يطابق اختياراتك. جرّب تخفف الشروط أو تغيّر الوقت والمزاج.",
-                    "Nothing matches those choices. Try fewer conditions or a different time/mood.")
-                 : store.tr(
-                    "اختر مزاجك ووقتك، وبقترح عليك عملًا واحدًا من كتالوجاتك وقائمتك.",
-                    "Pick your mood and time; I'll suggest one title from your catalogs and list."))
+            // Padding INSIDE the frame (build 43): padding
+            // outside the frame pushed the glass past the
+            // card bounds and overflowed the row.
+            Text(emptyMessage)
                 .font(WamdaTypography.font(
                     store.settings, size: 28))
                 .foregroundColor(store.palette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, minHeight: 400,
-                       alignment: .center)
                 .padding(.horizontal, 60)
+                .frame(maxWidth: .infinity, minHeight: 240,
+                       alignment: .center)
                 .frostedGlass(cornerRadius: 24)
+        }
+    }
+
+    /// Empty state naming the actual cause (build 43).
+    private var emptyMessage: String {
+        guard tried else {
+            return store.tr(
+                "اختر مزاجك ووقتك، وبقترح عليك عملًا واحدًا من كتالوجاتك وقائمتك.",
+                "Pick your mood and time; I'll suggest one title from your catalogs and list.")
+        }
+        switch emptyReason {
+        case .poolNotLoaded:
+            return store.tr(
+                "الكتالوجات ما تحمّلت بعد. انتظر لحظة وجرّب «اقترح لي» مرة ثانية.",
+                "Catalogs haven't loaded yet. Wait a moment and try Suggest again.")
+        case .noAddons:
+            return store.tr(
+                "ما فيه إضافات مفعّلة ولا أعمال بقائمتك أقترح منها. فعّل إضافة أو أضف عملًا لقائمتك أولًا.",
+                "No enabled add-ons and nothing in your list to suggest from. Enable an add-on or add a title first.")
+        case .allWatchedOrInProgress:
+            return store.tr(
+                "كل اللي بالكتالوجات وقائمتك شفته أو بدأت فيه. ما بقى شي جديد أقترحه الليلة.",
+                "Everything in your catalogs and list is watched or already in progress. Nothing new to suggest tonight.")
+        case .subtitlesUnverified:
+            return store.tr(
+                "لقينا أعمالًا تناسبك، بس ما قدرنا نتحقق من الترجمة العربية لأي منها. جرّب مرة ثانية أو شيل شرط الترجمة.",
+                "Titles matched, but Arabic subtitles couldn't be verified for any of them. Try again or drop the subtitle condition.")
+        case .noMatch, .none:
+            return store.tr(
+                "ما لقينا شيئًا يطابق اختياراتك. جرّب تخفف الشروط أو تغيّر الوقت والمزاج.",
+                "Nothing matches those choices. Try fewer conditions or a different time/mood.")
         }
     }
 
     private var actionRow: some View {
         HStack(spacing: 24) {
+            // Never disabled (build 43): pressing while a
+            // load runs restarts it instead of leaving a
+            // stuck button.
             Button {
                 suggest()
             } label: {
@@ -3067,6 +3343,8 @@ struct TonightView: View {
                         store.settings, size: 30, weight: .bold))
                     .foregroundColor(.black)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true,
+                               vertical: false)
                     .padding(.horizontal, 42)
                     .frame(minHeight: 68)
                     .background(
@@ -3076,8 +3354,10 @@ struct TonightView: View {
             .buttonStyle(WamdaFocusButtonStyle(
                 cornerRadius: 34, scale: 1.06))
             .focused($focus, equals: "suggest")
-            if let pick {
-                NavigationLink(value: pick.preview) {
+            if pick != nil {
+                Button {
+                    openPick(from: "open")
+                } label: {
                     Label(store.tr("افتح العمل", "Open Title"),
                           systemImage: "play.fill")
                         .font(WamdaTypography.font(
@@ -3086,6 +3366,8 @@ struct TonightView: View {
                         .foregroundColor(
                             store.palette.primaryText)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true,
+                                   vertical: false)
                         .padding(.horizontal, 42)
                         .frame(minHeight: 68)
                         .background(
@@ -3122,14 +3404,19 @@ struct TonightView: View {
         if let runtime = candidate.runtimeMinutes {
             parts.append(store.tr("\(runtime) دقيقة",
                                   "\(runtime) min"))
+        } else {
+            // Honest unknown duration (build 43).
+            parts.append(store.tr("المدة غير معروفة",
+                                  "runtime unknown"))
         }
         return parts.joined(separator: "  •  ")
     }
 
     /// Why this pick fits, from facts only: matched mood
-    /// genre (when genres are known), runtime vs the time
-    /// chip, rating, newness, list membership, and Arabic
-    /// subtitles only when that condition verified it.
+    /// genre (when genres are known), KNOWN runtime vs the
+    /// time chip (unknown runtime is stated as unknown —
+    /// never dressed up as "short episodes"), rating, and
+    /// Arabic subtitles only when verified.
     private func whyLine(_ candidate: TonightCandidate)
         -> String {
         var reasons: [String] = []
@@ -3147,11 +3434,10 @@ struct TonightView: View {
             reasons.append(store.tr(
                 "مدته \(runtime) دقيقة وتناسب وقتك",
                 "\(runtime) min fits your time"))
-        } else if TonightType.series.accepts(
-            type: candidate.preview.type) {
+        } else {
             reasons.append(store.tr(
-                "حلقاته قصيرة وتناسب وقتك",
-                "short episodes fit your time"))
+                "مدته غير معروفة، جرّبه إذا وقتك مرن",
+                "runtime unknown — try it if your time is flexible"))
         }
         if let rating = candidate.preview.imdbRating?.value,
            rating >= 7.5 {
@@ -3173,27 +3459,44 @@ struct TonightView: View {
                         "Why this? \(joined).")
     }
 
+    /// Any filter change auto-suggests (build 43),
+    /// debounced so stepping across chips does not fire a
+    /// load per press.
     private func filtersChanged() {
-        suggestTask?.cancel()
-        loading = false
         queue = []
         queueIndex = 0
         pick = nil
-        tried = false
         reshuffled = false
+        emptyReason = nil
+        loadSuggestions(debounce: true)
     }
 
     private func resetForProfile() {
-        filtersChanged()
+        queue = []
+        queueIndex = 0
+        pick = nil
+        reshuffled = false
+        emptyReason = nil
+        if store.activeProfile.isKidsProfile,
+           mood == .horror {
+            mood = .any
+        }
+        if tried {
+            loadSuggestions(debounce: true)
+        } else {
+            suggestGeneration += 1
+            suggestTask?.cancel()
+            loading = false
+        }
     }
 
     private func suggest() {
-        guard !loading else { return }
-        // Walk the queue without repeats.
-        if !queue.isEmpty {
+        // Walk the queue without repeats until exhausted.
+        if !queue.isEmpty, !loading {
             if queueIndex + 1 < queue.count {
                 queueIndex += 1
                 pick = queue[queueIndex]
+                reshuffled = false
                 return
             }
             // Exhausted: reshuffle, current pick not first.
@@ -3208,6 +3511,13 @@ struct TonightView: View {
             reshuffled = true
             return
         }
+        loadSuggestions(debounce: false)
+    }
+
+    private func loadSuggestions(debounce: Bool) {
+        suggestGeneration += 1
+        let generation = suggestGeneration
+        suggestTask?.cancel()
         loading = true
         tried = true
         reshuffled = false
@@ -3216,15 +3526,25 @@ struct TonightView: View {
         let type = type
         let conditions = conditions
         suggestTask = Task { @MainActor in
-            let candidates =
+            if debounce {
+                try? await Task.sleep(
+                    nanoseconds: 450_000_000)
+                guard !Task.isCancelled,
+                      generation == suggestGeneration
+                else { return }
+            }
+            let result =
                 await DiscoveryService.tonightCandidates(
                     store: store, mood: mood, time: time,
                     type: type, conditions: conditions)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  generation == suggestGeneration
+            else { return }
             loading = false
-            queue = candidates
+            queue = result.candidates
             queueIndex = 0
-            pick = candidates.first
+            pick = result.candidates.first
+            emptyReason = result.emptyReason
         }
     }
 }

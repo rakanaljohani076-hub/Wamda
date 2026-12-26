@@ -671,7 +671,7 @@ private struct CardFocusScaleModifier: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius,
                                  style: .continuous)
-                    .stroke(ringColor,
+                    .strokeBorder(ringColor,
                             lineWidth: isFocused ? 4 : 0))
             .focused($isFocused)
             .animation(.easeOut(duration: 0.18), value: isFocused)

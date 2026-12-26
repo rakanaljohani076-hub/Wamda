@@ -210,7 +210,9 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
                         RoundedRectangle(
                             cornerRadius: cornerRadius,
                             style: .continuous)
-                            .stroke(
+                            // Build 43: inside the bounds,
+                            // no coloured focus shadow.
+                            .strokeBorder(
                                 LinearGradient(
                                     colors: [
                                         Color.white.opacity(
@@ -225,9 +227,6 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
                                     : 0)
                     }
                 }
-                .shadow(color: isFocused && glassBorder
-                        ? store.palette.focusGlowColor : .clear,
-                        radius: 16, y: 4)
                 .scaleEffect(configuration.isPressed && scale > 1
                              ? 0.98
                              : (isFocused ? focusedScale : 1))
@@ -364,6 +363,10 @@ private final class HoldDirectionGestureRecognizer:
 /// the key window for as long as RootView is alive.
 private struct HoldToScrollObserver: UIViewRepresentable {
     var enabled: Bool
+    /// Build 43: while tonight's full-screen cover is up,
+    /// hold-to-scroll steps ONLY inside the presented
+    /// (tonight) tree — never into Home behind the cover.
+    var confinedToPresented: Bool = false
     /// Every remote press (arrows/select/menu/play-pause),
     /// observed non-consumingly. RootView uses it to disarm
     /// the double-press-to-exit window on any press that is
@@ -373,6 +376,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
     final class Coordinator: NSObject,
         UIGestureRecognizerDelegate {
         private var enabled: Bool
+        var confinedToPresented = false
         var onUserPress: ((UIPress.PressType) -> Void)?
         private var recognizer: HoldDirectionGestureRecognizer?
         private var detached = false
@@ -475,7 +479,9 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 stopRepeating()
                 return
             }
-            if Self.moveFocus(direction) {
+            if Self.moveFocus(
+                direction,
+                confinedToPresented: confinedToPresented) {
                 unchangedSteps = 0
             } else {
                 unchangedSteps += 1
@@ -491,7 +497,8 @@ private struct HoldToScrollObserver: UIViewRepresentable {
         /// One geometric focus step in the held direction.
         /// Returns false when there is nowhere safe to go.
         private static func moveFocus(
-            _ direction: UIPress.PressType
+            _ direction: UIPress.PressType,
+            confinedToPresented: Bool = false
         ) -> Bool {
             let window = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
@@ -539,13 +546,49 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 .contains("Player") {
                 return false
             }
+            // Tonight confinement: the step's whole world is
+            // the presented cover's view tree. Focus outside
+            // it (Home behind the cover) never repeats, and
+            // no candidate outside it is ever a target.
+            // Build 43 hardening: ANY presented controller
+            // (tonight cover, player, sheet) confines the
+            // step to its own tree. Focus behind a modal
+            // never repeats and is never a target, so a
+            // hold can never move a screen the user cannot
+            // see. (The two playback conditions and the
+            // double-back disarm source are unchanged.)
+            let searchRoot: UIView
+            if let presented = window.rootViewController?
+                    .presentedViewController?.view {
+                guard focused.isDescendant(of: presented)
+                else { return false }
+                searchRoot = presented
+            } else if confinedToPresented {
+                return false
+            } else {
+                searchRoot = window
+            }
             var candidates: [UIView] = []
-            collectFocusable(in: window, into: &candidates)
+            collectFocusable(in: searchRoot, into: &candidates)
             // Leaf focusables only: containers, scroll
             // views and relatives of the focused view are
             // never step targets.
             let leaves = candidates.filter { candidate in
-                candidate !== focused
+                // Build 43: a step target inside the player
+                // or a text field is never valid either
+                // (arrows seek/edit there), even when the
+                // focused item itself is outside them.
+                var targetAncestor: UIView? = candidate
+                while let view = targetAncestor {
+                    if view is UITextField
+                        || view is UITextView
+                        || String(describing: type(of: view))
+                            .contains("Player") {
+                        return false
+                    }
+                    targetAncestor = view.superview
+                }
+                return candidate !== focused
                     && !(candidate is UIScrollView)
                     && !candidate.isDescendant(of: focused)
                     && !focused.isDescendant(of: candidate)
@@ -659,6 +702,8 @@ private struct HoldToScrollObserver: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.setEnabled(enabled)
+        context.coordinator.confinedToPresented =
+            confinedToPresented
         // Refresh every render: the closure captures the
         // current exitArmed value, so it can guard against
         // state writes (root invalidations) on presses
@@ -1345,6 +1390,13 @@ struct RootView: View {
         .onChange(of: showLaunchProfilePicker) { _, _ in
             disarmExit()
         }
+        .onChange(of: store.isTonightOpen) { _, _ in
+            // Opening or closing tonight disarms any pending
+            // double-back exit: the armed window belonged to
+            // the surface underneath, never to tonight.
+            idle.note()
+            disarmExit()
+        }
         .onChange(of: showProfileSwitcher) { _, shown in
             idle.note()
             disarmExit()
@@ -1405,6 +1457,7 @@ struct RootView: View {
                     && !store.isPlaybackActive
                     && store.pinChallenge == nil
                     && !screensaverActive,
+                confinedToPresented: store.isTonightOpen,
                 // Any press that is not Menu itself cancels
                 // a pending exit (arrows move focus, select
                 // opens something, play/pause acts). The
@@ -1478,6 +1531,7 @@ struct RootView: View {
             // profile). Clear it; Home/Browse republish
             // kids-filtered items for the new profile.
             store.publishHomeCatalogItems([])
+            store.publishTonightCatalogItems([])
             if screensaverActive { screensaverActive = false }
         }
         .onReceive(NotificationCenter.default.publisher(
@@ -1506,7 +1560,12 @@ struct RootView: View {
     /// sheet/PIN entry, or while the user is in Settings/Search
     /// (idle-on-a-setting must not yank them out — item 15).
     private var screensaverAllowed: Bool {
-        (!store.settings.splashEnabled || introGateDone)
+        // Build 43: tonight open is a screensaver exception
+        // (its pool/state are untouched — the idle clock
+        // simply does not fire over the cover; the tick
+        // notes activity while blocked, as for sheets).
+        !store.isTonightOpen
+            && (!store.settings.splashEnabled || introGateDone)
             && navPath.isEmpty
             && !store.isPlaybackActive
             && !showLaunchProfilePicker
@@ -1536,7 +1595,8 @@ struct RootView: View {
     /// so the arm handler can never sit under the login
     /// gate or the picker.
     private var rootSurfaceClear: Bool {
-        splashDone
+        !store.isTonightOpen
+            && splashDone
             && !showLaunchProfilePicker
             && !showProfileSwitcher
             && store.pinChallenge == nil
@@ -1566,6 +1626,14 @@ struct RootView: View {
     ///    (and handler removal) already happened before
     ///    a human second press can land.
     private var rootExitCommand: (() -> Void)? {
+        // Build 43: tonight owns Back entirely (two-stage:
+        // pop its stack, then close the cover). The root
+        // handler does not exist while it is open, so a
+        // Menu press can never also flip sections or arm
+        // exit underneath; sectionHistory is untouched.
+        if store.isTonightOpen {
+            return nil
+        }
         if !navPath.isEmpty || detailPageVisible {
             return nil
         }
@@ -2809,13 +2877,11 @@ struct NavButtonLabel: View {
         .padding(.vertical, compact ? 10 : 14)
         .frame(maxWidth: title == nil || compact ? nil : .infinity,
                alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isFocused
-                      ? palette.focusFillColor : Color.clear))
+        // Build 43: no wash behind the focused item, no
+        // coloured shadow; border inside the bounds.
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(
+                .strokeBorder(
                     LinearGradient(
                         colors: [
                             Color.white.opacity(
@@ -2826,9 +2892,6 @@ struct NavButtonLabel: View {
                         endPoint: .bottomTrailing),
                     lineWidth: isFocused
                         ? palette.focusBorderWidth * 0.7 : 0))
-        .shadow(color: isFocused
-                ? palette.focusGlowColor : .clear,
-                radius: 14, y: 3)
         .animation(.easeOut(
             duration: palette.focusAnimationDuration),
                    value: isFocused)
@@ -2859,19 +2922,12 @@ struct ProfileChipLabel: View {
             weight: .semibold))
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(
-            Capsule(style: .continuous)
-                .fill(isFocused
-                      ? palette.focusFillColor : Color.clear))
         .overlay(
             Capsule(style: .continuous)
-                .stroke(palette.focusRingColor.opacity(
+                .strokeBorder(palette.focusRingColor.opacity(
                             isFocused ? 0.9 : 0),
                         lineWidth: isFocused
                             ? palette.focusBorderWidth * 0.7 : 0))
-        .shadow(color: isFocused
-                ? palette.focusGlowColor : .clear,
-                radius: 14, y: 3)
         .animation(.easeOut(
             duration: palette.focusAnimationDuration),
                    value: isFocused)
@@ -2892,7 +2948,7 @@ struct AccentFocusRing<Content: View>: View {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius,
                                  style: .continuous)
-                    .stroke(
+                    .strokeBorder(
                         LinearGradient(
                             colors: [
                                 Color.white.opacity(
@@ -2903,9 +2959,6 @@ struct AccentFocusRing<Content: View>: View {
                             endPoint: .bottomTrailing),
                         lineWidth: isFocused
                             ? palette.focusBorderWidth : 0))
-            .shadow(color: isFocused
-                    ? palette.focusGlowColor : .clear,
-                    radius: 16, y: 4)
             .scaleEffect(isFocused
                          ? max(1.06, palette.focusScale) : 1.0)
             .animation(.easeOut(

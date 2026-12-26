@@ -77,14 +77,13 @@ struct StreamInfo: Hashable {
     var isMultiAudio: Bool = false
     var isDualAudio: Bool = false
     var isMultiSubtitles: Bool = false
-    /// Original-language dialogue signal: explicit
-    /// "original audio", MULTI/dual audio (the original
-    /// track rides along), subbed/VOSTFR, or English audio
-    /// on a non-dubbed release. The work's true original
-    /// language is not passed to the ranker (see
-    /// StreamRanker.rank), so English is the stand-in for
-    /// the common case; a stated non-English language
-    /// alone is neutral, never assumed dubbed or original.
+    /// The add-on EXPLICITLY states original dialogue:
+    /// "original audio/language", subbed/VOSTFR, undubbed,
+    /// «الأصلية». This is the only signal that may put the
+    /// «الأصلية» tag on the card when no dialogue language
+    /// is stated — never inferred from absence, and English
+    /// audio alone no longer counts (build 43: the work's
+    /// real original_language decides, see languageTier).
     var hasOriginalLanguageHint: Bool = false
     /// Dubbed dialogue stated (dubbed/dub/مدبلج/Latino/VF…).
     var isDubbed: Bool = false
@@ -93,21 +92,73 @@ struct StreamInfo: Hashable {
         subtitleLanguageCodes.contains("ar")
     }
 
-    /// Rakan's language tier inside one quality tier:
-    /// 3 = original dialogue + Arabic subtitles,
-    /// 2 = original dialogue, 1 = Arabic subtitles,
-    /// 0 = neither stated, -1 = dubbed (a dubbed source
-    /// never outranks an unstated one on subtitles alone;
-    /// MULTI/dual/original stated beside a dub keeps its
-    /// original track and is not penalised).
-    var languageTier: Int {
-        if isDubbed, !hasOriginalLanguageHint { return -1 }
-        switch (hasOriginalLanguageHint, hasArabicSubtitles) {
-        case (true, true): return 3
-        case (true, false): return 2
-        case (false, true): return 1
-        case (false, false): return 0
+    /// Rakan's language tier inside ONE quality tier
+    /// (build 43). Quality always wins first (the score
+    /// bands / sorted()); this only orders same-quality
+    /// sources. Dialogue base, Arabic subtitles +1 on top
+    /// (except Arabic-original, below):
+    ///   4 = original dialogue: stated language matches
+    ///       the work's TMDB original_language, explicit
+    ///       original/subbed, or MULTI/dual (the original
+    ///       track rides along);
+    ///   2 = dialogue unstated — or, when the original
+    ///       language is UNKNOWN (no TMDB token), any
+    ///       stated language too: no token, no punishment
+    ///       and no English stand-in privilege;
+    ///   1 = stated OTHER language (original known, stated
+    ///       dialogue is not it): below unstated at the
+    ///       same subtitle status, so other+Arabic-subs
+    ///       (2) still ties unstated-without-subs and
+    ///       beats dubbed;
+    ///   0 = dubbed with no original track stated.
+    /// Arabic-original special case: stated Arabic audio
+    /// is the original and needs no Arabic-subtitle bonus
+    /// to top the tier (5 either way), and a bare stated
+    /// «Arabic» (parsed as an Arabic subtitle code, no
+    /// dialogue stated) counts as stated Arabic dialogue
+    /// for an Arabic work, not merely a subtitle track.
+    func languageTier(originalLanguage: String?) -> Int {
+        let original = StreamLanguage.normalize(originalLanguage)
+        let stated = audioLanguageCodes.compactMap {
+            StreamLanguage.normalize($0)
         }
+        let hasOriginalTrack = hasOriginalLanguageHint
+            || isMultiAudio || isDualAudio
+        // Dubbed with no original track stated is last,
+        // whatever language the dub claims to be.
+        if isDubbed, !hasOriginalTrack {
+            return hasArabicSubtitles ? 1 : 0
+        }
+        if let original {
+            if stated.contains(original) {
+                // Arabic original: top with or without
+                // Arabic subtitles (they add nothing).
+                return original == "ar"
+                    ? 5
+                    : 4 + (hasArabicSubtitles ? 1 : 0)
+            }
+            if hasOriginalTrack {
+                return 4 + (original != "ar"
+                            && hasArabicSubtitles ? 1 : 0)
+            }
+            if original == "ar", stated.isEmpty,
+               hasArabicSubtitles {
+                return 5
+            }
+            if !stated.isEmpty {
+                return 1 + (hasArabicSubtitles ? 1 : 0)
+            }
+            return 2 + (hasArabicSubtitles ? 1 : 0)
+        }
+        if hasOriginalTrack {
+            return 4 + (hasArabicSubtitles ? 1 : 0)
+        }
+        return 2 + (hasArabicSubtitles ? 1 : 0)
+    }
+
+    /// Unknown-original tier (legacy callers/tests).
+    var languageTier: Int {
+        languageTier(originalLanguage: nil)
     }
 
     var isCachedHint: Bool = false
@@ -162,12 +213,13 @@ enum StreamLanguage {
         ("bn", "Bengali", "البنغالية", ["bengali", "bangla"]),
         ("pa", "Punjabi", "البنجابية", ["punjabi"]),
         ("ko", "Korean", "الكورية",
-         ["korean", "kor", "الكورية", "كوري"]),
+         ["korean", "kor", "kr", "الكورية", "كوري"]),
         ("ja", "Japanese", "اليابانية",
-         ["japanese", "jpn", "اليابانية", "ياباني"]),
+         ["japanese", "jpn", "jp", "اليابانية", "ياباني"]),
         ("zh", "Chinese", "الصينية",
-         ["chinese", "mandarin", "cantonese", "zho",
-          "الصينية", "صيني"]),
+         ["chinese", "mandarin", "cantonese", "zho", "chi",
+          "cn", "chs", "cht", "zh-cn", "zh-tw", "zh-hans",
+          "zh-hant", "الصينية", "صيني"]),
         ("es", "Spanish", "الإسبانية",
          ["spanish", "espanol", "español", "castellano",
           "spa", "الإسبانية", "إسباني"]),
@@ -177,9 +229,9 @@ enum StreamLanguage {
         ("de", "German", "الألمانية",
          ["german", "deutsch", "deu", "ger", "الألمانية"]),
         ("it", "Italian", "الإيطالية",
-         ["italian", "italiano", "الإيطالية"]),
+         ["italian", "italiano", "ita", "الإيطالية"]),
         ("pt", "Portuguese", "البرتغالية",
-         ["portuguese", "portugues", "português",
+         ["portuguese", "portugues", "português", "por",
           "pt-br", "البرتغالية"]),
         ("ru", "Russian", "الروسية",
          ["russian", "rus", "русский", "الروسية", "روسي"]),
@@ -191,15 +243,17 @@ enum StreamLanguage {
         ("nl", "Dutch", "الهولندية",
          ["dutch", "nederlands", "nld", "dut", "الهولندية"]),
         ("pl", "Polish", "البولندية", ["polish", "polski"]),
-        ("he", "Hebrew", "العبرية", ["hebrew", "heb", "العبرية"]),
+        ("he", "Hebrew", "العبرية",
+         ["hebrew", "heb", "iw", "العبرية"]),
         ("th", "Thai", "التايلاندية", ["thai", "tha"]),
-        ("vi", "Vietnamese", "الفيتنامية", ["vietnamese"]),
+        ("vi", "Vietnamese", "الفيتنامية",
+         ["vietnamese", "vie"]),
         ("uk", "Ukrainian", "الأوكرانية",
          ["ukrainian", "ukr", "الأوكرانية"]),
         ("el", "Greek", "اليونانية",
          ["greek", "gre", "اليونانية"]),
         ("id", "Indonesian", "الإندونيسية",
-         ["indonesian", "bahasa", "الإندونيسية"]),
+         ["indonesian", "bahasa", "ind", "الإندونيسية"]),
         ("sv", "Swedish", "السويدية", ["swedish", "swe"]),
         ("da", "Danish", "الدنماركية", ["danish"]),
         ("no", "Norwegian", "النرويجية", ["norwegian"]),
@@ -221,6 +275,70 @@ enum StreamLanguage {
         }
         return map
     }()
+
+    /// Canonical ISO-639-1 code for any spelling a source
+    /// may state: TMDB original_language ("zh", "ko"),
+    /// ISO-639-2/3 ("zho", "eng", "ara"), legacy/region
+    /// variants ("cn"->zh, "jp"->ja, "kr"->ko, "iw"->he,
+    /// "in"->id, "nb"/"nn"->no, "pt-br"->pt, "zh-hans"->zh,
+    /// "es-419"->es, "en-us"->en), and full language names
+    /// in English or Arabic ("Chinese", "الصينية",
+    /// "Mandarin"). Nil for empty/unknown input — an
+    /// unknown original language must stay unknown, never
+    /// guessed, so stated languages are not punished.
+    static func normalize(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var value = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        // Full names (either language) and table tokens.
+        if let code = codeByToken[value] { return code }
+        for entry in table
+        where value == entry.english.lowercased()
+            || value == entry.arabic {
+            return entry.code
+        }
+        // Underscore/region/script suffixes: keep the
+        // primary subtag ("zh_hans_cn" -> "zh").
+        value = value.replacingOccurrences(of: "_", with: "-")
+        let primary = value.split(separator: "-")
+            .first.map(String.init) ?? value
+        let aliases: [String: String] = [
+            "cn": "zh", "chi": "zh", "zho": "zh",
+            "chs": "zh", "cht": "zh", "hk": "zh", "tw": "zh",
+            "jp": "ja", "jpn": "ja",
+            "kr": "ko", "kor": "ko",
+            "eng": "en", "ara": "ar", "hin": "hi",
+            "urd": "ur", "tam": "ta", "tel": "te",
+            "mal": "ml", "kan": "kn", "ben": "bn",
+            "pan": "pa", "spa": "es", "fra": "fr",
+            "fre": "fr", "deu": "de", "ger": "de",
+            "ita": "it", "por": "pt", "rus": "ru",
+            "tur": "tr", "fas": "fa", "per": "fa",
+            "nld": "nl", "dut": "nl", "pol": "pl",
+            "heb": "he", "iw": "he", "tha": "th",
+            "vie": "vi", "ukr": "uk", "ell": "el",
+            "gre": "el", "ind": "id", "in": "id",
+            "swe": "sv", "dan": "da", "nor": "no",
+            "nb": "no", "nn": "no", "fin": "fi",
+            "ces": "cs", "cze": "cs", "hun": "hu",
+            "ron": "ro", "rum": "ro", "bul": "bg",
+            "hrv": "hr", "srp": "sr",
+        ]
+        if let code = aliases[primary] { return code }
+        if table.contains(where: { $0.code == primary }) {
+            return primary
+        }
+        // A plausible bare 2-letter code TMDB may return
+        // for a language outside the table (e.g. "ms",
+        // "tl"): keep it, so a stated match/other is
+        // still judged against the real original.
+        if primary.count == 2,
+           primary.allSatisfy({ $0.isLetter }) {
+            return primary
+        }
+        return nil
+    }
 
     static func name(code: String, arabic: Bool) -> String {
         guard let entry = table.first(where: { $0.code == code })
@@ -763,10 +881,12 @@ enum StreamParser {
             signals.subtitleCodes.remove(at: arabic)
             signals.subtitleCodes.insert("ar", at: 0)
         }
+        // Explicit statement only (build 43): MULTI/dual
+        // and a language matching the work's
+        // original_language are judged in languageTier,
+        // where the original is known; English audio is
+        // not assumed original any more.
         signals.hasOriginalLanguageHint = explicitOriginal
-            || signals.isMultiAudio || signals.isDualAudio
-            || (signals.audioCodes.contains("en")
-                && !signals.isDubbed)
         return signals
     }
 
@@ -1043,14 +1163,17 @@ enum StreamRanker {
     /// quality tier first (a 1080p original+Arabic-subs
     /// source never outranks a 4K one), then the language
     /// tier inside that quality (original+Arabic subs >
-    /// original > Arabic subs > unstated > dubbed), then
-    /// every preference below (remux/HDR/audio/size/…) as
-    /// the tiebreaker inside one quality+language tier.
-    /// Band widths: language step 2000 > the clamped
-    /// preference spread (±900), quality step 20000 > the
-    /// whole language range (-1…3) plus that spread.
+    /// original > unstated+Arabic subs > unstated >
+    /// stated-other > dubbed), then every preference
+    /// below (remux/HDR/audio/size/…) as the tiebreaker
+    /// inside one quality+language tier. Band widths:
+    /// language step 2000 > the clamped preference spread
+    /// (±900), quality step 20000 > the whole language
+    /// range (0…5) plus that spread.
     static func score(info: StreamInfo, stream: AddonStream,
-                      settings: CustomizationSettings) -> Double {
+                      settings: CustomizationSettings,
+                      originalLanguage: String? = nil)
+        -> Double {
         guard stream.isPlayable
                 || (stream.isDebridResolvable
                     && settings.debridProvider != .none)
@@ -1157,13 +1280,16 @@ enum StreamRanker {
             score += 2
         }
         // Lexicographic bands (see the doc comment above):
-        // quality, then language tier, then preferences.
-        // The clamp only binds on an absurd over-cap size
-        // penalty; ordinary preference scores sit far
-        // inside ±900, so their order is unchanged.
+        // quality ALWAYS first, then language tier, then
+        // preferences. The clamp only binds on an absurd
+        // over-cap size penalty; ordinary preference
+        // scores sit far inside ±900, so their order is
+        // unchanged. Language tier range is 0…5, so the
+        // quality step (20000) still clears it whole.
         let preference = min(max(score, -900), 900)
         return Double(info.qualityRank) * 20_000
-            + Double(info.languageTier) * 2_000
+            + Double(info.languageTier(
+                originalLanguage: originalLanguage)) * 2_000
             + preference
     }
 
@@ -1176,7 +1302,8 @@ enum StreamRanker {
     /// a different entry and stays.
     static func rank(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
-        settings: CustomizationSettings
+        settings: CustomizationSettings,
+        originalLanguage: String? = nil
     ) -> [RankedStream] {
         var ranked: [RankedStream] = []
         var seen: Set<String> = []
@@ -1193,8 +1320,10 @@ enum StreamRanker {
                     addonName: group.addon.manifest.name,
                     stream: stream,
                     info: info,
-                    score: score(info: info, stream: stream,
-                                 settings: settings),
+                    score: score(
+                        info: info, stream: stream,
+                        settings: settings,
+                        originalLanguage: originalLanguage),
                     signature: signature(
                         addonName: group.addon.manifest.name,
                         info: info)))
@@ -1205,41 +1334,51 @@ enum StreamRanker {
 
     /// Applies the chosen sort order to the sources list.
     ///
-    /// Rakan's rule (build 42): quality first, then inside
-    /// one quality the language tier — original dialogue
-    /// with Arabic subtitles first, then original, then
-    /// Arabic subtitles, then unstated, dubbed last — so
-    /// of five 4K sources the original+Arabic-subs one is
-    /// first in the list. Nothing is hidden; every source
+    /// Rakan's rule (build 42, original-language exact in
+    /// build 43): quality ALWAYS first, then inside one
+    /// quality the language tier (original dialogue +
+    /// Arabic subtitles first … stated-other below
+    /// unstated, dubbed last — see
+    /// StreamInfo.languageTier(originalLanguage:)). So of
+    /// five 4K sources the original+Arabic-subs one is
+    /// first, and no lower-quality source, release/binge
+    /// continuity or server memory outranks a higher
+    /// quality one. Nothing is hidden; every source
     /// stays, ties keep add-on order (Swift's sort is
     /// stable). This is the default list order: the
     /// persisted default sort is `.addonOrder`, so that
     /// case applies the rule instead of returning raw
-    /// add-on order (a true raw add-on order would need a
-    /// new default sort case in Settings/DetailView).
-    /// `.smart` reaches the same order through the banded
-    /// score, with preferences breaking ties inside a
-    /// tier; an explicitly chosen `.size` order still
-    /// sorts by size, language tier breaking size ties.
+    /// add-on order. `.smart` reaches the same order
+    /// through the banded score, with preferences
+    /// breaking ties inside a tier. An explicitly chosen
+    /// `.size` order is EXEMPT (the user's choice wins):
+    /// size first, quality/language only break size ties.
     static func sorted(_ ranked: [RankedStream],
-                       order: StreamSortOrder) -> [RankedStream] {
+                       order: StreamSortOrder,
+                       originalLanguage: String? = nil)
+        -> [RankedStream] {
         switch order {
         case .smart:
             return ranked.sorted { $0.score > $1.score }
         case .quality, .addonOrder:
             return ranked.sorted {
-                ($0.info.qualityRank, $0.info.languageTier)
+                ($0.info.qualityRank,
+                 $0.info.languageTier(
+                    originalLanguage: originalLanguage))
                     > ($1.info.qualityRank,
-                       $1.info.languageTier)
+                       $1.info.languageTier(
+                        originalLanguage: originalLanguage))
             }
         case .size:
             return ranked.sorted {
                 (($0.info.sizeGB ?? -1),
                  Double($0.info.qualityRank),
-                 Double($0.info.languageTier))
+                 Double($0.info.languageTier(
+                    originalLanguage: originalLanguage)))
                     > (($1.info.sizeGB ?? -1),
                        Double($1.info.qualityRank),
-                       Double($1.info.languageTier))
+                       Double($1.info.languageTier(
+                        originalLanguage: originalLanguage)))
             }
         }
     }
@@ -1284,9 +1423,11 @@ enum StreamRanker {
     /// passes the auto-select quality filters, if any.
     static func best(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
-        settings: CustomizationSettings
+        settings: CustomizationSettings,
+        originalLanguage: String? = nil
     ) -> RankedStream? {
-        rank(groups: groups, settings: settings)
+        rank(groups: groups, settings: settings,
+             originalLanguage: originalLanguage)
             .filter {
                 isAutoCandidate(stream: $0.stream,
                                 settings: settings)
@@ -1302,9 +1443,11 @@ enum StreamRanker {
     /// "nothing matched your filters" while offering manual choice).
     static func bestIgnoringFilters(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
-        settings: CustomizationSettings
+        settings: CustomizationSettings,
+        originalLanguage: String? = nil
     ) -> RankedStream? {
-        rank(groups: groups, settings: settings)
+        rank(groups: groups, settings: settings,
+             originalLanguage: originalLanguage)
             .filter {
                 isAutoCandidate(stream: $0.stream,
                                 settings: settings)
