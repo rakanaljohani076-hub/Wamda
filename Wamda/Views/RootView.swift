@@ -2023,17 +2023,18 @@ struct RootView: View {
             }
             logoButton
             // The seven words as ONE close group
-            // (2026-12-26): inner spacing 10 (was the
-            // outer row's 26, i.e. a 38pt glyph-to-glyph
-            // gap with the labels' 6pt side padding; now
-            // 22pt), so they read as a single grouped
-            // menu instead of scattering across the bar.
+            // (2026-12-26): inner spacing 2 (was 10, i.e.
+            // a 22pt glyph-to-glyph gap with the labels'
+            // 6pt side padding; now 14pt — Rakan still
+            // felt them scattered at 22), so they read
+            // as a single grouped menu instead of
+            // scattering across the bar.
             // The outer row keeps spacing 26, so the
             // profile corner, clock reserve, logo and
             // الرئيسية all stay exactly where they were;
             // only مسلسلات … إعدادات pull in toward it.
             // Order/focus stops are unchanged.
-            HStack(spacing: 10) {
+            HStack(spacing: 2) {
                 ForEach(AppSection.allCases) { item in
                     pillButton(item)
                 }
