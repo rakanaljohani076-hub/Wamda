@@ -1745,8 +1745,13 @@ struct ThemePalette {
         accent = Color(hex: settings.accentHexOrDefault) ?? .orange
         primaryText = .white
         focusTextColor = .white
-        focusRingColor = accent
-        focusGlowColor = accent.opacity(theme.focusGlowOpacity)
+        // Unified focus colour app-wide (2026-12-26):
+        // warm gold like the Dexter poster edges and
+        // the profile-picture ring, whatever the accent.
+        focusRingColor = Color(red: 233 / 255,
+                               green: 196 / 255,
+                               blue: 106 / 255)
+        focusGlowColor = focusRingColor.opacity(0.35)
         cardCornerRadius = theme.cardCornerRadius
         focusScale = theme.focusScale
         focusAnimationDuration = theme.focusAnimationDuration

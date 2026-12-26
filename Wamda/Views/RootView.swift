@@ -289,6 +289,12 @@ struct RootView: View {
     /// Launch splash, shown once per launch when enabled in
     /// Appearance settings; any remote press skips it.
     @State private var splashDone = false
+    /// Intro/login gate finished, but the splash layer
+    /// (Tommy background + fireplace audio) stays mounted
+    /// behind «من يشاهد؟» until a profile is chosen, then
+    /// fades out. Home is never visible behind profiles.
+    @State private var introGateDone = false
+    @State private var splashOpacity: Double = 1
     /// «من يشاهد؟» launch profile picker (item 20): shown
     /// once per launch, right after the splash (or at launch
     /// when the splash is off), as a centred overlay with
@@ -552,7 +558,7 @@ struct RootView: View {
                     // picker has been shown and dismissed.
                     crashReport != nil
                         && (!store.settings.splashEnabled
-                            || splashDone)
+                            || introGateDone)
                         && launchProfilePickerShown
                         && !showLaunchProfilePicker
                 },
@@ -621,11 +627,12 @@ struct RootView: View {
             // the splash animation is off in settings.
             if !splashDone,
                store.settings.splashEnabled
-                   || !WamdaAuthGate.isSignedIn {
+                   || !WamdaAuthGate.isSignedIn
+                   || introGateDone {
                 SplashView(
                     soundEnabled: store.settings.splashSoundEnabled
                 ) {
-                    splashDone = true
+                    introGateDone = true
                     idle.note()
                     // After the splash: «من يشاهد؟» over Home
                     // (item 20), once per launch. Dismissing
@@ -633,6 +640,8 @@ struct RootView: View {
                     presentLaunchProfilePicker()
                 }
                 .ignoresSafeArea()
+                .opacity(splashOpacity)
+                .allowsHitTesting(!introGateDone)
             }
         }
         .overlay {
@@ -657,6 +666,7 @@ struct RootView: View {
                 // screensaverAllowed never became true and
                 // the screensaver never fired (splash-off bug).
                 splashDone = true
+                introGateDone = true
                 if !launchProfilePickerShown {
                     presentLaunchProfilePicker()
                 }
@@ -871,7 +881,7 @@ struct RootView: View {
     /// sheet/PIN entry, or while the user is in Settings/Search
     /// (idle-on-a-setting must not yank them out — item 15).
     private var screensaverAllowed: Bool {
-        (!store.settings.splashEnabled || splashDone)
+        (!store.settings.splashEnabled || introGateDone)
             && navPath.isEmpty
             && !store.isPlaybackActive
             && !showLaunchProfilePicker
@@ -895,7 +905,7 @@ struct RootView: View {
         guard section != .settings,
               !showLaunchProfilePicker,
               navPath.isEmpty,
-              !store.settings.splashEnabled || splashDone
+              !store.settings.splashEnabled || introGateDone
         else { return }
         chromeFocus = target
     }
@@ -1005,9 +1015,9 @@ struct RootView: View {
                      chromeFaded: $homeChromeFaded,
                      focusBlocked: showLaunchProfilePicker
                         || (store.settings.splashEnabled
-                            && !splashDone),
+                            && !introGateDone),
                      deferHeavyLoad: store.settings.splashEnabled
-                        && !splashDone)
+                        && !introGateDone)
         case .series:
             CatalogTypeView(catalogType: "series")
         case .movies:
@@ -1107,78 +1117,60 @@ struct RootView: View {
     // الرئيسية at the pill's physical right, الإعدادات left).
 
     private var topBar: some View {
-        // Wordmark left, glass pill centred in the free space,
-        // clock corner reserved right. The reserve matches the
-        // wordmark's width so the pill sits at screen centre,
-        // and the spacers absorb any extra label width before
-        // a word could ever be squeezed.
-        HStack(spacing: 14) {
-            // «ومضة» Kufi logo top-left (Rakan, 2026-12-24),
-            // inside the reserved chrome zone; slim pill,
-            // profile circle right of the pill, clock far
-            // right. Fixed width so the pill never shifts.
-            WamdaLogoView(size: 40)
-                .frame(width: 150, alignment: .leading)
-                .allowsHitTesting(false)
-            Spacer(minLength: 8)
-            topPill
-            profileCircle
-            Spacer(minLength: 8)
-            // Reserve the clock capsule's corner (capsule is
-            // ~180 wide with its ص/م suffix; a narrower
-            // reserve let it creep over the pill's spacer).
+        // Integrated into the banner (2026-12-26): no
+        // separate pill/bar background — text sits on the
+        // artwork with only a subtle top gradient for
+        // legibility. Order (RTL, physical right→left):
+        // clock corner reserve, profile picture, ومضة
+        // logo (same size/font, unchanged, focusable),
+        // then الرئيسية … إعدادات. The cursor is a light,
+        // smooth, thin gold underline that follows focus
+        // ONLY (selected section is just bold white, so
+        // there is never a second stuck indicator).
+        HStack(spacing: 26) {
             Color.clear.frame(
-                width: store.settings.showClock ? 180 : 0,
+                width: store.settings.showClock ? 190 : 0,
                 height: 1)
-        }
-        .frame(minHeight: 56)
-        .padding(.horizontal, 60)
-        .padding(.top, 28)
-        .environment(\.layoutDirection, .leftToRight)
-        .focusSection()
-    }
-
-    private var topPill: some View {
-        HStack(spacing: 2) {
+            profileCircle
+            logoButton
             ForEach(AppSection.allCases) { item in
                 pillButton(item)
             }
-            // No Add-ons item in the top bar (Rakan,
-            // 2026-12-22): add-on management lives in
-            // Settings > Add-ons. The sidebar/minimal
-            // styles keep their own addonsButton.
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8)
-        .frame(minHeight: 56)
-        // The pill takes its full intrinsic width before the
-        // spacers/wordmark/clock reserve give way, and is
-        // never squeezed: labels stay complete words.
-        .fixedSize(horizontal: true, vertical: false)
-        .layoutPriority(1)
-        // Same glass as ClockCapsuleView (Components.swift):
-        // ultraThinMaterial, white 0.55->0.18 stroke, soft
-        // shadow — pill and clock read as one material.
+        .frame(minHeight: 64)
+        .padding(.horizontal, 60)
+        .padding(.top, 30)
+        .padding(.bottom, 46)
         .background(
-            ZStack {
-                Capsule(style: .continuous)
-                    .fill(.ultraThinMaterial)
-                Capsule(style: .continuous)
-                    .fill(store.palette.accentWash)
-                Capsule(style: .continuous)
-                    .fill(store.palette.surface)
-            })
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.55),
-                                 Color.white.opacity(0.18)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing),
-                    lineWidth: 1.5))
-        .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
+            LinearGradient(
+                colors: [Color.black.opacity(0.55),
+                         Color.black.opacity(0.25),
+                         .clear],
+                startPoint: .top,
+                endPoint: .bottom)
+                .ignoresSafeArea(edges: .top))
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
+        .focusSection()
+    }
+
+    /// ومضة logo in the nav row, between the profile
+    /// picture and الرئيسية. Same size and font as
+    /// before, logo itself unchanged; focusable with
+    /// the poster-style warm glow. Pressing it goes Home.
+    private var logoButton: some View {
+        Button {
+            CrashBreadcrumb.mark("press:logo")
+            DispatchQueue.main.async { section = .home }
+        } label: {
+            LogoNavLabel()
+        }
+        .buttonStyle(WamdaScaleFocusButtonStyle(
+            scale: 1.06, glassBorder: false))
+        .focused($chromeFocus, equals: "logo")
+        .accessibilityLabel(store.tr("ومضة — الرئيسية",
+                                     "Wamda — Home"))
     }
 
     @ViewBuilder
@@ -1250,7 +1242,7 @@ struct RootView: View {
     /// UI uses the full percent. Labels are fixed-size
     /// (never truncated).
     private var pillFontSize: CGFloat {
-        21 * min(max(store.settings.textScale, 0.9), 1.02)
+        27 * min(max(store.settings.textScale, 0.9), 1.02)
     }
 
     private var minimalBar: some View {
@@ -1302,12 +1294,8 @@ struct RootView: View {
         Button {
             showProfileSwitcher = true
         } label: {
-            ProfileAvatarView(
-                avatar: store.activeProfile.avatar, size: 56)
-                .overlay(Circle().stroke(
-                    Color.white.opacity(0.55), lineWidth: 1.5))
-                .shadow(color: .black.opacity(0.35),
-                        radius: 12, y: 4)
+            ProfileCircleLabel(
+                avatar: store.activeProfile.avatar)
         }
         .buttonStyle(WamdaScaleFocusButtonStyle(
             scale: 1.08, glassBorder: false))
@@ -1428,8 +1416,17 @@ struct RootView: View {
     /// dismisses keeping the current profile.
     private var launchProfilePicker: some View {
         ZStack {
-            Color.black.opacity(0.55)
-                .ignoresSafeArea()
+            // Profiles over the moving Tommy background,
+            // Home hidden behind it. When the splash layer
+            // is still mounted it already paints the video
+            // + fireplace audio (continuing while idle);
+            // splash-off launches paint it here instead.
+            if splashDone {
+                IntroBackgroundView()
+            } else {
+                Color.black.opacity(0.10)
+                    .ignoresSafeArea()
+            }
             VStack(spacing: 40) {
                 Text(store.tr("من يشاهد؟", "Who's Watching?"))
                     .font(WamdaTypography.displayFont(
@@ -1584,6 +1581,18 @@ struct RootView: View {
         withAnimation(.easeInOut(duration: 0.3)) {
             showLaunchProfilePicker = false
         }
+        // Cinematic fade-out of the Tommy layer (and its
+        // fireplace audio stops on removal), revealing
+        // Home only after a profile was chosen.
+        if !splashDone {
+            withAnimation(.easeInOut(duration: 0.55)) {
+                splashOpacity = 0
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.6) {
+                splashDone = true
+            }
+        }
         idle.note()
         if focusHome {
             focusHomeAfterLaunchPicker()
@@ -1720,59 +1729,84 @@ struct NavPillLabel: View {
     let fontSize: CGFloat
     let design: FontChoice
 
+    /// Gold of the profile-picture ring / account focus.
+    private static let gold = Color(
+        red: 233 / 255, green: 196 / 255, blue: 106 / 255)
+
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: fontSize * 0.9,
-                              weight: .semibold))
+        VStack(spacing: 7) {
             Text(title)
                 .font(design.font(size: fontSize,
                                   weight: isSelected
+                                      || isFocused
                                       ? .bold : .semibold))
                 .lineLimit(1)
-                // Complete word, always: no compression, no
-                // truncation — the pill's spacers give way
-                // long before a label could be squeezed.
                 .fixedSize()
                 .layoutPriority(1)
+            // Light, smooth, thin gold underline — the
+            // ONE cursor, following focus only. Selected
+            // section gets no underline/fill (that was
+            // the stuck second indicator on الرئيسية).
+            Capsule(style: .continuous)
+                .fill(Self.gold.opacity(isFocused ? 0.95 : 0))
+                .frame(height: 3)
+                .shadow(color: isFocused
+                        ? Self.gold.opacity(0.45) : .clear,
+                        radius: 8, y: 2)
+                .scaleEffect(x: isFocused ? 1 : 0.55)
         }
-        .foregroundColor(.white)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        // Frosted snowy glass focus (item 8): focused item
-        // gets a translucent white glass fill + bright
-        // white border + glow (scale comes from the button
-        // style); selected keeps its quieter inner pill.
-        // This moving glass capsule IS the nav indicator.
-        // Icy glass cursor (reverted): white fill, white
-        // outline, white glow. The accent-coloured outline
-        // (palette.focusRingColor/focusFillColor) is gone
-        // from the top bar specifically.
-        .background(
-            Capsule(style: .continuous)
-                .fill(isFocused
-                      ? Color.white.opacity(0.22)
-                      : (isSelected
-                         ? Color.white.opacity(0.14)
-                         : Color.clear)))
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(
-                                isFocused ? 0.98 : 0),
-                            Color.white.opacity(
-                                isFocused ? 0.45 : 0)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing),
-                    lineWidth: isFocused ? 2.5 : 0))
-        .shadow(color: isFocused
-                ? Color.white.opacity(0.35) : .clear,
-                radius: 14, y: 3)
-        .animation(.easeOut(
-            duration: store.palette.focusAnimationDuration),
+        .foregroundColor(.white.opacity(
+            isFocused || isSelected ? 1 : 0.72))
+        .shadow(color: .black.opacity(0.55),
+                radius: 8, y: 2)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .animation(.timingCurve(0.22, 0.61, 0.21, 1.0,
+                                duration: 0.32),
                    value: isFocused)
+    }
+}
+
+/// Logo in the top nav: unchanged ومضة wordmark (same
+/// size/font), poster-style warm glow on focus.
+struct LogoNavLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    private static let gold = Color(
+        red: 233 / 255, green: 196 / 255, blue: 106 / 255)
+
+    var body: some View {
+        WamdaLogoView(size: 40)
+            .shadow(color: isFocused
+                    ? Self.gold.opacity(0.55) : .clear,
+                    radius: 18)
+            .shadow(color: isFocused
+                    ? Self.gold.opacity(0.30) : .clear,
+                    radius: 36)
+            .animation(.easeOut(duration: 0.25),
+                       value: isFocused)
+    }
+}
+
+/// Profile picture in the top nav: same gold focus
+/// colour as every other cursor.
+struct ProfileCircleLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let avatar: ProfileAvatar
+    private static let gold = Color(
+        red: 233 / 255, green: 196 / 255, blue: 106 / 255)
+
+    var body: some View {
+        ProfileAvatarView(avatar: avatar, size: 56)
+            .overlay(Circle().stroke(
+                isFocused ? Self.gold
+                          : Color.white.opacity(0.55),
+                lineWidth: isFocused ? 3 : 1.5))
+            .shadow(color: isFocused
+                    ? Self.gold.opacity(0.45)
+                    : .black.opacity(0.35),
+                    radius: isFocused ? 18 : 12, y: 4)
+            .animation(.easeOut(duration: 0.25),
+                       value: isFocused)
     }
 }
 
@@ -1817,9 +1851,7 @@ struct NavButtonLabel: View {
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(isFocused
-                      ? palette.focusFillColor
-                      : (isSelected
-                         ? palette.surfaceElevated : Color.clear)))
+                      ? palette.focusFillColor : Color.clear))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(

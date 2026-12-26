@@ -4633,11 +4633,19 @@ struct SnowyGlassFocusButtonStyle: ButtonStyle {
                 }
                 .overlay(
                     shape.stroke(
-                        isFocused ? Color.white.opacity(0.95)
-                                  : Color.clear,
+                        // Unified warm-gold focus (Dexter
+                        // poster edges), follows cursor only.
+                        isFocused
+                            ? Color(red: 233 / 255,
+                                    green: 196 / 255,
+                                    blue: 106 / 255)
+                            : Color.clear,
                         lineWidth: 3))
                 .shadow(color: isFocused
-                            ? Color.white.opacity(0.35) : .clear,
+                            ? Color(red: 233 / 255,
+                                    green: 196 / 255,
+                                    blue: 106 / 255)
+                                .opacity(0.35) : .clear,
                         radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98
@@ -4668,6 +4676,7 @@ struct DetailFocusRing<Content: View>: View {
 /// primary (Play) button is a larger snow disc with a dark
 /// glyph. Focus is drawn only by SnowyGlassFocusButtonStyle.
 struct DetailIconLabel: View {
+    @Environment(\.isFocused) private var isFocused
     let symbol: String
     let palette: ThemePalette
     let isPrimary: Bool
@@ -4677,11 +4686,17 @@ struct DetailIconLabel: View {
         Image(systemName: symbol)
             .font(.system(size: isPrimary ? 42 : 34,
                           weight: .semibold))
-            .foregroundColor(isPrimary ? .black : .white)
+            // Play reads white ONLY while it truly holds
+            // focus; unfocused it is glass like the rest
+            // (the always-white play was the stuck second
+            // cursor while focus sat on +).
+            .foregroundColor(isPrimary && isFocused
+                             ? .black : .white)
             .frame(width: isPrimary ? 112 : 92,
                    height: isPrimary ? 112 : 92)
             .background(
-                Circle().fill(isPrimary ? Color.white
+                Circle().fill(isPrimary && isFocused
+                              ? Color.white
                               : Color.white.opacity(
                                     isActive ? 0.30 : 0.14)))
             .overlay(

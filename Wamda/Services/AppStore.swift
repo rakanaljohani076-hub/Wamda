@@ -79,11 +79,15 @@ final class AppStore: ObservableObject {
                     await self?.trakt.pullSync(force: true)
                 }
             }
-            if let index = profiles.firstIndex(where: { $0.id == activeProfileID }) {
-                // Avoid a persist loop: write through without re-triggering
-                // profiles.didSet more than necessary.
-                var updated = profiles
+            // Settings are UNIFIED across all accounts/
+            // profiles (2026-12-26): any change applies
+            // to every profile, so switching accounts
+            // never changes the setup.
+            var updated = profiles
+            for index in updated.indices {
                 updated[index].settings = settings
+            }
+            if updated != profiles {
                 profiles = updated
             }
             // Appearance changes flush NOW, not after the 0.4 s
@@ -552,7 +556,15 @@ final class AppStore: ObservableObject {
         isSwitchingProfile = true
         kidsSettingsUnlocked = false
         activeProfileID = id
-        settings = profile.settings
+        // Unified settings: keep the current settings
+        // across the switch (never load a per-profile
+        // copy); write them onto the target profile.
+        var updated = profiles
+        for index in updated.indices {
+            updated[index].settings = settings
+        }
+        profiles = updated
+        _ = profile
         isSwitchingProfile = false
         cinemaModeActive = settings.cinemaModeEnabled
         // Per-profile transient state must not leak across:

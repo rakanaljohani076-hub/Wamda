@@ -61,6 +61,8 @@ struct SettingsView: View {
     @State private var stremioPasswordInput = ""
     @State private var isStremioBusy = false
     @State private var accountRefreshTick = 0
+    @State private var showSignOutConfirm = false
+    @FocusState private var signOutFocused: Bool
     @State private var realDebridKeyInput = ""
     @State private var torBoxKeyInput = ""
     @State private var debridStatus: [String: String] = [:]
@@ -665,6 +667,14 @@ struct SettingsView: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(SettingsSection.allCases) { section in
+                        // Red «تسجيل خروج» at the very
+                        // bottom of Settings, directly
+                        // above «حول», always visible —
+                        // including pre-existing sessions
+                        // (it was missing there before).
+                        if section == .about {
+                            signOutSidebarButton
+                        }
                         Button {
                             // Deferred: switching the section
                             // rebuilds the whole content pane and
@@ -738,6 +748,58 @@ struct SettingsView: View {
         // focus-preview switching: browsing the list must not
         // rebuild the content pane; pressing a section
         // switches and enters it.
+    }
+
+    @MainActor
+    private var signOutSidebarButton: some View {
+        Button {
+            if WamdaAuthGate.hideSignOutWarning {
+                performSignOut()
+            } else {
+                showSignOutConfirm = true
+            }
+        } label: {
+            SignOutSidebarLabel(
+                title: store.tr("تسجيل خروج", "Sign Out"),
+                font: scaledFont(SettingsMetrics.labelSize,
+                                 weight: .semibold))
+        }
+        .buttonStyle(SettingsGlassFocusButtonStyle(
+            cornerRadius: SettingsMetrics.cardRadius,
+            scale: 1.0, ring: false))
+        .focused($signOutFocused)
+        .alert(store.tr("تسجيل الخروج؟", "Sign out?"),
+               isPresented: $showSignOutConfirm) {
+            Button(store.tr("تسجيل خروج", "Sign Out"),
+                   role: .destructive) {
+                performSignOut()
+            }
+            Button(store.tr(
+                "تسجيل خروج ولا تظهر هذا التحذير مرة أخرى",
+                "Sign Out & Don't Show Again"),
+                   role: .destructive) {
+                WamdaAuthGate.hideSignOutWarning = true
+                performSignOut()
+            }
+            Button(store.tr("إلغاء", "Cancel"),
+                   role: .cancel) {}
+        } message: {
+            Text(store.tr(
+                "بتظهر صفحة الدخول الإجبارية عند فتح التطبيق الجاي. إعداداتك وملفاتك وإضافاتك محفوظة وما تنحذف.",
+                "The mandatory login page will appear on next launch. Your settings, profiles and add-ons are saved and are not deleted."))
+        }
+    }
+
+    @MainActor
+    private func performSignOut() {
+        Task { @MainActor in
+            _ = await StremioAccountService().logout()
+            WamdaAuthGate.signOut()
+            accountRefreshTick += 1
+            statusMessage = store.tr(
+                "تم تسجيل الخروج — بتظهر صفحة الدخول عند فتح التطبيق الجاي",
+                "Signed out — the login page will appear on next launch")
+        }
     }
 
     @MainActor
@@ -3257,8 +3319,19 @@ struct SettingsView: View {
     @MainActor
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
-            sectionTitle("حول Wamda", "About Wamda")
-            WamdaLogoView(size: 52)
+            HStack(spacing: 18) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.white)
+                    .frame(width: 8,
+                           height: SettingsMetrics.headerSize)
+                Text(store.tr("حول", "About"))
+                    .font(scaledFont(
+                        SettingsMetrics.headerSize,
+                        weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
+                WamdaLogoView(size: 52)
+            }
+            .padding(.bottom, 4)
             Text(store.tr("الإصدار \(appVersion)", "Version \(appVersion)"))
                 .font(scaledFont(SettingsMetrics.valueSize,
                                  weight: .semibold))
@@ -4877,6 +4950,53 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 /// Side-list row: at least 72 high, label 30, frosted-glass
 /// focus (item 8) and no chevron (item 13); the text colour
 /// never flips.
+/// Red «تسجيل خروج» sidebar row; gold focus like
+/// every other cursor, red text always.
+struct SignOutSidebarLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let title: String
+    let font: Font
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: "rectangle.portrait.and.arrow.right")
+                .font(.system(size: 27))
+                .frame(width: 42)
+            Text(title)
+                .font(font)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .foregroundColor(Color(red: 1, green: 0.35,
+                               blue: 0.32))
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity,
+               minHeight: SettingsMetrics.sectionRowMinHeight,
+               alignment: .leading)
+        .background(
+            RoundedRectangle(
+                cornerRadius: SettingsMetrics.cardRadius,
+                style: .continuous)
+                .fill(isFocused
+                      ? Color.white.opacity(0.18) : .clear)
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius:
+                            SettingsMetrics.cardRadius,
+                        style: .continuous)
+                        .stroke(isFocused
+                                ? Color(red: 233 / 255,
+                                        green: 196 / 255,
+                                        blue: 106 / 255)
+                                : Color.white.opacity(0.10),
+                                lineWidth: isFocused ? 3 : 1)))
+        .scaleEffect(isFocused ? 1.03 : 1.0)
+        .animation(.easeOut(duration: 0.18),
+                   value: isFocused)
+    }
+}
+
 struct SettingsSectionLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
@@ -4908,15 +5028,19 @@ struct SettingsSectionLabel: View {
         .background(
             RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
                              style: .continuous)
+                // Selected = bold text only; the fill is
+                // the cursor's alone (a selected fill was
+                // the stuck second indicator).
                 .fill(isFocused ? Color.white.opacity(0.18)
-                      : (isSelected ? Color.white.opacity(0.10)
-                         : Color.clear))
+                      : Color.clear))
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         style: .continuous)
                         .stroke(isFocused
-                                ? Color.white.opacity(0.85)
+                                ? Color(red: 233 / 255,
+                                        green: 196 / 255,
+                                        blue: 106 / 255)
                                 : Color.white.opacity(0.10),
                                 lineWidth: isFocused ? 3 : 1)))
         .shadow(color: isFocused ? Color.black.opacity(0.45) : .clear,
@@ -4958,7 +5082,9 @@ private struct SettingsGlassFocusButtonStyle: ButtonStyle {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(Color.white.opacity(0.85),
+                        .stroke(Color(red: 233 / 255,
+                                      green: 196 / 255,
+                                      blue: 106 / 255),
                                 lineWidth: ring && isFocused ? 3 : 0))
                 .shadow(color: isFocused
                         ? Color.black.opacity(0.45) : .clear,
@@ -5015,7 +5141,9 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.chipRadius,
                         style: .continuous)
-                        .stroke(Color.white.opacity(0.85),
+                        .stroke(Color(red: 233 / 255,
+                                      green: 196 / 255,
+                                      blue: 106 / 255),
                                 lineWidth: isFocused ? 3 : 0))
                 .shadow(color: isFocused
                         ? Color.black.opacity(0.45) : .clear,

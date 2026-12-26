@@ -78,6 +78,16 @@ enum WamdaAuthGate {
         }
     }
 
+    /// Logout confirmation "don't show again" (persisted).
+    private static let hideSignOutWarningKey =
+        "wamda.auth.hideSignOutWarning"
+    static var hideSignOutWarning: Bool {
+        get { UserDefaults.standard.bool(
+            forKey: hideSignOutWarningKey) }
+        set { UserDefaults.standard.set(
+            newValue, forKey: hideSignOutWarningKey) }
+    }
+
     static func signOut() {
         let defaults = UserDefaults.standard
         for key in [methodKey, labelKey, signedInAtKey,
@@ -153,9 +163,9 @@ struct SplashView: View {
                 Color.black
                 background(size: geo.size)
                     .opacity(backgroundOpacity)
-                Color.black.opacity(0.45 * pushIn)
+                Color.black.opacity(0.18 * pushIn)
                 RadialGradient(
-                    colors: [.clear, .black.opacity(0.75)],
+                    colors: [.clear, .black.opacity(0.45)],
                     center: .center,
                     startRadius: geo.size.width * 0.25,
                     endRadius: geo.size.width * 0.75)
@@ -164,6 +174,16 @@ struct SplashView: View {
                     loginCard
                         .transition(.opacity.combined(
                             with: .move(edge: .trailing)))
+                }
+                if phase == .background
+                    || phase == .faceFocus {
+                    skipButton
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .bottomTrailing)
+                        .padding(.trailing, 72)
+                        .padding(.bottom, 56)
+                        .transition(.opacity)
                 }
             }
             .frame(width: geo.size.width,
@@ -224,13 +244,21 @@ struct SplashView: View {
         .frame(width: size.width, height: size.height)
         .scaleEffect(scale)
         .offset(x: shiftX, y: shiftY)
-        .blur(radius: pushIn * 10)
+        // No blur: Rakan asked the background keep its
+        // full quality under focus/accounts; only the
+        // light darkening above separates the UI.
     }
 
     private func runTimeline() async {
-        withAnimation(film(0.7)) { backgroundOpacity = 1 }
+        // Focus starts directly on «تخطي» so one press
+        // skips; it moves to login/accounts on its own
+        // when that page opens.
+        focus = "skip"
+        // Smooth cinematic fade-in from black (it used
+        // to open abruptly, like a photo).
+        withAnimation(film(1.3)) { backgroundOpacity = 1 }
         try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 400 : 2000))
+            for: .milliseconds(reduceMotion ? 400 : 3400))
         guard phase == .background else { return }
         await playFaceFocus()
         guard phase == .faceFocus else { return }
@@ -244,11 +272,11 @@ struct SplashView: View {
 
     private func playFaceFocus() async {
         phase = .faceFocus
-        withAnimation(film(reduceMotion ? 0.3 : 1.4)) {
+        withAnimation(film(reduceMotion ? 0.3 : 1.9)) {
             pushIn = 1
         }
         try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 300 : 1450))
+            for: .milliseconds(reduceMotion ? 300 : 1950))
     }
 
     private func skipIntroMotion() {
@@ -275,13 +303,31 @@ struct SplashView: View {
         guard !finished else { return }
         finished = true
         phase = .exiting
-        withAnimation(film(0.45)) { exitOpacity = 0 }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(460))
-            firePlayer?.stop()
-            firePlayer = nil
-            onFinished()
+        // The Tommy background + fireplace audio STAY
+        // alive behind «من يشاهد؟» (moving while idle);
+        // RootView fades this layer out and removes it
+        // only after a profile is chosen. onDisappear
+        // stops the audio then.
+        onFinished()
+    }
+
+    /// Glass «تخطي» with skip icon, bottom-right,
+    /// borders like the «شاهد الآن» button (warm gold
+    /// to white gradient edge + soft glow).
+    private var skipButton: some View {
+        Button {
+            skipIntroMotion()
+        } label: {
+            SkipIntroLabel(
+                title: store.tr("تخطي", "Skip"),
+                font: WamdaTypography.font(
+                    store.settings, size: 27,
+                    weight: .semibold))
         }
+        .buttonStyle(.plain)
+        .focused($focus, equals: "skip")
+        .accessibilityLabel(store.tr("تخطي المقدمة",
+                                     "Skip intro"))
     }
 
     /// Fireplace recording only — light but audible.
@@ -295,7 +341,7 @@ struct SplashView: View {
         player.volume = 0
         player.prepareToPlay()
         player.play()
-        player.setVolume(0.32, fadeDuration: 1.2)
+        player.setVolume(0.22, fadeDuration: 1.6)
         firePlayer = player
     }
 
@@ -704,6 +750,82 @@ private struct IntroPrimaryLabel: View {
                 .timingCurve(0.22, 0.61, 0.21, 1.0,
                              duration: 0.32),
                 value: isFocused)
+    }
+}
+
+/// Tommy intro background alone (moving), reused
+/// behind «من يشاهد؟» when the splash itself is off,
+/// so profiles never sit over Home.
+struct IntroBackgroundView: View {
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                if let url = Bundle.main.url(
+                    forResource: "tv-background-candle-smoke",
+                    withExtension: "mp4") {
+                    IntroVideoView(url: url)
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                        .scaleEffect(1.05)
+                }
+                // Very light darkening only — no blur,
+                // background quality stays full.
+                Color.black.opacity(0.18)
+            }
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
+    }
+}
+
+/// Glass skip label: ultra-thin material, «شاهد الآن»
+/// style gradient border (gold → white), gold glow
+/// while focused.
+private struct SkipIntroLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let title: String
+    let font: Font
+    private static let gold = Color(
+        red: 233 / 255, green: 196 / 255, blue: 106 / 255)
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(font)
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .fixedSize()
+            Image(systemName: "forward.end.fill")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .padding(.horizontal, 30)
+        .padding(.vertical, 15)
+        .background(
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial.opacity(0.72)))
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            Self.gold.opacity(
+                                isFocused ? 1 : 0.75),
+                            Color.white.opacity(
+                                isFocused ? 0.95 : 0.55)],
+                        startPoint: .leading,
+                        endPoint: .trailing),
+                    lineWidth: isFocused ? 2.5 : 1.5))
+        .shadow(color: isFocused
+                ? Self.gold.opacity(0.40)
+                : .black.opacity(0.35),
+                radius: isFocused ? 20 : 12, y: 4)
+        .scaleEffect(isFocused ? 1.06 : 1)
+        .animation(.easeOut(duration: 0.22),
+                   value: isFocused)
     }
 }
 

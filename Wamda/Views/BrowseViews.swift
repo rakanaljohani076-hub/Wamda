@@ -989,6 +989,12 @@ struct SearchView: View {
     /// follows the UI language until the user toggles it.
     @State private var keyboardArabicOverride: Bool?
     @State private var showingNumbers = false
+    /// Voice search sheet (system dictation via the
+    /// Siri Remote mic — tvOS gives apps no direct
+    /// microphone access, so dictation is the real
+    /// in-app voice route).
+    @State private var showVoiceSearch = false
+    @State private var voiceQuery = ""
     /// Result filters: type (all/movies/series) + genre.
     /// Client-side over the live results, so they apply
     /// instantly per letter and work whatever extras each
@@ -1238,7 +1244,8 @@ struct SearchView: View {
     /// script/numbers never drops focus off the pressed key.
     private var utilityKeyIDs: [String] {
         ["key-lang", "key-numbers", "key-space",
-         "key-delete", "key-clear", "key-results"]
+         "key-delete", "key-clear", "key-results",
+         "key-voice"]
     }
 
     private var currentKeyIDs: Set<String> {
@@ -1371,6 +1378,7 @@ struct SearchView: View {
     private func keyboardPanel(width: CGFloat) -> some View {
         VStack(spacing: 16) {
             queryField
+            voiceSearchButton
             // LTR geometry inside the panel: key order and
             // left/right focus movement match what is drawn,
             // in both UI languages.
@@ -1405,6 +1413,71 @@ struct SearchView: View {
         .frame(maxHeight: .infinity)
         .frostedGlass(cornerRadius: 32)
         .focusSection()
+    }
+
+    /// «بحث صوتي» — opens a dictation field; speak with
+    /// the Siri Remote mic and the recognised text
+    /// becomes the search query live.
+    private var voiceSearchButton: some View {
+        Button {
+            voiceQuery = query
+            showVoiceSearch = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 27, weight: .semibold))
+                Text(store.tr("بحث صوتي", "Voice Search"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28,
+                        weight: .bold))
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 20))
+        .focused($focusedKeyID, equals: "key-voice")
+        .frame(height: 68)
+        .sheet(isPresented: $showVoiceSearch) {
+            VStack(spacing: 36) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 72, weight: .semibold))
+                    .foregroundColor(Color(
+                        red: 233 / 255, green: 196 / 255,
+                        blue: 106 / 255))
+                Text(store.tr(
+                    "اضغط على الحقل وتكلّم بزر المايك في الريموت",
+                    "Select the field and speak with the remote mic button"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30,
+                        weight: .semibold))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                TextField(store.tr("ابحث عن فيلم أو مسلسل…",
+                                   "Search movies & shows…"),
+                          text: $voiceQuery)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 34,
+                        weight: .semibold))
+                    .frame(maxWidth: 900)
+                HStack(spacing: 24) {
+                    Button(store.tr("بحث", "Search")) {
+                        query = voiceQuery
+                        showVoiceSearch = false
+                    }
+                    Button(store.tr("إلغاء", "Cancel"),
+                           role: .cancel) {
+                        showVoiceSearch = false
+                    }
+                }
+            }
+            .padding(80)
+            .frame(maxWidth: .infinity,
+                   maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
+            .onChange(of: voiceQuery) { _, newValue in
+                // Live: dictated text searches as it lands.
+                query = newValue
+            }
+        }
     }
 
     /// Read-only query display (NOT a TextField: selecting one
@@ -1989,8 +2062,21 @@ private struct SearchGlassKeyStyle: ButtonStyle {
                             showsShadow: false)
                     }
                 }
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: cornerRadius,
+                        style: .continuous)
+                        .stroke(isFocused
+                                ? Color(red: 233 / 255,
+                                        green: 196 / 255,
+                                        blue: 106 / 255)
+                                : Color.clear,
+                                lineWidth: 3))
                 .shadow(color: isFocused
-                        ? .white.opacity(0.30) : .clear,
+                        ? Color(red: 233 / 255,
+                                green: 196 / 255,
+                                blue: 106 / 255)
+                            .opacity(0.35) : .clear,
                         radius: 16, y: 4)
                 .focusEffectDisabled()
                 .scaleEffect(configuration.isPressed

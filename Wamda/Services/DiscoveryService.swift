@@ -498,8 +498,18 @@ enum DiscoveryService {
                     let detail = await client.trailerMeta(
                         addon: candidate.addon,
                         type: preview.type, id: candidate.id)
-                    return (index, detail?.trailerStreams?
-                        .first { Self.isDirectTrailer($0) })
+                    // Highest available quality wins
+                    // (Rakan: preview at the title's
+                    // quality, never a poor copy): rank
+                    // direct trailers by the resolution
+                    // hinted in their title/name.
+                    let direct = (detail?.trailerStreams ?? [])
+                        .filter { Self.isDirectTrailer($0) }
+                    let best = direct.max {
+                        Self.trailerQualityRank($0)
+                            < Self.trailerQualityRank($1)
+                    }
+                    return (index, best)
                 }
             }
             var collected: [(Int, AddonStream?)] = []
@@ -534,6 +544,24 @@ enum DiscoveryService {
         }
         trailerCache[key] = (found, Date())
         return found
+    }
+
+    /// Resolution rank from a trailer's title/name
+    /// (2160p/4K > 1080p > 720p > 480p > unknown).
+    private static func trailerQualityRank(
+        _ stream: AddonStream) -> Int {
+        let text = ((stream.title ?? "") + " "
+            + (stream.name ?? "")).lowercased()
+        if text.contains("2160") || text.contains("4k") {
+            return 5
+        }
+        if text.contains("1440") { return 4 }
+        if text.contains("1080") { return 3 }
+        if text.contains("720") { return 2 }
+        if text.contains("480") || text.contains("360") {
+            return 1
+        }
+        return 0
     }
 
     // MARK: TMDB plumbing (user token, Keychain only)

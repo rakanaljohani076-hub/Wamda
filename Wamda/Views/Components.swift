@@ -546,12 +546,17 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
                         cornerRadius: store.palette.cardCornerRadius,
                         style: .continuous)
                         .stroke(
+                            // Dexter-poster edges: warm
+                            // white → gold, cursor only.
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(
                                         isFocused ? 0.95 : 0),
-                                    Color.white.opacity(
-                                        isFocused ? 0.45 : 0)],
+                                    Color(red: 233 / 255,
+                                          green: 196 / 255,
+                                          blue: 106 / 255)
+                                        .opacity(
+                                            isFocused ? 0.90 : 0)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing),
                             lineWidth: isFocused ? 3 : 0)
@@ -562,7 +567,10 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
                                 store.settings))
                 }
                 .shadow(color: isFocused
-                        ? Color.white.opacity(0.35) : .clear,
+                        ? Color(red: 233 / 255,
+                                green: 196 / 255,
+                                blue: 106 / 255)
+                            .opacity(0.35) : .clear,
                         radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? 1.06 : 1))
@@ -1678,15 +1686,21 @@ struct ClockCapsuleView: View {
                 .frame(minHeight: WamdaMetrics.chipMinHeight)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial))
+                        .fill(.ultraThinMaterial.opacity(0.72)))
                 .overlay(
                     Capsule(style: .continuous)
                         .stroke(
+                            // «شاهد الآن» border: warm
+                            // gold → white gradient.
                             LinearGradient(
-                                colors: [Color.white.opacity(0.55),
-                                         Color.white.opacity(0.18)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
+                                colors: [
+                                    Color(red: 233 / 255,
+                                          green: 196 / 255,
+                                          blue: 106 / 255)
+                                        .opacity(0.85),
+                                    Color.white.opacity(0.75)],
+                                startPoint: .leading,
+                                endPoint: .trailing),
                             lineWidth: 1.5))
                 .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
         }
