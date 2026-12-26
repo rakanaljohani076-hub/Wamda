@@ -130,6 +130,10 @@ struct DetailView: View {
     @State private var playInFlight = false
     @State private var actionNote: String?
     @State private var selectedSeason: Int?
+    /// Season posters (بوستر كل موسم): season -> URL from
+    /// TMDB/TVmaze via DiscoveryService; empty = main
+    /// poster/backdrop everywhere (fallback).
+    @State private var seasonPosters: [Int: String] = [:]
     // Discovery extras (cast / similar / Arabic subtitles)
     @State private var castMembers: [PersonCredit] = []
     @State private var castLoaded = false
@@ -742,21 +746,60 @@ struct DetailView: View {
         }
     }
 
-    /// Default episode: the one in progress, else the first
-    /// unwatched, else the first — in broadcast order, across
-    /// seasons (opening a show mid-season-2 used to default
-    /// to S1E1 and load its streams/subtitles).
+    /// Default episode / season on entry (Rakan,
+    /// 2026-12-26): an unwatched show opens on season 1;
+    /// a show being watched opens on the season reached.
+    /// The old logic took the FIRST in-progress / first
+    /// unwatched episode in list order, so any order or
+    /// watched-state slip (add-on list order, a stray
+    /// watched mark in season 1) landed unwatched shows
+    /// on season 2. Now the pool is explicitly sorted by
+    /// (season, episode) and the default is derived from
+    /// the FURTHEST point reached: the latest in-progress
+    /// episode, or the next unwatched after the latest
+    /// watched one; with no progress at all it is simply
+    /// the first regular episode (S1E1). Specials
+    /// (season 0) only when nothing regular exists.
     private var defaultVideo: MetaVideo? {
-        let regular = videos.filter { ($0.season ?? 1) >= 1 }
-        let pool = regular.isEmpty ? videos : regular
-        if let inProgress = pool.first(where: {
-            let progress = episodeProgress($0)
-            return progress > 0 && progress < 0.95
-                && !isEpisodeWatched($0)
-        }) {
-            return inProgress
+        func broadcastOrder(_ list: [MetaVideo])
+            -> [MetaVideo] {
+            list.sorted { a, b in
+                let seasonA = a.season ?? 1
+                let seasonB = b.season ?? 1
+                if seasonA != seasonB {
+                    return seasonA < seasonB
+                }
+                return (a.episodeNumber ?? Int.max)
+                    < (b.episodeNumber ?? Int.max)
+            }
         }
-        return pool.first { !isEpisodeWatched($0) } ?? pool.first
+        let regular = broadcastOrder(
+            videos.filter { ($0.season ?? 1) >= 1 })
+        let pool = regular.isEmpty
+            ? broadcastOrder(videos) : regular
+        guard !pool.isEmpty else { return nil }
+        var reachedIndex: Int?
+        for (index, video) in pool.enumerated() {
+            let progress = episodeProgress(video)
+            if progress > 0, progress < 0.95,
+               !isEpisodeWatched(video) {
+                reachedIndex = index
+            }
+        }
+        if let lastWatched = pool.lastIndex(where: {
+            isEpisodeWatched($0)
+        }) {
+            let nextUp = pool.indices.first {
+                $0 > lastWatched
+                    && !isEpisodeWatched(pool[$0])
+            } ?? lastWatched
+            reachedIndex = max(reachedIndex ?? nextUp,
+                               nextUp)
+        }
+        if let reachedIndex {
+            return pool[reachedIndex]
+        }
+        return pool.first
     }
 
     private func refreshDefaultEpisode() {
@@ -1114,6 +1157,15 @@ struct DetailView: View {
                 restoreSubtitleChoice()
             }
         }
+        .onChange(of: preview.id) { _, _ in
+            // View state reused for another title must not
+            // carry the previous show's season/episode
+            // selection into this one.
+            selectedSeason = nil
+            selectedVideoID = nil
+            seasonPosters = [:]
+            refreshDefaultEpisode()
+        }
         .onChange(of: focusedAction) { _, action in
             // One focus owner at a time: returning to the action
             // row clears any stale stream-list/episode target.
@@ -1212,6 +1264,24 @@ struct DetailView: View {
             }
         }
         .task(id: detailRetryToken) { await loadDetail() }
+        // Season posters for the poster/banner switch;
+        // keyed on the IMDb id too so a detail answer that
+        // supplies it re-runs the lookup once.
+        .task(id: "seasonPosters|\(preview.id)|\(detail?.resolvedIMDbID ?? preview.resolvedIMDbID ?? "")") {
+            guard isEpisodicTitle else { return }
+            let fetched = await DiscoveryService
+                .seasonPosters(
+                    metaID: preview.id, type: preview.type,
+                    imdbID: detail?.resolvedIMDbID
+                        ?? preview.resolvedIMDbID)
+            guard !Task.isCancelled else { return }
+            seasonPosters = fetched
+            // Prefetch every season poster so switching
+            // seasons crossfades instantly, no pop-in.
+            ArtworkImageCache.shared.prefetch(
+                urlStrings: Array(fetched.values),
+                maxPixelSize: 1600)
+        }
         // Keyed on the request ID, not the local video ID: a
         // series issues no request at all until an episode is
         // known (nil), and switching episode cancels/restarts.
@@ -1408,6 +1478,16 @@ struct DetailView: View {
     /// scrimmed into the theme background so text stays readable.
     /// Hit-testing off: artwork/gradient/preview must never sit in
     /// the focus path or swallow remote presses.
+    /// Poster of the currently selected season, when the
+    /// source provided one and it differs from the main
+    /// poster; nil keeps the main poster/backdrop.
+    private var activeSeasonPosterURL: String? {
+        guard isSeries,
+              let url = seasonPosters[activeSeason],
+              url != meta.poster else { return nil }
+        return url
+    }
+
     private var detailBackdrop: some View {
         ZStack {
             Color.black
@@ -1422,6 +1502,24 @@ struct DetailView: View {
                         maxPixelSize: 3840,
                         contentMode: .fit)
                 .ignoresSafeArea()
+            // Season banner: the selected season's poster
+            // extended full-screen (TMDB/TVmaze have no
+            // wide season backdrop) under the same scrims,
+            // crossfading over the main backdrop. Top
+            // alignment keeps faces/title in frame.
+            if let seasonPoster = activeSeasonPosterURL {
+                PosterImage(urlString: seasonPoster,
+                            title: meta.name,
+                            kind: .backdrop,
+                            qualityOverride: .uhd4k,
+                            maxPixelSize: 1920,
+                            showsPlaceholder: false,
+                            contentMode: .fill,
+                            imageAlignment: .top)
+                    .ignoresSafeArea()
+                    .id(seasonPoster)
+                    .transition(.opacity)
+            }
             if trailerPreviewActive,
                let trailer = effectiveDirectTrailer,
                let url = trailer.url.flatMap(URL.init(string:)) {
@@ -1447,6 +1545,8 @@ struct DetailView: View {
                 endPoint: UnitPoint(x: 0.42, y: 0.5))
                 .ignoresSafeArea()
         }
+        .animation(.easeInOut(duration: 0.7),
+                   value: activeSeasonPosterURL)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -1481,10 +1581,26 @@ struct DetailView: View {
             // Poster: whole and uncropped, quality follows the
             // poster-quality setting again (the forced detail
             // max-quality + .fill crop was the regression).
-            PosterImage(urlString: meta.poster, title: meta.name,
-                        fallbackURLString: meta.background,
-                        maxPixelSize: posterWidth * 2,
-                        contentMode: .fit)
+            ZStack {
+                PosterImage(urlString: meta.poster,
+                            title: meta.name,
+                            fallbackURLString: meta.background,
+                            maxPixelSize: posterWidth * 2,
+                            contentMode: .fit)
+                // Selected season's poster crossfades over
+                // the main poster (بوستر كل موسم).
+                if let seasonPoster = activeSeasonPosterURL {
+                    PosterImage(urlString: seasonPoster,
+                                title: meta.name,
+                                maxPixelSize: posterWidth * 2,
+                                showsPlaceholder: false,
+                                contentMode: .fit)
+                        .id(seasonPoster)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.7),
+                       value: activeSeasonPosterURL)
                 .frame(width: posterWidth,
                        height: posterWidth * 1.5)
                 .clipShape(RoundedRectangle(cornerRadius: 24,

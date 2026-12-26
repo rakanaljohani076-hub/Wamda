@@ -727,6 +727,190 @@ enum DiscoveryService {
                 as? [String: Any] else { return nil }
         return json
     }
+
+    // MARK: Season posters (بوستر كل موسم)
+    //
+    // Rakan, 2026-12-26: the detail poster AND banner switch
+    // to the selected season's poster, and أكمل المشاهدة
+    // shows the poster of the season reached. Sources, in
+    // order: TMDB /tv/{id} seasons[].poster_path when the
+    // user saved a TMDB token (existing Keychain plumbing),
+    // else TVmaze (keyless public API, IMDb lookup) whose
+    // season objects carry a poster image. Titles with no
+    // TMDB/IMDb mapping (add-on-only ids) simply get [:] and
+    // every caller falls back to the show's main artwork.
+    // Results persist in UserDefaults (30 days; 1 day for a
+    // miss) so existing continue-watching entries and
+    // offline launches keep their season posters.
+
+    private struct SeasonPosterEntry: Codable {
+        var posters: [String: String]  // season -> URL
+        var fetchedAt: Double          // epoch seconds
+    }
+
+    private static let seasonPosterLock = NSLock()
+    nonisolated(unsafe) private static var seasonPosterCache:
+        [String: SeasonPosterEntry]?
+
+    private static func seasonPosterKey(
+        metaID: String, type: String, imdbID: String?
+    ) -> String {
+        "\(type.lowercased())|\(metaID)|\(imdbID ?? "")"
+    }
+
+    private static func seasonPosterEntries()
+        -> [String: SeasonPosterEntry] {
+        seasonPosterLock.withLock {
+            if let seasonPosterCache { return seasonPosterCache }
+            var loaded: [String: SeasonPosterEntry] = [:]
+            if let data = UserDefaults.standard.data(
+                forKey: "wamda.seasonPosters.v1"),
+               let decoded = try? JSONDecoder().decode(
+                [String: SeasonPosterEntry].self, from: data) {
+                loaded = decoded
+            }
+            seasonPosterCache = loaded
+            return loaded
+        }
+    }
+
+    /// Synchronous cached season posters (may be empty):
+    /// Home renders these immediately, then refreshes async.
+    static func cachedSeasonPosters(
+        metaID: String, type: String, imdbID: String?
+    ) -> [Int: String] {
+        let key = seasonPosterKey(
+            metaID: metaID, type: type, imdbID: imdbID)
+        guard let entry = seasonPosterEntries()[key]
+        else { return [:] }
+        var result: [Int: String] = [:]
+        for (season, url) in entry.posters {
+            if let number = Int(season) {
+                result[number] = url
+            }
+        }
+        return result
+    }
+
+    /// Season number -> poster URL for a series. Never
+    /// throws; [:] means "use the main poster/backdrop".
+    static func seasonPosters(
+        metaID: String, type: String, imdbID: String?
+    ) async -> [Int: String] {
+        guard AddonResource.canonicalType(type) == "series"
+        else { return [:] }
+        let key = seasonPosterKey(
+            metaID: metaID, type: type, imdbID: imdbID)
+        if let entry = seasonPosterEntries()[key] {
+            let age = Date().timeIntervalSince1970
+                - entry.fetchedAt
+            let ttl: Double = entry.posters.isEmpty
+                ? 86_400 : 30 * 86_400
+            if age < ttl {
+                return cachedSeasonPosters(
+                    metaID: metaID, type: type, imdbID: imdbID)
+            }
+        }
+        var posters: [Int: String] = [:]
+        if let token = tmdbToken() {
+            // resolveTMDBID understands tmdb:… and tt… ids;
+            // an add-on id with a separate imdb_id maps via
+            // the IMDb form.
+            let lookupID = metaID.hasPrefix("tmdb:")
+                || normalizedIMDbID(metaID) != nil
+                ? metaID : (imdbID ?? metaID)
+            if let tmdbID = await resolveTMDBID(
+                metaID: lookupID, type: "series",
+                token: token),
+               let json = await tmdbGET(
+                path: "/tv/\(tmdbID)", token: token),
+               let seasons = json["seasons"]
+                as? [[String: Any]] {
+                for season in seasons {
+                    guard let number = (season["season_number"]
+                            as? NSNumber)?.intValue,
+                          (0...100).contains(number),
+                          let url = imageURL(
+                            season["poster_path"] as? String,
+                            size: "w780")
+                    else { continue }
+                    posters[number] = url
+                }
+            }
+        }
+        if posters.isEmpty,
+           let imdb = normalizedIMDbID(imdbID)
+            ?? normalizedIMDbID(metaID) {
+            posters = await tvmazeSeasonPosters(imdbID: imdb)
+        }
+        let entry = SeasonPosterEntry(
+            posters: Dictionary(uniqueKeysWithValues:
+                posters.map { (String($0.key), $0.value) }),
+            fetchedAt: Date().timeIntervalSince1970)
+        seasonPosterLock.withLock {
+            var entries = seasonPosterCache ?? [:]
+            if entries.count > 400 { entries.removeAll() }
+            entries[key] = entry
+            seasonPosterCache = entries
+            if let data = try? JSONEncoder().encode(entries) {
+                UserDefaults.standard.set(
+                    data, forKey: "wamda.seasonPosters.v1")
+            }
+        }
+        return posters
+    }
+
+    /// TVmaze fallback (no key): IMDb lookup, then the
+    /// show's seasons with their poster images. Only
+    /// https artwork on TVmaze's own CDN is accepted —
+    /// the payload is untrusted input like any add-on's.
+    private static func tvmazeSeasonPosters(
+        imdbID: String
+    ) async -> [Int: String] {
+        func getJSON(_ urlString: String) async -> Any? {
+            guard let url = URL(string: urlString)
+            else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            guard let (data, response) = try? await
+                    BoundedHTTP.data(
+                        for: request, limit: 2_000_000),
+                  (response as? HTTPURLResponse)?
+                    .statusCode == 200
+            else { return nil }
+            return try? JSONSerialization.jsonObject(
+                with: data)
+        }
+        guard let show = await getJSON(
+                "https://api.tvmaze.com/lookup/shows"
+                + "?imdb=\(imdbID)") as? [String: Any],
+              let showID = (show["id"] as? NSNumber)?
+                .intValue,
+              (1...999_999_999).contains(showID),
+              let seasons = await getJSON(
+                "https://api.tvmaze.com/shows/\(showID)"
+                + "/seasons") as? [[String: Any]]
+        else { return [:] }
+        var posters: [Int: String] = [:]
+        for season in seasons {
+            guard let number = (season["number"]
+                    as? NSNumber)?.intValue,
+                  (0...100).contains(number),
+                  let image = season["image"]
+                    as? [String: Any],
+                  let urlString = (image["original"]
+                    as? String) ?? (image["medium"]
+                    as? String),
+                  let url = URL(string: urlString),
+                  url.scheme == "https",
+                  let host = url.host?.lowercased(),
+                  host == "static.tvmaze.com"
+                    || host.hasSuffix(".tvmaze.com")
+            else { continue }
+            posters[number] = urlString
+        }
+        return posters
+    }
 }
 
 

@@ -283,6 +283,13 @@ struct HomeView: View {
     struct ContinueDetail: Hashable {
         var episodeLabel: String?
         var remainingLabel: String?
+        /// Poster of the season reached (بوستر كل موسم):
+        /// card artwork when known, else backdrop/poster.
+        var seasonPosterURL: String? = nil
+        /// Season reached + IMDb id, kept so the async
+        /// season-poster refresh can fill the URL in.
+        var season: Int? = nil
+        var imdbID: String? = nil
     }
 
     private var continueDetails: [String: ContinueDetail] {
@@ -373,13 +380,32 @@ struct HomeView: View {
             progress[key] = value
             let runtimeMinutes = libraryItem?.runtimeMinutes
                 ?? Self.runtimeMinutes(from: rich?.runtime)
+            // Season reached comes from the in-progress
+            // episode id (tt…:S:E / tmdb:…:S:E); existing
+            // entries carry it in videoID / progress keys,
+            // so no migration is needed. Cached season
+            // poster renders immediately; the async
+            // refresh below fills uncached ones.
+            let season = episodeSourceID.flatMap {
+                Self.seasonNumber(fromVideoID: $0)
+            }
+            let imdbID = rich?.resolvedIMDbID
+                ?? libraryItem?.imdbID
+                ?? normalizedIMDbID(id)
             details[key] = ContinueDetail(
                 episodeLabel: episodeSourceID.flatMap {
                     Self.episodeLabel(fromVideoID: $0)
                 },
                 remainingLabel: remainingLabel(
                     progress: value,
-                    runtimeMinutes: runtimeMinutes))
+                    runtimeMinutes: runtimeMinutes),
+                seasonPosterURL: season.flatMap {
+                    DiscoveryService.cachedSeasonPosters(
+                        metaID: id, type: type,
+                        imdbID: imdbID)[$0]
+                },
+                season: season,
+                imdbID: imdbID)
         }
         // Wamda + Trakt/Infuse progress, newest first.
         for item in profile.continueItems
@@ -449,12 +475,62 @@ struct HomeView: View {
         cachedContinueDetails = details.filter {
             keptKeys.contains($0.key)
         }
+        refreshContinueSeasonPosters()
+    }
+
+    /// Fill in season posters for continue cards that
+    /// have a known season but no cached poster yet
+    /// (first launch / new season reached). Fire-and-
+    /// forget per title; results land in the persisted
+    /// DiscoveryService cache and in the card detail.
+    private func refreshContinueSeasonPosters() {
+        guard let row = cachedContinueRow else { return }
+        for item in row.items {
+            let key = item.typeScopedID
+            guard let detail = cachedContinueDetails[key],
+                  detail.seasonPosterURL == nil,
+                  let season = detail.season
+            else { continue }
+            let metaID = item.id
+            let type = item.type
+            let imdbID = detail.imdbID
+            Task { @MainActor in
+                let posters = await DiscoveryService
+                    .seasonPosters(metaID: metaID,
+                                   type: type,
+                                   imdbID: imdbID)
+                guard let url = posters[season],
+                      var current =
+                        cachedContinueDetails[key],
+                      current.season == season,
+                      current.seasonPosterURL == nil
+                else { return }
+                current.seasonPosterURL = url
+                cachedContinueDetails[key] = current
+            }
+        }
     }
 
     /// "S1 E1" from an episode video id: `tt…:1:2`,
     /// `tmdb:1399:1:2` and kin. A bare movie id (or a
     /// single trailing absolute episode number) yields
     /// nil — no badge is invented.
+    /// Season number from an episode video id, same
+    /// shapes episodeLabel accepts; nil when unknown.
+    private static func seasonNumber(
+        fromVideoID videoID: String) -> Int? {
+        let parts = videoID.split(
+            separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 3,
+              let season = Int(parts[parts.count - 2]),
+              Int(parts[parts.count - 1]) != nil,
+              (0...99).contains(season),
+              parts.count >= 4
+                || parts[0].lowercased().hasPrefix("tt")
+        else { return nil }
+        return season
+    }
+
     private static func episodeLabel(
         fromVideoID videoID: String) -> String? {
         let parts = videoID.split(
@@ -4714,6 +4790,20 @@ private struct ContinueWideCard: View {
                 fallbackURLString: meta.poster,
                 maxPixelSize: 1100)
                 .frame(width: width, height: height)
+            // Season reached poster (بوستر كل موسم)
+            // crossfades over the backdrop when known.
+            if let seasonPoster = detail?.seasonPosterURL {
+                PosterImage(
+                    urlString: seasonPoster,
+                    title: meta.name, kind: .backdrop,
+                    maxPixelSize: 1100,
+                    showsPlaceholder: false,
+                    contentMode: .fill,
+                    imageAlignment: .top)
+                    .frame(width: width, height: height)
+                    .id(seasonPoster)
+                    .transition(.opacity)
+            }
             LinearGradient(
                 colors: [.clear,
                          Color.black.opacity(0.55),
@@ -4798,6 +4888,8 @@ private struct ContinueWideCard: View {
                     radius: 4, y: 1)
             .allowsHitTesting(false)
         }
+        .animation(.easeInOut(duration: 0.7),
+                   value: detail?.seasonPosterURL)
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(
             cornerRadius: 20, style: .continuous))

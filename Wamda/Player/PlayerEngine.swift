@@ -1923,14 +1923,32 @@ struct PlayerView: View {
                     book.lastMenuActivityAt = Date()
                     return
                 }
-                if type == .select, !controlsVisible,
-                   let segment = activeSkipSegment {
-                    // First press must skip (item 8): with the
-                    // chrome hidden there is no other control
-                    // the viewer could mean, so act directly
-                    // instead of trusting pill focus to have
-                    // landed. If the pill button also fires for
-                    // this press, applySkip de-duplicates it.
+                if type == .select,
+                   let segment = activeSkipSegment,
+                   !showTools, !showSubtitlePanel,
+                   !controlsVisible || skipButtonFocused
+                    || book.pendingSkipFocusKind
+                        == segment.kind {
+                    // First press must skip (item 8; Rakan
+                    // 2026-12-26: sometimes two presses were
+                    // needed and the first restarted the
+                    // intro/recap). Root cause: the pill's
+                    // focus steal is delayed (180 ms) and the
+                    // remux/native chrome can claim focus
+                    // after it, so Select landed on the
+                    // transport (previous-episode / back-10)
+                    // instead of تخطي, restarting the segment;
+                    // only the second press, with pill focus
+                    // finally landed, skipped. So when the
+                    // pill is the intended focus owner (chrome
+                    // hidden, pill focused, or its focus steal
+                    // pending), act on press-begin directly
+                    // instead of trusting focus to have
+                    // landed. A viewer who deliberately moved
+                    // focus to another control (pill not
+                    // focused, nothing pending, chrome up)
+                    // keeps that control's press. If the pill
+                    // button also fires, applySkip dedupes.
                     applySkip(segment, automatic: false,
                               forceNextEpisode:
                                 segment.kind == .outro)
@@ -2604,12 +2622,22 @@ struct PlayerView: View {
     /// and the remux focus landing (time bar) settle first,
     /// so the pill wins the final focus assignment.
     private func focusSkipButtonSoon() {
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(180))
-            guard activeSkipSegment != nil, !showTools,
-                  !menuOpen, !showSubtitlePanel, !isExiting
-            else { return }
-            skipButtonFocused = true
+        // Two attempts: the remux surface can claim focus
+        // (time bar) after the first assignment, which left
+        // the pill unfocused and the first Select restarting
+        // the segment via the transport. The press observer
+        // above is the guarantee; this keeps the visible
+        // highlight on the pill too.
+        for delay in [180, 520] {
+            Task { @MainActor in
+                try? await Task.sleep(
+                    for: .milliseconds(delay))
+                guard activeSkipSegment != nil, !showTools,
+                      !menuOpen, !showSubtitlePanel,
+                      !isExiting
+                else { return }
+                skipButtonFocused = true
+            }
         }
     }
 
