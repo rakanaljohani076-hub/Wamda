@@ -1,0 +1,91 @@
+name: Build unsigned tvOS IPA
+
+# Same unsigned build as codemagic.yaml (Signulous signs
+# the result). Manual runs, plus pushes to the intro/login
+# feature branch so its IPA can be delivered for testing.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/intro-login
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Xcode version
+        run: |
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | head -n 1 | sed -E 's/Xcode ([0-9]+).*/\1/')"
+          if [ "$MAJOR" -lt 27 ]; then
+            echo "Xcode 27+ required for AetherEngine, found major version $MAJOR" >&2
+            exit 1
+          fi
+
+      - name: Resolve Swift packages
+        run: xcodebuild -resolvePackageDependencies -project Wamda.xcodeproj -scheme Wamda
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project Wamda.xcodeproj \
+            -scheme Wamda \
+            -configuration Release \
+            -sdk appletvos \
+            -destination 'generic/platform=tvOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build SYMROOT="$PWD/build"
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="$(find build -name 'Wamda.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Wamda.app not found under build/" >&2
+            exit 1
+          fi
+          APPEX="$APP_PATH/PlugIns/WamdaTopShelf.appex"
+          if [ ! -d "$APPEX" ]; then
+            echo "WamdaTopShelf.appex missing from Wamda.app/PlugIns" >&2
+            ls -lhR "$APP_PATH/PlugIns" || true
+            exit 1
+          fi
+          # Intro assets must be embedded by the build script.
+          for f in tv-background-candle-smoke.mp4 fireplace-crackle-real.mp3; do
+            if [ ! -s "$APP_PATH/$f" ]; then
+              echo "Intro asset $f missing from Wamda.app" >&2
+              exit 1
+            fi
+          done
+          VERSION="$(grep -m1 -E '^[[:space:]]*MARKETING_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          BUILD="$(grep -m1 -E '^[[:space:]]*CURRENT_PROJECT_VERSION = ' Wamda.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/')"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr "Wamda-${VERSION}-${BUILD}.ipa" Payload
+          ls -lh "Wamda-${VERSION}-${BUILD}.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wamda-unsigned-ipa
+          path: Wamda-*.ipa
+          if-no-files-found: error
+
+      - name: Upload IPA to temporary link
+        run: |
+          IPA="$(ls Wamda-*.ipa | head -n 1)"
+          URL=""
+          for HOST in litterbox tmpfiles fileio; do
+            case "$HOST" in
+              litterbox) URL="$(curl -s --max-time 120 -F "reqtype=fileupload" -F "time=1h" -F "fileToUpload=@$IPA" https://litterbox.catbox.moe/resources/internals/api.php || true)" ;;
+              tmpfiles) URL="$(curl -s --max-time 120 -F "file=@$IPA" https://tmpfiles.org/api/v1/upload | sed -E 's/.*"url":"([^"]+)".*/\1/' | sed 's#tmpfiles.org/#tmpfiles.org/dl/#' || true)" ;;
+              fileio) URL="$(curl -s --max-time 120 -F "file=@$IPA" https://file.io | sed -E 's/.*"link":"([^"]+)".*/\1/' || true)" ;;
+            esac
+            case "$URL" in http*) break ;; *) URL="" ;; esac
+          done
+          echo "IPA_DOWNLOAD_URL=$URL"
