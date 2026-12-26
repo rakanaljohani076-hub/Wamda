@@ -305,13 +305,23 @@ struct SplashView: View {
         }
         // Accounts/login start sliding in at 2.8 s and
         // settle by 4.0 s, inside the 4.5 s total.
+        // The background push-in starts 0.25 s EARLIER
+        // (same curve/duration/end state, skip button
+        // still up) so its heaviest frames no longer
+        // coincide with the accounts' first slide
+        // frames — that coincidence read as a slight
+        // lag on entrance (filmed 2026-12-26).
         try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 400 : 2800))
+            for: .milliseconds(reduceMotion ? 400 : 2550))
         guard phase == .background else { return }
-        phase = .faceFocus
         withAnimation(film(reduceMotion ? 0.3 : 1.2)) {
             pushIn = 1
         }
+        if !reduceMotion {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard phase == .background else { return }
+        }
+        phase = .faceFocus
         if WamdaAuthGate.isSignedIn {
             // Picker slides in over this same moving
             // background (RootView), focus after settle.

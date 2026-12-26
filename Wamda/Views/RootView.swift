@@ -262,10 +262,415 @@ final class IdleTracker {
     }
 }
 
+// MARK: - Continuous hold-to-scroll (build 42)
+//
+// Holding a clickpad direction keeps moving focus (and so
+// keeps scrolling poster rows/grids/pages) until release,
+// instead of one step per press. tvOS has no public
+// "repeat this move" API and no way to synthesise a press,
+// so this observes the press at window level — the same
+// non-consuming recognizer pattern the player already uses
+// (RemotePressGestureRecognizer) — and, once the press has
+// clearly become a hold (0.45 s, past the system's own
+// single step), steps focus geometrically: nearest
+// focusable leaf view in the held direction, handed to
+// UIFocusSystem.requestFocusUpdate. SwiftUI's @FocusState
+// follows the engine, and ScrollViews scroll the newly
+// focused item into view, which is what reads as
+// continuous scrolling.
+//
+// Conservative by design, so normal navigation can never
+// be trapped or fought:
+// - The recognizer never cancels or delays the real press;
+//   the first step is always the system's own.
+// - Repeating stops on release/cancel, on any other press
+//   (select/menu/play-pause), when disabled (splash,
+//   playback, PIN, screensaver), after 20 s (missed
+//   release watchdog), or after two steps that fail to
+//   move focus (edge of a row/page — no wrap, no trap).
+// - No repeating inside the player or text fields, and
+//   no horizontal repeating from a full-width banner
+//   (left/right there switch titles via onMoveCommand;
+//   holding must not focus-jump out of it). Vertical
+//   holds from the banner still step into the rows.
+// - If the focused item is a full-screen hosting view
+//   (no geometric item to step from), repeating is a
+//   no-op rather than a random jump.
+// Limitation: clickpad directional PRESS-and-hold only;
+// a touch swipe-and-hold is a pan, not a press, and keeps
+// the system's one-step behaviour.
+
+/// Window-level press observer for hold-to-scroll. Stays
+/// in `.possible` while an arrow is held so the matching
+/// `pressesEnded`/`pressesCancelled` still reaches it,
+/// then fails itself (terminal state) on release.
+private final class HoldDirectionGestureRecognizer:
+    UIGestureRecognizer {
+    var onBegan: ((UIPress.PressType) -> Void)?
+    var onEnded: ((UIPress.PressType) -> Void)?
+    /// Presses currently down, so releasing one of two
+    /// simultaneous directions does not fail the recognizer
+    /// (and lose the second release) early.
+    private var activePressCount = 0
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        allowedPressTypes = [
+            UIPress.PressType.upArrow,
+            .downArrow, .leftArrow, .rightArrow,
+            .select, .menu, .playPause
+        ].map { NSNumber(value: $0.rawValue) }
+    }
+
+    override func pressesBegan(
+        _ presses: Set<UIPress>, with event: UIPressesEvent?
+    ) {
+        activePressCount += presses.count
+        for press in presses { onBegan?(press.type) }
+    }
+
+    override func pressesEnded(
+        _ presses: Set<UIPress>, with event: UIPressesEvent?
+    ) {
+        for press in presses { onEnded?(press.type) }
+        activePressCount -= presses.count
+        if activePressCount <= 0 {
+            activePressCount = 0
+            state = .failed
+        }
+    }
+
+    override func pressesCancelled(
+        _ presses: Set<UIPress>, with event: UIPressesEvent?
+    ) {
+        for press in presses { onEnded?(press.type) }
+        activePressCount -= presses.count
+        if activePressCount <= 0 {
+            activePressCount = 0
+            state = .failed
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        activePressCount = 0
+    }
+}
+
+/// Invisible mount point that wires the hold observer to
+/// the key window for as long as RootView is alive.
+private struct HoldToScrollObserver: UIViewRepresentable {
+    var enabled: Bool
+
+    final class Coordinator: NSObject,
+        UIGestureRecognizerDelegate {
+        private var enabled: Bool
+        private var recognizer: HoldDirectionGestureRecognizer?
+        private var detached = false
+        private var heldDirection: UIPress.PressType?
+        private var holdStartedAt: Date?
+        private var repeatWork: DispatchWorkItem?
+        private var unchangedSteps = 0
+
+        init(enabled: Bool) { self.enabled = enabled }
+
+        func setEnabled(_ enabled: Bool) {
+            self.enabled = enabled
+            if !enabled { stopRepeating() }
+        }
+
+        func attach(to view: UIView) {
+            guard !detached, recognizer == nil,
+                  let window = view.window else { return }
+            let recognizer = HoldDirectionGestureRecognizer(
+                target: nil, action: nil)
+            recognizer.onBegan = { [weak self] type in
+                self?.pressBegan(type)
+            }
+            recognizer.onEnded = { [weak self] type in
+                self?.pressEnded(type)
+            }
+            recognizer.delegate = self
+            window.addGestureRecognizer(recognizer)
+            self.recognizer = recognizer
+        }
+
+        func detach() {
+            detached = true
+            stopRepeating()
+            if let recognizer {
+                recognizer.view?
+                    .removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith
+                other: UIGestureRecognizer
+        ) -> Bool { true }
+
+        private func pressBegan(_ type: UIPress.PressType) {
+            switch type {
+            case .upArrow, .downArrow, .leftArrow, .rightArrow:
+                guard enabled else { return }
+                heldDirection = type
+                holdStartedAt = Date()
+                unchangedSteps = 0
+                // Past the system's own first step: only a
+                // genuine hold reaches the first repeat.
+                scheduleStep(after: 0.45)
+            default:
+                // Select/menu/play-pause end any repeat.
+                stopRepeating()
+            }
+        }
+
+        private func pressEnded(_ type: UIPress.PressType) {
+            if type == heldDirection { stopRepeating() }
+        }
+
+        private func stopRepeating() {
+            repeatWork?.cancel()
+            repeatWork = nil
+            heldDirection = nil
+            holdStartedAt = nil
+        }
+
+        private func scheduleStep(after delay: TimeInterval) {
+            repeatWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.step()
+            }
+            repeatWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay, execute: work)
+        }
+
+        private func step() {
+            guard enabled, let direction = heldDirection,
+                  let started = holdStartedAt else {
+                stopRepeating()
+                return
+            }
+            // Watchdog: a missed release must never scroll
+            // forever.
+            let elapsed = Date().timeIntervalSince(started)
+            guard elapsed < 20 else {
+                stopRepeating()
+                return
+            }
+            if Self.moveFocus(direction) {
+                unchangedSteps = 0
+            } else {
+                unchangedSteps += 1
+                if unchangedSteps >= 2 {
+                    stopRepeating()
+                    return
+                }
+            }
+            // Gentle acceleration the longer it is held.
+            scheduleStep(after: elapsed > 1.6 ? 0.11 : 0.17)
+        }
+
+        /// One geometric focus step in the held direction.
+        /// Returns false when there is nowhere safe to go.
+        private static func moveFocus(
+            _ direction: UIPress.PressType
+        ) -> Bool {
+            let window = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }
+            guard let window,
+                  let focusSystem = UIFocusSystem
+                    .focusSystem(for: window),
+                  let focused = focusSystem.focusedItem
+                    as? UIView else {
+                return false
+            }
+            let focusedFrame = focused.convert(
+                focused.bounds, to: window)
+            // A full-screen focused item is a hosting/
+            // container view, not a geometric item: there
+            // is no reliable "from" rect, so do not guess.
+            guard focusedFrame.width
+                    < window.bounds.width * 0.95
+                    || focusedFrame.height
+                    < window.bounds.height * 0.95 else {
+                return false
+            }
+            // Banner left/right switches titles; holding
+            // must not focus-jump sideways out of it.
+            if direction == .leftArrow
+                || direction == .rightArrow,
+               focusedFrame.width > window.bounds.width * 0.7 {
+                return false
+            }
+            // Never repeat inside the player or a text
+            // field (arrows seek / edit there).
+            var ancestor: UIView? = focused
+            while let view = ancestor {
+                if view is UITextField || view is UITextView
+                    || String(describing: type(of: view))
+                        .contains("Player") {
+                    return false
+                }
+                ancestor = view.superview
+            }
+            if let presented = window.rootViewController?
+                .presentedViewController,
+               String(describing: type(of: presented))
+                .contains("Player") {
+                return false
+            }
+            var candidates: [UIView] = []
+            collectFocusable(in: window, into: &candidates)
+            // Leaf focusables only: containers, scroll
+            // views and relatives of the focused view are
+            // never step targets.
+            let leaves = candidates.filter { candidate in
+                candidate !== focused
+                    && !(candidate is UIScrollView)
+                    && !candidate.isDescendant(of: focused)
+                    && !focused.isDescendant(of: candidate)
+                    && !candidates.contains { other in
+                        other !== candidate
+                            && other.isDescendant(of: candidate)
+                    }
+            }
+            let centre = CGPoint(x: focusedFrame.midX,
+                                 y: focusedFrame.midY)
+            // Next items may sit just off-screen in a
+            // scrolling row; far-off lazy items may not.
+            let reachable = window.bounds.insetBy(
+                dx: -700, dy: -700)
+            var best: UIView?
+            var bestScore = CGFloat.greatestFiniteMagnitude
+            for candidate in leaves {
+                let frame = candidate.convert(
+                    candidate.bounds, to: window)
+                guard frame.intersects(reachable) else {
+                    continue
+                }
+                let dx = frame.midX - centre.x
+                let dy = frame.midY - centre.y
+                let primary: CGFloat
+                let cross: CGFloat
+                switch direction {
+                case .leftArrow:
+                    primary = -dx
+                    cross = rangeGap(
+                        focusedFrame.minY, focusedFrame.maxY,
+                        frame.minY, frame.maxY)
+                case .rightArrow:
+                    primary = dx
+                    cross = rangeGap(
+                        focusedFrame.minY, focusedFrame.maxY,
+                        frame.minY, frame.maxY)
+                case .upArrow:
+                    primary = -dy
+                    cross = rangeGap(
+                        focusedFrame.minX, focusedFrame.maxX,
+                        frame.minX, frame.maxX)
+                case .downArrow:
+                    primary = dy
+                    cross = rangeGap(
+                        focusedFrame.minX, focusedFrame.maxX,
+                        frame.minX, frame.maxX)
+                default:
+                    return false
+                }
+                guard primary > 4 else { continue }
+                // Prefer straight-ahead neighbours; a
+                // diagonal item only wins when nothing
+                // aligned exists in that direction.
+                let score = primary + cross * 2.5
+                if score < bestScore {
+                    bestScore = score
+                    best = candidate
+                }
+            }
+            guard let best else { return false }
+            focusSystem.requestFocusUpdate(to: best)
+            focusSystem.updateFocusIfNeeded()
+            return (focusSystem.focusedItem as? UIView)
+                !== focused
+        }
+
+        /// Gap between two ranges on the cross axis
+        /// (0 when they overlap — perfectly aligned).
+        private static func rangeGap(
+            _ aMin: CGFloat, _ aMax: CGFloat,
+            _ bMin: CGFloat, _ bMax: CGFloat
+        ) -> CGFloat {
+            max(0, max(aMin - bMax, bMin - aMax))
+        }
+
+        private static func collectFocusable(
+            in view: UIView, into result: inout [UIView]
+        ) {
+            for subview in view.subviews {
+                guard !subview.isHidden,
+                      subview.alpha > 0.05 else { continue }
+                if subview.isFocusable,
+                   subview.bounds.width >= 8,
+                   subview.bounds.height >= 8 {
+                    result.append(subview)
+                }
+                collectFocusable(in: subview, into: &result)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(enabled: enabled)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        let coordinator = context.coordinator
+        DispatchQueue.main.async {
+            coordinator.attach(to: view)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.setEnabled(enabled)
+        let coordinator = context.coordinator
+        DispatchQueue.main.async {
+            coordinator.attach(to: uiView)
+        }
+    }
+
+    static func dismantleUIView(
+        _ uiView: UIView, coordinator: Coordinator
+    ) {
+        coordinator.detach()
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var section: AppSection = .home
+    /// Top-nav history for Menu/back (2026-12-26): back
+    /// returns to the last top-nav page he was on, never
+    /// dumps him on الرئيسية when he came from another
+    /// section. Settings is never a back target.
+    @State private var sectionHistory: [AppSection] = []
+    @State private var suppressSectionHistory = false
+    /// مسلسلات/أفلام stay mounted once visited so back
+    /// (and bar switches) restore scroll/focus state
+    /// instead of rebuilding the section from scratch.
+    @State private var visitedCatalogSections: Set<AppSection> = []
     @State private var showProfileSwitcher = false
     /// Explicit navigation path: pushed detail/person pages live
     /// here so the tvOS Menu button pops exactly one level instead
@@ -310,6 +715,11 @@ struct RootView: View {
     /// (approved sample C), never pop in suddenly.
     @State private var pickerSlideOffset: CGFloat = 1200
     @State private var pickerOpacity: Double = 1
+    /// Accounts slide finished: only then may Home's
+    /// heavy load start, so catalog fetching/layout
+    /// never competes with the entrance motion
+    /// (the slight lag Rakan filmed, 2026-12-26).
+    @State private var pickerSlideSettled = true
     /// Home is pre-rendered but invisible (opacity 0)
     /// under the intro/picker: banner/posters lay out
     /// during the intro so revealing Home has no
@@ -526,12 +936,22 @@ struct RootView: View {
                 }
             }
             // Menu/back at section level (settings/search/etc. are
-            // sections, not pushed pages): return Home instead of
-            // exiting. At Home root there is no handler, so Menu
-            // keeps its system behaviour (exit). Pushed pages are
-            // popped by the navigation stack / their own handler,
-            // since this root content is not on screen then.
+            // sections, not pushed pages): return to the last
+            // top-nav page instead of exiting. At Home root
+            // there is no handler, so Menu keeps its system
+            // behaviour (exit). CRITICAL: while a detail/person
+            // page is pushed this handler must NOT exist —
+            // the root content stays in the hierarchy under
+            // the pushed page, so the same Menu press reached
+            // BOTH DetailView's pop and this handler, which
+            // flipped the section to الرئيسية underneath
+            // (back from a title opened in مسلسلات landed
+            // on Home, filmed 2026-12-26). With no root
+            // handler, the pushed page pops alone and the
+            // section/scroll/focus underneath are untouched.
             .onExitCommand(perform: section == .home
+                           || !navPath.isEmpty
+                           || detailPageVisible
                            ? nil : { handleSectionExit() })
             .sheet(isPresented: $showProfileSwitcher) {
                 ProfileSwitcherView()
@@ -560,8 +980,25 @@ struct RootView: View {
                 crashReport = CrashBreadcrumb.beginLaunch()
             }
         }
-        .onChange(of: section) { _, newSection in
+        .onChange(of: section) { oldSection, newSection in
             CrashBreadcrumb.mark("section:" + newSection.rawValue)
+            if newSection == .series || newSection == .movies {
+                visitedCatalogSections.insert(newSection)
+            }
+            // Remember where he came from for Menu/back.
+            // Back-driven switches set the suppress flag so
+            // history unwinds instead of ping-ponging.
+            if suppressSectionHistory {
+                suppressSectionHistory = false
+            } else if oldSection != newSection,
+                      oldSection != .settings,
+                      sectionHistory.last != oldSection {
+                sectionHistory.append(oldSection)
+                if sectionHistory.count > 12 {
+                    sectionHistory.removeFirst(
+                        sectionHistory.count - 12)
+                }
+            }
         }
         .alert(store.tr("خرج التطبيق فجأة آخر مرة",
                         "The app exited suddenly last time"),
@@ -665,6 +1102,25 @@ struct RootView: View {
                 // No insertion transition: it competed
                 // with the slide animation (lag).
                 launchProfilePicker
+            } else if !launchProfilePickerShown,
+                      store.settings.splashEnabled,
+                      WamdaAuthGate.isSignedIn {
+                // Pre-warm (2026-12-26 lag fix): render
+                // the accounts row invisibly during the
+                // intro's black hold so avatar base64
+                // decode, text layout and shadow setup
+                // are already done long before the slide
+                // at 2.8 s, instead of ~0.08 s before it.
+                // Disabled + hit-testing off: it can never
+                // take focus from «تخطي» or be pressed.
+                launchProfileRow
+                    .opacity(0)
+                    .disabled(true)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .offset(x: 2600)
+                    .environment(\.layoutDirection,
+                                 .leftToRight)
             }
         }
     }
@@ -834,6 +1290,18 @@ struct RootView: View {
 
     var body: some View {
         rootWithLifecycle
+        // Continuous hold-to-scroll (build 42): window-level
+        // press observer, mounted for the app's lifetime.
+        // Disabled during the splash/intro (focus starts on
+        // the skip button there), playback (arrows seek),
+        // PIN entry and the screensaver.
+        .background(
+            HoldToScrollObserver(
+                enabled: (!store.settings.splashEnabled
+                            || introGateDone)
+                    && !store.isPlaybackActive
+                    && store.pinChallenge == nil
+                    && !screensaverActive))
         .onChange(of: chromeFocus) { _, newValue in
             idle.note()
             // Stale-claim guard: chrome focus must never be
@@ -925,9 +1393,25 @@ struct RootView: View {
             && section != .search
     }
 
+    /// Menu/back at section level: return to the LAST
+    /// top-nav page he was on (مسلسلات، أفلام، بحث…),
+    /// not الرئيسية. Home is only the fallback when
+    /// there is no earlier page. Repeated backs unwind
+    /// the history one page at a time.
     private func handleSectionExit() {
-        section = .home
-        claimChromeFocus("home")
+        guard navPath.isEmpty, !detailPageVisible else {
+            return
+        }
+        var target = AppSection.home
+        while let last = sectionHistory.popLast() {
+            if last != section, last != .settings {
+                target = last
+                break
+            }
+        }
+        suppressSectionHistory = true
+        section = target
+        claimChromeFocus(target.rawValue)
     }
 
     /// The only way chrome focus is claimed: refuses while
@@ -982,13 +1466,19 @@ struct RootView: View {
         // the sidebar itself owns that corner (RTL sidebar
         // sits on the right, profile chip at its top), where
         // the capsule insets past the sidebar instead of
-        // covering the profile chip.
-        guard store.settings.navigationStyle == .sidebar,
-              store.settings.language.layoutDirection
-                == .rightToLeft else {
-            return 60
+        // covering the profile chip; and except the RTL top
+        // bar (build 42), where the profile picture owns
+        // the corner and the capsule sits just inward of
+        // it: 60 bar inset + 48 profile + 20 gap.
+        let isRTL = store.settings.language.layoutDirection
+            == .rightToLeft
+        if store.settings.navigationStyle == .sidebar, isRTL {
+            return sidebarWidth + 40
         }
-        return sidebarWidth + 40
+        if store.settings.navigationStyle == .topBar, isRTL {
+            return 128
+        }
+        return 60
     }
 
     private var clockTopPadding: CGFloat {
@@ -1041,27 +1531,53 @@ struct RootView: View {
 
     @ViewBuilder
     private var content: some View {
-        switch section {
-        case .home:
-            HomeView(initialFocusClaimed:
-                        $homeInitialFocusClaimed,
-                     chromeFaded: $homeChromeFaded,
-                     focusBlocked: showLaunchProfilePicker
-                        || (store.settings.splashEnabled
-                            && !introGateDone),
-                     deferHeavyLoad: store.settings.splashEnabled
-                        && !introGateDone)
-        case .series:
-            CatalogTypeView(catalogType: "series")
-        case .movies:
-            CatalogTypeView(catalogType: "movie")
-        case .search: SearchView()
-        case .myList: MyListView()
-        case .calendar: CalendarView()
-        case .settings:
-            SettingsView(initialSection:
-                (store.requestedSettingsSection == "addons"
-                 || store.addons.isEmpty) ? .addons : .profiles)
+        ZStack {
+            // مسلسلات/أفلام keep-alive: once visited they
+            // stay mounted (invisible + disabled while
+            // inactive, so they never take focus), which
+            // preserves their scroll position and focused
+            // poster when back returns to them.
+            if visitedCatalogSections.contains(.series)
+                || section == .series {
+                CatalogTypeView(catalogType: "series")
+                    .opacity(section == .series ? 1 : 0)
+                    .disabled(section != .series)
+                    .accessibilityHidden(section != .series)
+            }
+            if visitedCatalogSections.contains(.movies)
+                || section == .movies {
+                CatalogTypeView(catalogType: "movie")
+                    .opacity(section == .movies ? 1 : 0)
+                    .disabled(section != .movies)
+                    .accessibilityHidden(section != .movies)
+            }
+            switch section {
+            case .home:
+                HomeView(initialFocusClaimed:
+                            $homeInitialFocusClaimed,
+                         chromeFaded: $homeChromeFaded,
+                         focusBlocked: showLaunchProfilePicker
+                            || (store.settings.splashEnabled
+                                && !introGateDone),
+                         // Heavy load waits for the accounts
+                         // slide to settle, not just for the
+                         // intro gate: starting catalog work
+                         // at 2.8 s hitched the slide.
+                         deferHeavyLoad:
+                            (store.settings.splashEnabled
+                                && !introGateDone)
+                            || (showLaunchProfilePicker
+                                && !pickerSlideSettled))
+            case .series, .movies:
+                EmptyView()
+            case .search: SearchView()
+            case .myList: MyListView()
+            case .calendar: CalendarView()
+            case .settings:
+                SettingsView(initialSection:
+                    (store.requestedSettingsSection == "addons"
+                     || store.addons.isEmpty) ? .addons : .profiles)
+            }
         }
     }
 
@@ -1154,22 +1670,37 @@ struct RootView: View {
         // separate pill/bar background — text sits on the
         // artwork with only a subtle top gradient for
         // legibility. Order (RTL, physical right→left):
-        // clock corner reserve, profile picture, ومضة
-        // logo (same size/font, unchanged, decorative),
-        // then الرئيسية … إعدادات. The cursor is a light,
-        // smooth, thin gold underline that follows focus
-        // ONLY (selected section is just bold white, so
-        // there is never a second stuck indicator).
+        // profile picture at the top corner (square, soft
+        // corners, build 42), clock reserve (the capsule
+        // sits just inward of the profile — see
+        // clockHorizontalPadding), ومضة logo (same
+        // size/font, unchanged, decorative, still between
+        // the profile and الرئيسية), then الرئيسية …
+        // إعدادات. In LTR the profile takes the left corner
+        // and the clock reserve moves to the trailing end,
+        // where the capsule actually sits. The cursor is a
+        // light, smooth, thin gold underline that follows
+        // focus ONLY (selected section is just bold white,
+        // so there is never a second stuck indicator).
         HStack(spacing: 26) {
-            Color.clear.frame(
-                width: store.settings.showClock ? 190 : 0,
-                height: 1)
             profileCircle
+            if store.settings.language.layoutDirection
+                == .rightToLeft {
+                Color.clear.frame(
+                    width: store.settings.showClock ? 190 : 0,
+                    height: 1)
+            }
             logoButton
             ForEach(AppSection.allCases) { item in
                 pillButton(item)
             }
             Spacer(minLength: 0)
+            if store.settings.language.layoutDirection
+                == .leftToRight {
+                Color.clear.frame(
+                    width: store.settings.showClock ? 190 : 0,
+                    height: 1)
+            }
         }
         .frame(minHeight: 64)
         .padding(.horizontal, 60)
@@ -1338,7 +1869,10 @@ struct RootView: View {
         .focused($chromeFocus, equals: "profile")
     }
 
-    /// Separate profile circle right of the pill (model 2).
+    /// Profile picture at the top corner of the top bar
+    /// (build 42): square with soft corners, small (48pt,
+    /// reference size), focusable with the gold selection
+    /// ring; the decorative logo sits next to it.
     private var profileCircle: some View {
         Button {
             showProfileSwitcher = true
@@ -1418,8 +1952,8 @@ struct RootView: View {
     // MARK: Launch profile picker «من يشاهد؟» (item 20)
 
     /// Present once per launch. Resigns every other focus
-    /// owner first, then claims picker focus on the active
-    /// profile next runloop (after the splash unmounts), so
+    /// owner first, then claims picker focus on the FIRST
+    /// account once the entrance slide settles, so
     /// there is never a second non-nil FocusState fighting.
     private func presentLaunchProfilePicker() {
         guard !launchProfilePickerShown else { return }
@@ -1431,6 +1965,7 @@ struct RootView: View {
         // in and settles centre — no fade, no pop/scale.
         pickerSlideOffset = 1200
         pickerOpacity = 1
+        pickerSlideSettled = false
         showLaunchProfilePicker = true
         // Let the picker render once off-screen right
         // (avatar decode/layout) BEFORE the slide, so
@@ -1458,9 +1993,11 @@ struct RootView: View {
             player.setVolume(0.22, fadeDuration: 1.6)
             pickerFirePlayer = player
         }
-        // Focus lands after the slide settles.
+        // Focus lands after the slide settles; Home's
+        // heavy load is released at the same moment.
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 1.45) {
+            pickerSlideSettled = true
             claimLaunchProfileFocus(attempt: 0)
         }
     }
@@ -1470,29 +2007,39 @@ struct RootView: View {
     /// behind it flips to disabled; a single next-runloop
     /// assignment intermittently landed before the picker
     /// was focusable and was dropped, leaving NO focus owner
-    /// (dead arrows over «من يشاهد؟»). Only re-assigns while
-    /// focus is nil, so it never yanks a user move.
+    /// (dead arrows over «من يشاهد؟»).
+    ///
+    /// Initial focus is ALWAYS the first account (rightmost
+    /// in RTL — Rakan's account, 2026-12-26), never
+    /// «إضافة ملف»: left alone the focus engine parked on
+    /// add-profile (leftmost) before this claim ran, and the
+    /// old nil-only retry then saw a non-nil focus and never
+    /// corrected it. So the settle claim assigns the first
+    /// account unconditionally and re-asserts it through a
+    /// short correction window (attempts 0–2, ~0.36 s);
+    /// after that only a nil focus is retried, so a real
+    /// user move is never yanked back. Add-profile is the
+    /// target only when no account exists.
     private func claimLaunchProfileFocus(attempt: Int) {
         guard showLaunchProfilePicker, attempt < 12 else {
             return
         }
-        if launchProfileFocus == nil {
-            launchProfileFocus = uniqueLaunchProfiles.contains(
-                where: { $0.id == store.activeProfileID })
-                ? store.activeProfileID
-                : (uniqueLaunchProfiles.first?.id ?? "cancel")
+        let target = uniqueLaunchProfiles.first?.id
+            ?? "add-profile"
+        if attempt <= 2 || launchProfileFocus == nil {
+            launchProfileFocus = target
         }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 0.12) {
             guard showLaunchProfilePicker else { return }
-            if launchProfileFocus == nil {
+            if attempt < 2 || launchProfileFocus == nil {
                 claimLaunchProfileFocus(attempt: attempt + 1)
             }
         }
     }
 
     /// Centred overlay over Home (visible behind the dim):
-    /// circular avatars + add-profile, frosted glass card,
+    /// square soft-corner avatars + add-profile, frosted card,
     /// snowy-glass focus. Select dismisses to Home; Menu
     /// dismisses keeping the current profile.
     private var launchProfilePicker: some View {
@@ -1681,6 +2228,7 @@ struct RootView: View {
 
     private func dismissLaunchProfilePicker(
         focusHome: Bool = true) {
+        pickerSlideSettled = true
         launchProfileFocus = nil
         pickerFirePlayer?.setVolume(0, fadeDuration: 1.1)
         let fadingPlayer = pickerFirePlayer
@@ -1742,8 +2290,8 @@ struct RootView: View {
     }
 }
 
-/// One «من يشاهد؟» choice: big circular avatar (or a glass
-/// plus circle for add-profile) + name, snowy-glass ring
+/// One «من يشاهد؟» choice: big square soft-corner avatar
+/// (or a glass plus square for add-profile) + name, ring
 /// and glow on focus, quiet white ring on the active one.
 private struct LaunchProfileChoiceLabel: View {
     @EnvironmentObject private var store: AppStore
@@ -1771,17 +2319,22 @@ private struct LaunchProfileChoiceLabel: View {
                 if let avatar {
                     ProfileAvatarView(avatar: avatar, size: 170)
                 } else {
-                    Circle()
+                    RoundedRectangle(
+                        cornerRadius: 170 * 0.22,
+                        style: .continuous)
                         .fill(Color.white.opacity(0.05))
                         .frame(width: 170, height: 170)
                         .overlay(
-                            Circle().stroke(
-                                isFocused
-                                    ? Self.gold
-                                    : Self.cream.opacity(0.35),
-                                style: StrokeStyle(
-                                    lineWidth: 3,
-                                    dash: [10, 8])))
+                            RoundedRectangle(
+                                cornerRadius: 170 * 0.22,
+                                style: .continuous)
+                                .stroke(
+                                    isFocused
+                                        ? Self.gold
+                                        : Self.cream.opacity(0.35),
+                                    style: StrokeStyle(
+                                        lineWidth: 3,
+                                        dash: [10, 8])))
                     Image(systemName: "plus")
                         .font(.system(size: 64, weight: .semibold))
                         .foregroundColor(.white)
@@ -1790,12 +2343,15 @@ private struct LaunchProfileChoiceLabel: View {
             .overlay(
                 Group {
                     if avatar != nil {
-                        Circle().stroke(
-                            isFocused
-                                ? Self.gold
-                                : Color.white.opacity(
-                                    isActive ? 0.55 : 0.14),
-                            lineWidth: 3)
+                        RoundedRectangle(
+                            cornerRadius: 170 * 0.22,
+                            style: .continuous)
+                            .stroke(
+                                isFocused
+                                    ? Self.gold
+                                    : Color.white.opacity(
+                                        isActive ? 0.55 : 0.14),
+                                lineWidth: 3)
                     }
                 })
             // Double glow: tight ring halo + wide soft glow.
@@ -1906,8 +2462,9 @@ struct LogoNavLabel: View {
     }
 }
 
-/// Profile picture in the top nav: same gold focus
-/// colour as every other cursor.
+/// Profile picture in the top-bar corner: square with
+/// soft corners (build 42), same gold focus colour as
+/// every other cursor.
 struct ProfileCircleLabel: View {
     @Environment(\.isFocused) private var isFocused
     let avatar: ProfileAvatar
@@ -1915,11 +2472,15 @@ struct ProfileCircleLabel: View {
         red: 233 / 255, green: 196 / 255, blue: 106 / 255)
 
     var body: some View {
-        ProfileAvatarView(avatar: avatar, size: 56)
-            .overlay(Circle().stroke(
-                isFocused ? Self.gold
-                          : Color.white.opacity(0.55),
-                lineWidth: isFocused ? 3 : 1.5))
+        ProfileAvatarView(avatar: avatar, size: 48)
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: 48 * 0.22,
+                    style: .continuous)
+                    .stroke(
+                        isFocused ? Self.gold
+                                  : Color.white.opacity(0.55),
+                        lineWidth: isFocused ? 3 : 1.5))
             .shadow(color: isFocused
                     ? Self.gold.opacity(0.45)
                     : .black.opacity(0.35),

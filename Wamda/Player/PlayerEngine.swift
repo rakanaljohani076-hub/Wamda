@@ -1755,6 +1755,27 @@ final class PlayerBookkeeping {
     /// one Select (item 8).
     var lastSkipAppliedAt = Date.distantPast
     var lastSkipAppliedKey: String = ""
+    /// Segment kind the viewer deliberately navigated away
+    /// from (arrow press while chrome was already up): Select
+    /// then belongs to the control they moved to, not تخطي.
+    /// Nil = skip interception armed. Cleared when the pill
+    /// regains focus, chrome hides, a blocker (tools/panel/
+    /// menu) closes, or the segment kind changes. This is the
+    /// ONLY disarm: focus merely being elsewhere (stolen by
+    /// the transport landing, pill steal not yet landed) must
+    /// never disarm, or the first press falls through to
+    /// previous-episode / back-10 and restarts the segment.
+    var skipNavigatedAwayKind: SkipSegmentKind? = nil
+    /// Clears the consumed-skip pill / press shield after a
+    /// skip (see applySkip); stored here so scheduling it
+    /// does not invalidate the view.
+    var consumedSkipClearTask: Task<Void, Never>? = nil
+    var skipShieldClearTask: Task<Void, Never>? = nil
+    /// Whether the current shield must also hide AVKit's
+    /// transport (native path): only when the pill was NOT
+    /// focused at press-begin, so a focused-pill skip does
+    /// not flicker AVKit's controls off and back on.
+    var skipShieldHidesNativeControls = false
 }
 
 struct PlayerView: View {
@@ -1831,6 +1852,22 @@ struct PlayerView: View {
     @State private var chapterSegments: [SkipSegment] = []
     @State private var autoSkippedSegments: Set<SkipSegmentKind> = []
     @State private var dismissedSegments: Set<SkipSegmentKind> = []
+    /// Segment just skipped by a manual press, kept mounted
+    /// (and focused) for a beat after the seek is issued.
+    /// Without it the pill vanished as soon as the seek
+    /// landed — possibly before the viewer released Select —
+    /// focus fell to the transport, and the SAME press's
+    /// release activated previous-episode / back-10,
+    /// restarting the segment the press had just skipped.
+    @State private var consumedSkipSegment: SkipSegment?
+    /// While true the transport chrome is disabled (remux)
+    /// / AVKit controls hidden (native): an intercepted
+    /// Select press-begin has already skipped, and the
+    /// non-consuming press observer cannot stop the same
+    /// press's release from activating whatever was focused.
+    /// The shield makes that release land nowhere (or on the
+    /// pill, which de-duplicates) instead of undoing the skip.
+    @State private var skipPressShield = false
     @State private var remuxSeekTarget: Double = 0
     @State private var remuxSeekNonce: Int = 0
     // Subtitle sync (مزامنة الترجمة)
@@ -1909,10 +1946,10 @@ struct PlayerView: View {
             Color.black.ignoresSafeArea()
             // Any remote press brings the control bar back and
             // restarts its hide timer, wherever focus sits.
-            // Exception: Select on the skip pill while chrome is
-            // hidden must reach the pill itself (showing chrome
-            // on press-begin would steal its focus before the
-            // press lands); the skip action shows chrome itself.
+            // Exception: Select while a manual skip pill is
+            // showing skips immediately on press-begin (the
+            // skip action shows chrome itself), wherever focus
+            // actually sits — see the interception below.
             RemotePressObserver { type in
                 book.lastRemotePressType = type
                 book.lastRemotePressAt = Date()
@@ -1923,35 +1960,64 @@ struct PlayerView: View {
                     book.lastMenuActivityAt = Date()
                     return
                 }
+                // Arrow while chrome is ALREADY up, a manual
+                // skip pill is showing, and no panel owns the
+                // remote = deliberate navigation (or time-bar
+                // scrubbing): disarm skip interception so the
+                // next Select belongs to the control moved to.
+                // An arrow that merely wakes hidden chrome does
+                // NOT disarm — the following Select must skip.
+                if type == .upArrow || type == .downArrow
+                    || type == .leftArrow
+                    || type == .rightArrow {
+                    if controlsVisible, !showTools,
+                       !showSubtitlePanel,
+                       consumedSkipSegment == nil,
+                       let segment = activeSkipSegment,
+                       skipPillIsManual(segment) {
+                        book.skipNavigatedAwayKind =
+                            segment.kind
+                    }
+                    showControls()
+                    return
+                }
                 if type == .select,
                    let segment = activeSkipSegment,
+                   skipPillIsManual(segment),
                    !showTools, !showSubtitlePanel,
-                   !controlsVisible || skipButtonFocused
-                    || book.pendingSkipFocusKind
-                        == segment.kind {
-                    // First press must skip (item 8; Rakan
-                    // 2026-12-26: sometimes two presses were
-                    // needed and the first restarted the
-                    // intro/recap). Root cause: the pill's
-                    // focus steal is delayed (180 ms) and the
-                    // remux/native chrome can claim focus
-                    // after it, so Select landed on the
-                    // transport (previous-episode / back-10)
-                    // instead of تخطي, restarting the segment;
-                    // only the second press, with pill focus
-                    // finally landed, skipped. So when the
-                    // pill is the intended focus owner (chrome
-                    // hidden, pill focused, or its focus steal
-                    // pending), act on press-begin directly
-                    // instead of trusting focus to have
-                    // landed. A viewer who deliberately moved
-                    // focus to another control (pill not
-                    // focused, nothing pending, chrome up)
-                    // keeps that control's press. If the pill
-                    // button also fires, applySkip dedupes.
+                   book.skipNavigatedAwayKind
+                       != segment.kind {
+                    // ONE press skips (item 8; Rakan
+                    // 2026-12-26, still broken in build 41:
+                    // first press restarted the intro/recap,
+                    // second skipped). Build 41's gate only
+                    // intercepted when chrome was hidden, the
+                    // pill was already focused, or a focus
+                    // steal was pending — but pending is
+                    // cleared BEFORE the delayed steal lands
+                    // (and never set on first appearance), and
+                    // the remux chrome lands focus on the time
+                    // bar whenever it appears, so the common
+                    // state "chrome up, pill visible, focus
+                    // elsewhere, nothing pending" fell through
+                    // to the transport (previous-episode /
+                    // back-10 = segment restart); that press
+                    // woke/re-focused the pill, so only the
+                    // second press skipped. Focus position is
+                    // therefore NOT evidence of intent: while
+                    // a manual pill is showing, Select skips
+                    // on press-begin unless the viewer
+                    // deliberately navigated away (arrow with
+                    // chrome up, above) or a panel/menu owns
+                    // the remote. applySkip shields the
+                    // transport and keeps the pill mounted so
+                    // this same press's release cannot undo
+                    // the skip; if the pill button also fires,
+                    // applySkip de-duplicates that release.
                     applySkip(segment, automatic: false,
                               forceNextEpisode:
-                                segment.kind == .outro)
+                                segment.kind == .outro,
+                              viaPressObserver: true)
                     return
                 }
                 showControls()
@@ -1975,7 +2041,15 @@ struct PlayerView: View {
                             store.settings.preferredAudioLanguage,
                         preferredSubtitleLanguage:
                             store.settings.preferredSubtitleLanguage,
-                        controlsVisible: controlsVisible,
+                        // Skip press shield: hide AVKit's
+                        // transport for the release of an
+                        // intercepted skip press so it cannot
+                        // activate skip-back / restart and undo
+                        // the skip (see skipPressShield).
+                        controlsVisible: controlsVisible
+                            && !(skipPressShield
+                                 && book
+                                    .skipShieldHidesNativeControls),
                         matchContentEnabled:
                             store.settings.matchContentEnabled,
                         onProgress: { time, duration in
@@ -2005,6 +2079,7 @@ struct PlayerView: View {
                         pauseCommand: pauseCommand,
                         togglePlayNonce: togglePlayNonce,
                         controlsVisible: controlsVisible,
+                        transportDisabled: skipPressShield,
                         onInteraction: { showControls() },
                         seekTarget: remuxSeekTarget,
                         seekNonce: remuxSeekNonce,
@@ -2111,7 +2186,7 @@ struct PlayerView: View {
             subtitleSyncToast
             toolsOverlay
                 .opacity(controlsVisible ? 1 : 0)
-                .disabled(!controlsVisible)
+                .disabled(!controlsVisible || skipPressShield)
                 .allowsHitTesting(controlsVisible)
             if showSubtitlePanel, controlsVisible, !isExiting {
                 subtitleFilePanel
@@ -2234,6 +2309,10 @@ struct PlayerView: View {
             // remember it and focus when the blocker closes —
             // previously the moment was simply lost and the
             // first press landed on the time bar instead.
+            // A new segment kind always starts armed: any
+            // deliberate navigation belonged to the previous
+            // segment (or to no segment).
+            book.skipNavigatedAwayKind = nil
             guard let kind else {
                 book.pendingSkipFocusKind = nil
                 return
@@ -2245,10 +2324,22 @@ struct PlayerView: View {
             focusSkipButtonSoon()
         }
         .onChange(of: showTools) { open in
-            if !open { focusPendingSkipIfNeeded() }
+            if !open {
+                // Blocker closed: Select is the pill's again.
+                book.skipNavigatedAwayKind = nil
+                focusPendingSkipIfNeeded()
+            }
         }
         .onChange(of: showSubtitlePanel) { open in
-            if !open { focusPendingSkipIfNeeded() }
+            if !open {
+                book.skipNavigatedAwayKind = nil
+                focusPendingSkipIfNeeded()
+            }
+        }
+        .onChange(of: skipButtonFocused) { focused in
+            // Pill (re)gained focus — including the viewer
+            // navigating back to it — so Select skips again.
+            if focused { book.skipNavigatedAwayKind = nil }
         }
         .onAppear {
             if baseEngine == nil {
@@ -2318,6 +2409,8 @@ struct PlayerView: View {
             playbackGeneration += 1
             exitGeneration += 1
             book.controlsHideTask?.cancel()
+            book.consumedSkipClearTask?.cancel()
+            book.skipShieldClearTask?.cancel()
             failureMessageTask?.cancel()
             subtitleToastTask?.cancel()
             subtitleSyncTask?.cancel()
@@ -2563,7 +2656,14 @@ struct PlayerView: View {
     /// inactivity expiry, so the state cannot stick.
     private func setMenuOpen(_ open: Bool) {
         if open {
-            guard controlsVisible, !isExiting else { return }
+            // Focus leaving a menu anchor because a skip
+            // press shielded the chrome / stole focus to the
+            // pill is not a menu opening; inferring one here
+            // would pin menuOpen and mute the press observer
+            // (and with it skip interception) until expiry.
+            guard controlsVisible, !isExiting,
+                  !skipPressShield,
+                  consumedSkipSegment == nil else { return }
             if !menuOpen {
                 guard book.lastRemotePressType == .select,
                       Date().timeIntervalSince(
@@ -2647,6 +2747,11 @@ struct PlayerView: View {
               !showTools, !menuOpen, !showSubtitlePanel
         else { return }
         book.pendingSkipFocusKind = nil
+        // Interception re-arms NOW, not when the delayed
+        // focus steal lands: clearing pending used to open
+        // the exact window in which the first press fell
+        // through to the transport and restarted the segment.
+        book.skipNavigatedAwayKind = nil
         focusSkipButtonSoon()
     }
 
@@ -2717,6 +2822,10 @@ struct PlayerView: View {
             showTools = false
             showSubtitlePanel = false
         }
+        // Chrome hidden = pill (or anchor) owns the remote:
+        // any earlier deliberate navigation is over, and the
+        // next Select skips.
+        book.skipNavigatedAwayKind = nil
         // Hand focus to exactly one invisible-or-skip owner so
         // the next press always lands somewhere predictable.
         if activeSkipSegment == nil {
@@ -2880,10 +2989,29 @@ struct PlayerView: View {
         return result
     }
 
+    /// True when this segment is offered as a manual pill
+    /// (not auto-skipped): only then does Select intercept.
+    /// Automatic segments skip on their own; Select during
+    /// one belongs to whatever control the viewer is on.
+    private func skipPillIsManual(
+        _ segment: SkipSegment) -> Bool {
+        !(skipMode(segment.kind) == .automatic
+          && !segment.isDefault
+          // Credits never advance on their own.
+          && segment.kind != .outro)
+    }
+
     /// The segment whose window contains the playhead. Recap
     /// and intro windows no longer overlap (see above).
-    /// over intro when both windows overlap at the very start.
+    /// A just-skipped (consumed) segment stays active for a
+    /// beat so its pill stays mounted/focused through the
+    /// release of the press that skipped it (see
+    /// consumedSkipSegment); it then clears and the next
+    /// segment (intro after recap) or none takes over.
     private var activeSkipSegment: SkipSegment? {
+        if let consumedSkipSegment {
+            return consumedSkipSegment
+        }
         let order: [SkipSegmentKind] = [.recap, .intro, .outro]
         let segments = resolvedSkipSegments
         for kind in order {
@@ -2904,11 +3032,7 @@ struct PlayerView: View {
     @ViewBuilder
     private var skipSegmentOverlay: some View {
         if !showTools, let segment = activeSkipSegment {
-            let automatic = skipMode(segment.kind) == .automatic
-                && !segment.isDefault
-                // Credits never advance on their own.
-                && segment.kind != .outro
-            if automatic {
+            if !skipPillIsManual(segment) {
                 Color.clear
                     .id(segment.kind)
                     .onAppear { applySkip(segment, automatic: true) }
@@ -2971,23 +3095,32 @@ struct PlayerView: View {
     }
 
     private func applySkip(_ segment: SkipSegment, automatic: Bool,
-                           forceNextEpisode: Bool = false) {
-        // One press, one skip (item 8): the press observer
-        // (chrome hidden) and the focused pill button can both
-        // deliver the same Select; the second call for the
-        // same segment inside a second is the same press.
+                           forceNextEpisode: Bool = false,
+                           viaPressObserver: Bool = false) {
+        // One press, one skip (item 8) — without ever
+        // swallowing a real press. A press-begin interception
+        // (viaPressObserver) is by definition a NEW press, so
+        // it always applies, however soon after the last skip
+        // (the old blanket 1 s de-duplication could eat a
+        // genuine re-press after a seek that landed back in
+        // the segment). Only the pill button's fire — the
+        // release of a press the observer already handled at
+        // press-begin — de-duplicates, and only inside the
+        // press-release window.
         if !automatic {
             let key = segment.kind.rawValue + ":"
                 + String(Int(segment.targetSeconds))
-            if book.lastSkipAppliedKey == key,
+            if !viaPressObserver,
+               book.lastSkipAppliedKey == key,
                Date().timeIntervalSince(
-                   book.lastSkipAppliedAt) < 1 {
+                   book.lastSkipAppliedAt) < 0.6 {
                 return
             }
             book.lastSkipAppliedKey = key
             book.lastSkipAppliedAt = Date()
         }
         book.pendingSkipFocusKind = nil
+        book.skipNavigatedAwayKind = nil
         // Outro -> next episode exits smoothly (fade +
         // teardown); showing the chrome first would flash it
         // over the fade, so only manual in-episode skips do.
@@ -2996,12 +3129,44 @@ struct PlayerView: View {
             && request.hasNextEpisode
             && store.settings.showNextEpisode
             && onNextEpisode != nil
-        if !exitsToNext { showControls() }
         if automatic {
             guard !autoSkippedSegments.contains(segment.kind)
             else { return }
             autoSkippedSegments.insert(segment.kind)
+        } else if !exitsToNext {
+            // Manual in-episode skip: BEFORE showing chrome
+            // or seeking, pin the pill mounted + focused and
+            // shield the transport, so the release of this
+            // very press cannot activate previous-episode /
+            // back-10 (wherever focus was, and even if the
+            // seek lands and would have removed the pill
+            // before release) and restart the segment. The
+            // shield lifts after the release window; the
+            // consumed pill clears shortly after, handing
+            // over to the next segment or no pill.
+            consumedSkipSegment = segment
+            book.skipShieldHidesNativeControls =
+                !skipButtonFocused
+            skipButtonFocused = true
+            skipPressShield = true
+            book.skipShieldClearTask?.cancel()
+            book.skipShieldClearTask = Task { @MainActor in
+                try? await Task.sleep(
+                    for: .milliseconds(550))
+                guard !Task.isCancelled else { return }
+                skipPressShield = false
+            }
+            book.consumedSkipClearTask?.cancel()
+            book.consumedSkipClearTask = Task { @MainActor in
+                try? await Task.sleep(
+                    for: .milliseconds(850))
+                guard !Task.isCancelled else { return }
+                if consumedSkipSegment == segment {
+                    consumedSkipSegment = nil
+                }
+            }
         }
+        if !exitsToNext { showControls() }
         // Outro: automatic mode (or the small الحلقة التالية
         // button) jumps to the next episode; the manual
         // تخطي النهاية button itself just skips the credits.
@@ -3014,6 +3179,14 @@ struct PlayerView: View {
             return
         }
         if !automatic { learnSkip(segment) }
+        // A skip NEVER seeks backwards: if the target is
+        // already behind the playhead (stale segment after a
+        // seek landed past it), seeking there would restart
+        // the segment — the exact reported bug. The consumed
+        // pill above still clears on schedule, and the
+        // segment's own window check then retires it.
+        guard segment.targetSeconds > currentSeconds + 0.5
+        else { return }
         seekPlayback(to: segment.targetSeconds)
     }
 
@@ -5206,6 +5379,12 @@ struct RemuxPlayerView: View {
     /// Host chrome state (item 28 auto-hide) + interaction ping
     /// that restarts the host's hide timer on any control press.
     var controlsVisible: Bool = true
+    /// Skip press shield (host): disable the transport chrome
+    /// for the release of an intercepted skip press so that
+    /// release cannot activate previous-episode / back-10 and
+    /// undo the skip. Chrome stays drawn; only focus/press
+    /// delivery is suspended, briefly.
+    var transportDisabled: Bool = false
     var onInteraction: () -> Void = {}
     /// Host-driven seek (skip segments): set target, bump nonce.
     var seekTarget: Double = 0
@@ -5636,8 +5815,9 @@ struct RemuxPlayerView: View {
             // invisible button. Any remote press brings it back
             // (host press observer + focus moves + play/pause).
             .opacity(controlsVisible ? 1 : 0)
-            .disabled(!controlsVisible)
-            .allowsHitTesting(controlsVisible)
+            .disabled(!controlsVisible || transportDisabled)
+            .allowsHitTesting(controlsVisible
+                               && !transportDisabled)
             .animation(.easeOut(duration: 0.25),
                        value: controlsVisible)
             .environment(\.layoutDirection,

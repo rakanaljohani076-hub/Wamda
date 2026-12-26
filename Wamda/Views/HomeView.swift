@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 /// Home screen: full-screen banner + أكمل المشاهدة (Continue
 /// Watching, under the banner, only when progress exists) +
@@ -103,10 +104,14 @@ struct HomeView: View {
     @State private var loadError: String?
     @State private var recommendations: [MetaPreview] = []
     @State private var recommendationsLoaded = false
-    // Banner trailer preview (resting on the banner only;
-    // poster focus no longer re-pins the banner — that made
-    // the banner change under the rows and confused
-    // left/right title switching).
+    // Banner trailer preview (resting on the banner).
+    // Build 42: the banner SYNCS to the focused poster
+    // (reference-clip behavior) — focusing a poster pins
+    // its title on the banner, moving up to the banner
+    // keeps it, left/right there clears the pin and
+    // resumes the rotation, and focus leaving Home
+    // (chrome) clears it so rotation resumes.
+    @State private var bannerPinnedHero: MetaPreview?
     @State private var previewItem: MetaPreview?
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
@@ -1527,9 +1532,23 @@ struct HomeView: View {
 
     private var displayedHero: MetaPreview? {
         guard store.settings.showHeroBanner else { return nil }
+        // Synced to the focused poster (build 42).
+        if let bannerPinnedHero { return bannerPinnedHero }
         let candidates = heroCandidates
         guard !candidates.isEmpty else { return nil }
         return candidates[heroIndex % candidates.count]
+    }
+
+    /// The poster a HomeFocus points at, if it still exists.
+    private func posterItem(for target: HomeFocus)
+        -> MetaPreview? {
+        guard case .poster(let rowID, let itemID) = target,
+              let row = posterRows.first(where: {
+                  $0.id == rowID
+              }) else { return nil }
+        return row.items.first {
+            $0.typeScopedID == itemID || $0.id == itemID
+        }
     }
 
     /// Rotation runs only while focus is OUTSIDE Home content
@@ -1981,6 +2000,11 @@ struct HomeView: View {
             }
 
     private func homeFocusChanged(newFocus: HomeFocus?) {            if let newFocus {
+                // Banner sync: pin the focused poster's
+                // title; banner focus keeps the pin.
+                if let item = posterItem(for: newFocus) {
+                    bannerPinnedHero = item
+                }
                 let wasChromeOwned = chromeOwnsFocus
                 chromeOwnsFocus = false
                 lastHomeFocus = newFocus
@@ -1992,6 +2016,9 @@ struct HomeView: View {
                 }
                 updateChromeFaded(for: newFocus)
             } else {
+                // Focus left Home (chrome): unpin so the
+                // banner rotation resumes.
+                bannerPinnedHero = nil
                 scheduleFocusWatchdog()
             }
             if newFocus == .banner {
@@ -2036,10 +2063,16 @@ struct HomeView: View {
             }
 
     private func homeBodyHandler2() async {
-            if let hero = displayedHero {
-                recordBannerSeen(hero)
+            // A poster-synced banner title is not a rotation
+            // showing: don't mark it seen or prefetch the
+            // rotation's next artwork on every poster move.
+            // Its clearlogo still loads for the synced banner.
+            if bannerPinnedHero == nil {
+                if let hero = displayedHero {
+                    recordBannerSeen(hero)
+                }
+                prefetchNextBannerArtwork()
             }
-            prefetchNextBannerArtwork()
             await loadHeroLogoIfNeeded()
             }
 
@@ -2169,7 +2202,9 @@ struct HomeView: View {
             }
 
     private func homeBodyHandler10() {            // Next launch rotates unseen titles first.
-            if let hero = displayedHero {
+            // Poster-synced titles don't count as shown.
+            if bannerPinnedHero == nil,
+               let hero = displayedHero {
                 recordBannerSeen(hero)
             }
             claimInitialFocusIfNeeded()
@@ -2493,8 +2528,10 @@ struct HomeView: View {
                 == meta.typeScopedID,
                let trailer = previewTrailer,
                let url = trailer.url.flatMap(URL.init(string:)) {
-                TrailerPreviewView(url: url,
-                                   headers: trailer.requestHeaders)
+                FocusTrailerPreviewView(
+                    url: url,
+                    headers: trailer.requestHeaders,
+                    mode: store.settings.focusPreviewMode)
                     .frame(maxWidth: .infinity)
                     .frame(height: artworkHeight)
                     .transition(.opacity)
@@ -3181,6 +3218,7 @@ struct HomeView: View {
                 + (forward ? 1 : candidates.count - 1))
                 % candidates.count
             stopPreview()
+            bannerPinnedHero = nil
             withAnimation(.easeInOut(duration: 0.5)) {
                 heroIndex = next
             }
@@ -3355,7 +3393,8 @@ struct HomeView: View {
         // with no reschedule. focusBlocked clearing (and
         // the launch focus claim) restarts it.
         guard !focusBlocked, !deferHeavyLoad else { return }
-        guard let delay = store.settings.trailerPreviewDelay.seconds
+        guard store.settings.focusPreviewMode != .off,
+              let delay = store.settings.trailerPreviewDelay.seconds
         else {
             stopPreview()
             return
@@ -3398,8 +3437,9 @@ struct HomeView: View {
 
     /// A trailer URL AVPlayer can actually play: direct
     /// http(s) media, not a YouTube/Vimeo watch page or an
-    /// HTML document. Mirrors DetailView.isDirectTrailer;
-    /// never extracts/resolves YouTube ids.
+    /// HTML document. An extracted googlevideo file URL
+    /// (official trailer, build 42) is direct media and
+    /// passes; watch pages never do.
     private static func isDirectPreviewTrailer(
         _ stream: AddonStream) -> Bool {
         guard let raw = stream.url?
@@ -5468,4 +5508,159 @@ private enum HomeTMDBCache {
     @MainActor static var hero:
         [String: (at: Date, value: [MetaPreview])] = [:]
     @MainActor static var logos: [String: String] = [:]
+}
+
+// MARK: - Focus preview player (build 42, item 5c)
+
+/// Muted inline focus preview with segment looping.
+/// Lives here (not DetailView's TrailerPreviewView, which
+/// loops the whole file) so PosterCard/Home/Discover share
+/// one player honoring `focusPreviewMode`:
+///   .shortClips — an exciting ~20 s segment starting at
+///     ~25% into the official trailer, looped by seeking
+///     back at the segment end (whole-file loop when the
+///     trailer is 30 s or shorter);
+///   .trailers — the full trailer from the start, looped;
+///   .off — never mounted by callers (guarded anyway).
+/// No controls, no audio, never preroll (preroll before
+/// readyToPlay crashed launch in round 4).
+struct FocusTrailerPreviewView: UIViewRepresentable {
+    let url: URL
+    let headers: [String: String]
+    let mode: FocusPreviewMode
+
+    func makeUIView(context: Context)
+        -> FocusTrailerPreviewUIView {
+        let view = FocusTrailerPreviewUIView()
+        view.start(url: url, headers: headers, mode: mode)
+        return view
+    }
+
+    func updateUIView(_ view: FocusTrailerPreviewUIView,
+                      context: Context) {
+        view.start(url: url, headers: headers, mode: mode)
+    }
+
+    static func dismantleUIView(
+        _ view: FocusTrailerPreviewUIView, coordinator: ()) {
+        view.stop()
+    }
+}
+
+final class FocusTrailerPreviewUIView: UIView {
+    private var player: AVPlayer?
+    private var timeObserver: Any?
+    private var currentURL: URL?
+    private var currentHeaders: [String: String] = [:]
+    private var currentMode: FocusPreviewMode = .off
+    /// Segment bounds once duration is known (shortClips).
+    private var segmentStart: Double?
+    private var segmentEnd: Double?
+    private var seeking = false
+
+    override class var layerClass: AnyClass {
+        AVPlayerLayer.self
+    }
+
+    func start(url: URL, headers: [String: String],
+               mode: FocusPreviewMode) {
+        guard mode != .off else { stop(); return }
+        guard currentURL != url
+                || currentHeaders != headers
+                || currentMode != mode else { return }
+        stop()
+        currentURL = url
+        currentHeaders = headers
+        currentMode = mode
+        let asset = AVURLAsset(
+            url: url,
+            options: headers.isEmpty ? nil : [
+                "AVURLAssetHTTPHeaderFieldsKey": headers])
+        let item = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        // A preview must never stall the focus engine or
+        // fight the real player for bandwidth priority.
+        player.automaticallyWaitsToMinimizeStalling = true
+        self.player = player
+        (layer as? AVPlayerLayer)?.player = player
+        (layer as? AVPlayerLayer)?.videoGravity
+            = .resizeAspectFill
+        // 4x/s is plenty to catch the segment end and the
+        // moment duration becomes known.
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25,
+                                preferredTimescale: 600),
+            queue: .main) { [weak self] time in
+            self?.tick(currentSeconds: time.seconds)
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(itemDidFinish),
+            name: .AVPlayerItemDidPlayToEndTime,
+            object: item)
+        player.play()
+    }
+
+    private func tick(currentSeconds: Double) {
+        guard let player, let item = player.currentItem,
+              !seeking else { return }
+        let duration = item.duration.seconds
+        guard duration.isFinite, duration > 0 else { return }
+        if currentMode == .shortClips, segmentStart == nil {
+            // ~25% in, ~20 s long; short trailers just loop
+            // whole (segment = full file).
+            if duration > 30 {
+                let start = duration * 0.25
+                segmentStart = start
+                segmentEnd = min(start + 20, duration - 0.5)
+                seek(to: start)
+                return
+            }
+            segmentStart = 0
+            segmentEnd = duration
+        }
+        if let segmentEnd, let segmentStart,
+           currentSeconds >= segmentEnd {
+            seek(to: segmentStart)
+        }
+    }
+
+    private func seek(to seconds: Double) {
+        guard let player else { return }
+        seeking = true
+        player.seek(
+            to: CMTime(seconds: seconds,
+                       preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: CMTime(seconds: 0.5,
+                                   preferredTimescale: 600)
+        ) { [weak self] _ in
+            self?.seeking = false
+            self?.player?.play()
+        }
+    }
+
+    @objc private func itemDidFinish() {
+        // Full-trailer mode (and short files): loop whole.
+        seek(to: segmentStart ?? 0)
+    }
+
+    func stop() {
+        NotificationCenter.default.removeObserver(self)
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        (layer as? AVPlayerLayer)?.player = nil
+        player = nil
+        currentURL = nil
+        currentHeaders = [:]
+        currentMode = .off
+        segmentStart = nil
+        segmentEnd = nil
+        seeking = false
+    }
 }

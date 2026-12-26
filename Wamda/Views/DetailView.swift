@@ -134,6 +134,19 @@ struct DetailView: View {
     /// TMDB/TVmaze via DiscoveryService; empty = main
     /// poster/backdrop everywhere (fallback).
     @State private var seasonPosters: [Int: String] = [:]
+    /// Dynamic work colour (build 42): vibrant colour
+    /// extracted from the CURRENT poster (season poster
+    /// when one is showing), detail page only. The URL it
+    /// was extracted from guards against a stale colour
+    /// surviving a season/title switch.
+    @State private var extractedWorkColor: WorkColorValue?
+    @State private var extractedWorkColorURL: String?
+    /// Work's country (build 42), Arabic display name from
+    /// TMDB origin/production country; nil hides the row.
+    @State private var countryName: String?
+    /// «☰ مشابه» overlay panel (build 42).
+    @State private var showSimilar = false
+    @FocusState private var similarCloseFocused: Bool
     // Discovery extras (cast / similar / Arabic subtitles)
     @State private var castMembers: [PersonCredit] = []
     @State private var castLoaded = false
@@ -183,7 +196,7 @@ struct DetailView: View {
     @State private var mySettingsNote: String?
     @State private var didSetInitialFocus = false
     enum DetailAction: Hashable {
-        case play, source, trailer, myList, like, dislike, watched
+        case play, source, trailer, myList, like, dislike, watched, similar
     }
 
     /// Persisted verdict (Profile.verdicts via AppStore.setVerdict);
@@ -1085,13 +1098,17 @@ struct DetailView: View {
         // While the sources panel is open the page underneath
         // leaves the focus path entirely, so directional
         // presses can never land behind the panel.
-        .disabled(showSourcesPanel)
+        .disabled(showSourcesPanel || showSimilar)
         .background { detailBackdrop }
         .overlay {
             if showSourcesPanel {
                 sourcesPanel
                     .transition(.move(edge: .leading)
                         .combined(with: .opacity))
+            }
+            if showSimilar {
+                similarPanel
+                    .transition(.opacity)
             }
         }
         // Menu/back closes the sources panel first (focus
@@ -1101,6 +1118,8 @@ struct DetailView: View {
         .onExitCommand {
             if showSourcesPanel {
                 closeSourcesPanel()
+            } else if showSimilar {
+                closeSimilar()
             } else {
                 dismiss()
             }
@@ -1112,6 +1131,8 @@ struct DetailView: View {
                        onPreviousEpisode: previousVideo == nil
                            ? nil : { moveToEpisode(previousVideo) })
                 .environmentObject(store)
+                .environment(\.detailWorkTint, nil)
+                .environment(\.detailWorkOnTint, nil)
         }
         .sheet(isPresented: $showComparison) {
             ServerComparisonView(
@@ -1121,6 +1142,8 @@ struct DetailView: View {
                 playStream(ranked.stream, addonName: ranked.addonName, addonID: ranked.addonID)
             }
             .environmentObject(store)
+            .environment(\.detailWorkTint, nil)
+            .environment(\.detailWorkOnTint, nil)
         }
         .task {
             // Automatic Trakt pull when opening a title (debounced).
@@ -1164,6 +1187,10 @@ struct DetailView: View {
             selectedSeason = nil
             selectedVideoID = nil
             seasonPosters = [:]
+            extractedWorkColor = nil
+            extractedWorkColorURL = nil
+            countryName = nil
+            showSimilar = false
             refreshDefaultEpisode()
         }
         .onChange(of: focusedAction) { _, action in
@@ -1193,7 +1220,8 @@ struct DetailView: View {
             // the open page; a per-title chip override stands.
             loadGlobalFilters()
             refreshRankedCache()
-            if store.settings.trailerPreviewDelay.seconds == nil {
+            if store.settings.trailerPreviewDelay.seconds == nil
+                || store.settings.focusPreviewMode == .off {
                 stopTrailerPreview()
             }
         }
@@ -1221,6 +1249,7 @@ struct DetailView: View {
             pendingAutoPlayNext = false
             pendingStreamFocus = false
             showSourcesPanel = false
+            showSimilar = false
             pendingUncachedKey = nil
             debridStatus = nil
             subtitleRestoredKey = nil
@@ -1264,7 +1293,9 @@ struct DetailView: View {
             }
         }
         .task(id: detailRetryToken) { await loadDetail() }
-        // Season posters for the poster/banner switch;
+        // Season posters for the poster switch ONLY
+        // (build 42: the banner stays the official
+        // backdrop, it no longer follows the season);
         // keyed on the IMDb id too so a detail answer that
         // supplies it re-runs the lookup once.
         .task(id: "seasonPosters|\(preview.id)|\(detail?.resolvedIMDbID ?? preview.resolvedIMDbID ?? "")") {
@@ -1290,6 +1321,22 @@ struct DetailView: View {
         .task(id: "\(canonicalStreamType)|\(streamRequestID ?? "-")|\(streamsRetryToken)|\(store.activeProfileID)") {
             await loadStreams()
         }
+        // Dynamic work colour follows the CURRENT poster:
+        // switching season (new season poster) re-extracts.
+        .task(id: currentPosterURL ?? "") {
+            await loadWorkColor()
+        }
+        .task(id: countryTaskID) {
+            await loadCountry()
+        }
+        // Work colour lives in the environment of THIS page
+        // only (labels + focus style read it); the player
+        // cover and comparison sheet reset it above, and
+        // Home/top-nav never see it.
+        .environment(\.detailWorkTint, workColor)
+        .environment(\.detailWorkOnTint, workOnColor)
+        .animation(.easeInOut(duration: 0.5),
+                   value: workColorValue)
     }
 
     // MARK: Sources panel (side overlay)
@@ -1332,6 +1379,30 @@ struct DetailView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             guard !showSourcesPanel, playback == nil else { return }
             applySourcesReturnFocus()
+        }
+    }
+
+    /// «☰ مشابه»: overlay over this same work; Menu/back
+    /// closes it (root onExitCommand) and focus returns to
+    /// the pill, so the user lands exactly where they were.
+    private func openSimilar() {
+        stopTrailerPreview()
+        withAnimation(.easeOut(duration: 0.25)) {
+            showSimilar = true
+        }
+        DispatchQueue.main.async {
+            if showSimilar { similarCloseFocused = true }
+        }
+    }
+
+    private func closeSimilar() {
+        guard showSimilar else { return }
+        withAnimation(.easeOut(duration: 0.25)) {
+            showSimilar = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard !showSimilar, playback == nil else { return }
+            focusedAction = .similar
         }
     }
 
@@ -1480,7 +1551,9 @@ struct DetailView: View {
     /// the focus path or swallow remote presses.
     /// Poster of the currently selected season, when the
     /// source provided one and it differs from the main
-    /// poster; nil keeps the main poster/backdrop.
+    /// poster; nil keeps the main poster. Build 42: this
+    /// drives the POSTER only — the banner/backdrop always
+    /// stays the official backdrop.
     private var activeSeasonPosterURL: String? {
         guard isSeries,
               let url = seasonPosters[activeSeason],
@@ -1502,29 +1575,16 @@ struct DetailView: View {
                         maxPixelSize: 3840,
                         contentMode: .fit)
                 .ignoresSafeArea()
-            // Season banner: the selected season's poster
-            // extended full-screen (TMDB/TVmaze have no
-            // wide season backdrop) under the same scrims,
-            // crossfading over the main backdrop. Top
-            // alignment keeps faces/title in frame.
-            if let seasonPoster = activeSeasonPosterURL {
-                PosterImage(urlString: seasonPoster,
-                            title: meta.name,
-                            kind: .backdrop,
-                            qualityOverride: .uhd4k,
-                            maxPixelSize: 1920,
-                            showsPlaceholder: false,
-                            contentMode: .fill,
-                            imageAlignment: .top)
-                    .ignoresSafeArea()
-                    .id(seasonPoster)
-                    .transition(.opacity)
-            }
+            // Build 42: NO season banner. The banner is
+            // always the official backdrop above; only the
+            // poster card follows the selected season.
             if trailerPreviewActive,
                let trailer = effectiveDirectTrailer,
                let url = trailer.url.flatMap(URL.init(string:)) {
-                TrailerPreviewView(url: url,
-                                   headers: trailer.requestHeaders)
+                FocusTrailerPreviewView(
+                    url: url,
+                    headers: trailer.requestHeaders,
+                    mode: store.settings.focusPreviewMode)
                     .ignoresSafeArea()
                     .transition(.opacity)
             }
@@ -1545,11 +1605,165 @@ struct DetailView: View {
                 endPoint: UnitPoint(x: 0.42, y: 0.5))
                 .ignoresSafeArea()
         }
-        .animation(.easeInOut(duration: 0.7),
-                   value: activeSeasonPosterURL)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+
+    // MARK: Dynamic work colour + country (build 42)
+
+    /// Poster currently on screen: the selected season's
+    /// poster when it has one, else the main poster.
+    private var currentPosterURL: String? {
+        activeSeasonPosterURL ?? meta.poster
+    }
+
+    /// Extracted colour for the current poster, else the
+    /// current (gold) focus colour as fallback.
+    private var workColorValue: WorkColorValue {
+        if let extractedWorkColor,
+           extractedWorkColorURL == currentPosterURL {
+            return extractedWorkColor.adjusted
+        }
+        return WorkColorValue(red: 233 / 255, green: 196 / 255,
+                              blue: 106 / 255)
+    }
+    private var workColor: Color { workColorValue.color }
+    /// Readable text/glyph colour on top of `workColor`.
+    private var workOnColor: Color { workColorValue.onColor }
+    /// Brighter variant for text on the dark page
+    /// (finished-episode titles).
+    private var workTextColor: Color { workColorValue.textColor }
+
+    @MainActor
+    private func loadWorkColor() async {
+        guard let url = currentPosterURL, !url.isEmpty else {
+            extractedWorkColor = nil
+            extractedWorkColorURL = nil
+            return
+        }
+        if extractedWorkColorURL == url,
+           extractedWorkColor != nil { return }
+        if let cached = WorkColorExtractor.cached(for: url) {
+            extractedWorkColor = cached
+            extractedWorkColorURL = url
+            return
+        }
+        // Small decode through the existing artwork cache;
+        // sampling itself is a 40x60 pass (WorkColorExtractor).
+        let image = await ArtworkImageCache.shared.image(
+            urlString: url, maxPixelSize: 200)
+        guard !Task.isCancelled,
+              currentPosterURL == url else { return }
+        let value = image.flatMap {
+            WorkColorExtractor.extract(from: $0)
+        }
+        if let value {
+            WorkColorExtractor.store(value, for: url)
+        }
+        // nil = extraction failed: fallback colour shows.
+        extractedWorkColor = value
+        extractedWorkColorURL = url
+    }
+
+    private var countryTaskID: String {
+        "country|\(preview.id)"
+            + "|\(detail?.resolvedIMDbID ?? preview.resolvedIMDbID ?? "")"
+            + "|\(store.settings.language.rawValue)"
+    }
+
+    /// Country from TMDB (the add-on model has no country
+    /// field): origin_country first, else the first
+    /// production country. Uses the existing token helpers;
+    /// no token / no mapping = row stays hidden.
+    @MainActor
+    private func loadCountry() async {
+        let kind: String
+        switch preview.type {
+        case "series": kind = "tv"
+        case "movie": kind = "movie"
+        default: return
+        }
+        guard let token = DiscoveryService.tmdbToken()
+        else { return }
+        var tmdbID = await DiscoveryService.resolveTMDBID(
+            metaID: preview.id, type: preview.type, token: token)
+        if tmdbID == nil,
+           let imdbID = detail?.resolvedIMDbID
+               ?? preview.resolvedIMDbID {
+            tmdbID = await DiscoveryService.resolveTMDBID(
+                metaID: imdbID, type: preview.type, token: token)
+        }
+        guard let tmdbID,
+              let json = await DiscoveryService.tmdbGET(
+                path: "/\(kind)/\(tmdbID)", token: token),
+              !Task.isCancelled else { return }
+        let production = json["production_countries"]
+            as? [[String: Any]] ?? []
+        var code = (json["origin_country"] as? [String])?.first
+        if code == nil {
+            code = production.first?["iso_3166_1"] as? String
+        }
+        let englishName = production.first {
+            ($0["iso_3166_1"] as? String) == code
+        }?["name"] as? String
+            ?? production.first?["name"] as? String
+        if let code, code.count == 2 {
+            countryName = Self.countryDisplayName(
+                code: code.uppercased(),
+                englishName: englishName,
+                arabic: store.settings.language == .arabic)
+        } else if let englishName, !englishName.isEmpty {
+            countryName = englishName
+        }
+    }
+
+    /// ISO code -> Arabic country name (common overrides,
+    /// then the system Arabic locale, then TMDB's English).
+    private static func countryDisplayName(
+        code: String, englishName: String?, arabic: Bool
+    ) -> String? {
+        guard arabic else {
+            return englishName
+                ?? Locale(identifier: "en")
+                    .localizedString(forRegionCode: code)
+        }
+        let overrides: [String: String] = [
+            "GB": "المملكة المتحدة", "US": "الولايات المتحدة",
+            "KR": "كوريا الجنوبية", "KP": "كوريا الشمالية",
+            "RU": "روسيا", "TR": "تركيا", "IR": "إيران",
+            "SA": "السعودية", "AE": "الإمارات",
+            "EG": "مصر", "LB": "لبنان", "SY": "سوريا",
+            "IQ": "العراق", "JO": "الأردن", "KW": "الكويت",
+            "QA": "قطر", "BH": "البحرين", "OM": "عُمان",
+            "YE": "اليمن", "PS": "فلسطين", "MA": "المغرب",
+            "DZ": "الجزائر", "TN": "تونس", "LY": "ليبيا",
+            "SD": "السودان", "IN": "الهند", "PK": "باكستان",
+            "JP": "اليابان", "CN": "الصين", "HK": "هونغ كونغ",
+            "TW": "تايوان", "TH": "تايلاند",
+            "ID": "إندونيسيا", "MY": "ماليزيا",
+            "PH": "الفلبين", "VN": "فيتنام",
+            "FR": "فرنسا", "DE": "ألمانيا", "IT": "إيطاليا",
+            "ES": "إسبانيا", "PT": "البرتغال",
+            "NL": "هولندا", "BE": "بلجيكا", "CH": "سويسرا",
+            "AT": "النمسا", "SE": "السويد", "NO": "النرويج",
+            "DK": "الدنمارك", "FI": "فنلندا",
+            "IE": "أيرلندا", "IS": "آيسلندا",
+            "PL": "بولندا", "CZ": "التشيك", "HU": "المجر",
+            "GR": "اليونان", "UA": "أوكرانيا",
+            "CA": "كندا", "MX": "المكسيك",
+            "BR": "البرازيل", "AR": "الأرجنتين",
+            "AU": "أستراليا", "NZ": "نيوزيلندا",
+            "ZA": "جنوب أفريقيا", "NG": "نيجيريا",
+            "KE": "كينيا", "IL": "إسرائيل",
+        ]
+        if let name = overrides[code] { return name }
+        if let name = Locale(identifier: "ar")
+            .localizedString(forRegionCode: code),
+           !name.isEmpty {
+            return name
+        }
+        return englishName
     }
 
     // MARK: Header (reference layout over full-screen backdrop)
@@ -1738,6 +1952,13 @@ struct DetailView: View {
                 .foregroundColor(Color.white.opacity(0.92))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 1320, alignment: .leading)
+            }
+            if let countryName {
+                Label(countryName, systemImage: "globe")
+                    .font(.readex(size: 27, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.85))
+                    .lineLimit(1)
+                    .frame(maxWidth: 1320, alignment: .leading)
             }
             if let secondaryMetaLine {
                 Text(secondaryMetaLine)
@@ -1945,7 +2166,7 @@ struct DetailView: View {
 
     /// One row of circular icon-only actions (reference order):
     /// play, trailer, المصدر/info (source list), add-to-list,
-    /// watched (eye), like, dislike. Play is
+    /// watched (checkmark), like, dislike. Play is
     /// NEVER disabled — a disabled button is unfocusable on tvOS,
     /// which is why Play could not be reached while streams were
     /// loading or filtered out; tapping it explains/scrolls
@@ -1975,7 +2196,7 @@ struct DetailView: View {
                         symbol: "play.fill", palette: store.palette,
                         isPrimary: true, isActive: false)
                 }
-                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
                 .focused($focusedAction, equals: .play)
                 .accessibilityLabel(store.settings.playerPreference
                     == .externalInfuse
@@ -1994,7 +2215,7 @@ struct DetailView: View {
                         palette: store.palette,
                         isPrimary: false, isActive: false)
                 }
-                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
                 .focused($focusedAction, equals: .source)
                 .accessibilityLabel(store.tr("المصدر", "Source"))
 
@@ -2019,18 +2240,18 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: store.isInMyList(metaID: preview.id))
                 }
-                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
                 .focused($focusedAction, equals: .myList)
                 .accessibilityLabel(
                     store.isInMyList(metaID: preview.id)
                         ? store.tr("في قائمتي", "In My List")
                         : store.tr("إضافة للقائمة", "Add to List"))
 
-                // علّم كمشاهَد — eye icon.
+                // علّم كمشاهَد — checkmark icon (build 42, no eye).
                 Button {
                     if let activeVideo {
                         // Otherwise the default jumps to the next
-                        // episode and the eye looks un-toggled.
+                        // episode and the mark looks un-toggled.
                         selectedVideoID = activeVideo.id
                         toggleEpisodeWatched(activeVideo)
                     } else {
@@ -2039,12 +2260,13 @@ struct DetailView: View {
                 } label: {
                     DetailIconLabel(
                         symbol: activeWatched
-                            ? "eye.fill" : "eye",
+                            ? "checkmark.circle.fill"
+                            : "checkmark.circle",
                         palette: store.palette,
                         isPrimary: false,
                         isActive: activeWatched)
                 }
-                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
                 .focused($focusedAction, equals: .watched)
                 .accessibilityLabel(
                     activeWatched
@@ -2064,7 +2286,7 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: verdict == .like)
                 }
-                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
                 .focused($focusedAction, equals: .like)
                 .accessibilityLabel(store.tr("أعجبني", "Like"))
 
@@ -2078,9 +2300,23 @@ struct DetailView: View {
                         isPrimary: false,
                         isActive: verdict == .dislike)
                 }
-                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
                 .focused($focusedAction, equals: .dislike)
                 .accessibilityLabel(store.tr("ما أعجبني", "Dislike"))
+
+                // «☰ مشابه» pill (build 42, option 1): work
+                // colour, same height as the unified round
+                // buttons, opens similar works over this page.
+                Button {
+                    openSimilar()
+                } label: {
+                    SimilarPillLabel(
+                        title: store.tr("مشابه", "Similar"))
+                }
+                .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
+                .focused($focusedAction, equals: .similar)
+                .accessibilityLabel(store.tr(
+                    "أعمال مشابهة", "Similar titles"))
 
                 Spacer(minLength: 0)
             }
@@ -2155,7 +2391,7 @@ struct DetailView: View {
                 symbol: "video.fill", palette: store.palette,
                 isPrimary: false, isActive: hasTrailer)
         }
-        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 56, scale: 1.05))
+        .buttonStyle(SnowyGlassFocusButtonStyle(cornerRadius: 48, scale: 1.05))
         .focused($focusedAction, equals: .trailer)
         .accessibilityLabel(store.tr("الإعلان", "Trailer"))
         .onChange(of: focusedAction) { _, focused in
@@ -2194,7 +2430,8 @@ struct DetailView: View {
     /// extracting the stream would break YouTube's terms.
     private func scheduleTrailerPreview() {
         trailerFocusTask?.cancel()
-        guard let delay = store.settings
+        guard store.settings.focusPreviewMode != .off,
+              let delay = store.settings
                 .trailerPreviewDelay.seconds,
               playback == nil else {
             return
@@ -2850,16 +3087,17 @@ struct DetailView: View {
                                 .frame(width: 480, height: 270)
                                 .allowsHitTesting(false)
                         }
-                        // Watched mark overlaid on top of the card.
+                        // Watched mark (build 42): checkmark
+                        // ONLY — the eye is gone — in the
+                        // work colour.
                         if watched {
-                            Image(systemName: "eye.fill")
+                            Image(systemName: "checkmark")
                                 .font(.system(size: 30,
                                               weight: .bold))
-                                .foregroundColor(.black)
+                                .foregroundColor(workOnColor)
                                 .padding(14)
                                 .background(
-                                    Circle().fill(
-                                        Color.white))
+                                    Circle().fill(workColor))
                                 .padding(16)
                                 .accessibilityLabel(store.tr(
                                     "مشاهَدة", "Watched"))
@@ -2868,7 +3106,7 @@ struct DetailView: View {
                             VStack {
                                 Spacer()
                                 ProgressView(value: progress)
-                                    .tint(Color.white)
+                                    .tint(workColor)
                                     .padding(.horizontal, 16)
                                     .padding(.bottom, 12)
                             }
@@ -2877,7 +3115,10 @@ struct DetailView: View {
                     }
                     .frame(width: 480, height: 270)
                     .cornerRadius(18)
-                    // Selected marker is a small snow check, NOT
+                    // Same gloss sweep as focused posters
+                    // (build 42), focused state only.
+                    .overlay { EpisodeCardShine() }
+                    // Selected marker is a small check, NOT
                     // a ring: the focus ring is the only ring
                     // on the page (items 5/8), so a selected +
                     // focused card never shows two outlines.
@@ -2886,7 +3127,7 @@ struct DetailView: View {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 34,
                                               weight: .bold))
-                                .foregroundColor(.white)
+                                .foregroundColor(workColor)
                                 .background(Circle().fill(
                                     Color.black.opacity(0.55)))
                                 .padding(14)
@@ -2903,7 +3144,11 @@ struct DetailView: View {
                          : "\(video.episodeNumber ?? 0). "
                             + video.displayTitle)
                         .font(.readex(size: 30, weight: .semibold))
-                        .foregroundColor(store.palette.primaryText)
+                        // Finished episode: title in the
+                        // work colour (build 42).
+                        .foregroundColor(watched
+                            ? workTextColor
+                            : store.palette.primaryText)
                         .lineLimit(2)
                         .minimumScaleFactor(0.85)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2964,7 +3209,7 @@ struct DetailView: View {
                       ? store.tr("علّم كغير مشاهَدة",
                                  "Mark Unwatched")
                       : store.tr("علّم كمشاهَدة", "Mark Watched"),
-                      systemImage: watched ? "eye.slash" : "eye.fill")
+                      systemImage: watched ? "xmark.circle" : "checkmark.circle.fill")
             }
         }
     }
@@ -3157,6 +3402,105 @@ struct DetailView: View {
                     .foregroundColor(.white.opacity(0.7))
             }
         }
+    }
+
+    /// «مشابه» overlay: focusable poster grid over this
+    /// work, using the already-loaded similar titles
+    /// (DiscoveryService TMDB recommendations/similar, or
+    /// add-on genre matches). Selecting a poster pushes
+    /// its detail page; Menu/back closes the panel first
+    /// (root onExitCommand) and returns focus to the pill.
+    private var similarPanel: some View {
+        ZStack {
+            Color.black.opacity(0.78)
+                .ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 24) {
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(store.tr("مشابه", "Similar"))
+                            .font(.readex(size: 40, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(store.tr(
+                            "أعمال تشبه \(meta.name)",
+                            "Titles like \(meta.name)"))
+                            .font(.readex(size: 27))
+                            .foregroundColor(
+                                Color.white.opacity(0.7))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        closeSimilar()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 28,
+                                          weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 72, height: 72)
+                            .background(Circle().fill(
+                                Color.white.opacity(0.14)))
+                    }
+                    .buttonStyle(SnowyGlassFocusButtonStyle(
+                        cornerRadius: 36, scale: 1.05))
+                    .focused($similarCloseFocused)
+                    .accessibilityLabel(store.tr(
+                        "إغلاق المشابه", "Close Similar"))
+                }
+                if !similarTitles.isEmpty {
+                    ScrollView {
+                        LazyVGrid(
+                            columns: WamdaMetrics
+                                .posterGridColumns(store.settings),
+                            spacing: WamdaMetrics.itemSpacing
+                        ) {
+                            ForEach(similarTitles,
+                                    id: \.typeScopedID) { item in
+                                NavigationLink(value: item) {
+                                    PosterCard(
+                                        meta: item,
+                                        showsTitleBelow: false)
+                                }
+                                .buttonStyle(
+                                    WamdaPosterFocusButtonStyle())
+                            }
+                        }
+                        .padding(.vertical, 16)
+                        .padding(.horizontal, 8)
+                    }
+                    // Poster grids scroll LTR like poster
+                    // rows (focus geometry); the header above
+                    // follows the UI language.
+                    .environment(\.layoutDirection, .leftToRight)
+                    .focusSection()
+                } else if !similarLoaded {
+                    HStack(spacing: 16) {
+                        ProgressView()
+                        Text(store.tr(
+                            "جارٍ جلب الأعمال المشابهة…",
+                            "Loading similar titles…"))
+                            .font(.readex(size: 27))
+                            .foregroundColor(.white)
+                    }
+                    Spacer(minLength: 0)
+                } else {
+                    Text(store.tr(
+                        "ما لقينا عناوين مشابهة من إضافاتك لهذا العمل.",
+                        "No similar titles found from your add-ons for this title."))
+                        .font(.readex(size: 27))
+                        .foregroundColor(.white.opacity(0.7))
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.vertical, WamdaMetrics.verticalMargin)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: .topLeading)
+            .environment(\.layoutDirection,
+                         store.settings.language.layoutDirection)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
     }
 
     // MARK: Streams
@@ -3991,7 +4335,8 @@ struct DetailView: View {
     /// audio, channels), the ⚡/⌛ + «سيرفر 4K» line under
     /// them, Arabic-labelled detail lines right-aligned
     /// (الدقة/الجودة/الترميز، الصورة، الصوت/القنوات، الحجم،
-    /// المنصة — technical values always English: 4K, REMUX,
+    /// لغة الحوار/الترجمة المدمجة، المنصة — technical values
+    /// always English: 4K, REMUX,
     /// HEVC, Dolby Vision, DTS-HD MA, GB), and a bottom row
     /// with the add-on name left and ▶ right. Lines the
     /// add-on didn't state are omitted, as on the photo's
@@ -4013,9 +4358,11 @@ struct DetailView: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                if lines.isEmpty {
-                    // Nothing parsed: fall back to what the
-                    // add-on sent so the row is never blank.
+                if lines.count <= 1 {
+                    // Nothing parsed beyond the always-shown
+                    // language line: fall back to what the
+                    // add-on sent so the row is never blank,
+                    // with that line under it.
                     Text(stream.displayName)
                         .font(.readex(size: 27))
                         .foregroundColor(.white.opacity(0.92))
@@ -4030,6 +4377,18 @@ struct DetailView: View {
                             .foregroundColor(.white.opacity(0.85))
                             .multilineTextAlignment(.trailing)
                             .lineLimit(4)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .trailing)
+                    }
+                    if let languageLine = lines.first {
+                        Text(languageLine)
+                            .font(.readex(size: 27,
+                                          weight: .medium))
+                            .foregroundColor(
+                                .white.opacity(0.95))
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity,
                                    alignment: .trailing)
                     }
@@ -4167,7 +4526,9 @@ struct DetailView: View {
     }
 
     /// Detail lines in the photo's exact order, Arabic labels
-    /// with English technical values; unstated lines omitted.
+    /// with English technical values; unstated lines omitted,
+    /// except the dialogue/subtitle line under «الحجم», which
+    /// always shows («غير معروف» when unstated).
     private func streamDetailLines(_ info: StreamInfo) -> [String] {
         // Isolate English values so bidi ordering inside the
         // Arabic line can't scramble "71.2 GB" / "Movies Anywhere".
@@ -4215,12 +4576,81 @@ struct DetailView: View {
             lines.append("💾 " + store.tr("الحجم: \(en(size))",
                                          "Size: \(size)"))
         }
+        // Dialogue language + embedded subtitles, always
+        // shown under «الحجم»: «غير معروف» when the add-on
+        // stated neither, never a guess.
+        lines.append(streamLanguageLine(info))
         if !info.platformLabel.isEmpty {
             lines.append("🧩 " + store.tr(
                 "المنصة: \(en(info.platformLabel))",
                 "Platform: \(info.platformLabel)"))
         }
         return lines
+    }
+
+    /// «لغة الحوار: الإنجليزية | الترجمة المدمجة: العربية» —
+    /// same line style as الدقة/الصوت/الحجم. Values come
+    /// only from what the add-on stated in the stream
+    /// name/title/description (StreamParser.parseLanguages);
+    /// unstated dialogue or subtitles read «غير معروف»,
+    /// a stated subtitle track with no stated language
+    /// reads «موجودة (اللغة غير معروفة)», and an explicit
+    /// "no subs" reads «لا توجد». Title-level external
+    /// subtitle files are not claimed here: they are not
+    /// per-stream and not embedded.
+    private func streamLanguageLine(_ info: StreamInfo) -> String {
+        let arabic = store.settings.language == .arabic
+        func names(_ codes: [String], limit: Int) -> String {
+            var result = codes.prefix(limit)
+                .map { StreamLanguage.name(code: $0,
+                                           arabic: arabic) }
+                .joined(separator: arabic ? "، " : ", ")
+            if codes.count > limit {
+                result += " +\(codes.count - limit)"
+            }
+            return result
+        }
+        let dialogue: String
+        if !info.audioLanguageCodes.isEmpty {
+            var value = names(info.audioLanguageCodes, limit: 3)
+            if info.isDubbed {
+                value += store.tr(" (مدبلج)", " (Dubbed)")
+            }
+            if info.isMultiAudio {
+                value += store.tr(" (متعددة)", " (Multiple)")
+            } else if info.isDualAudio {
+                value += store.tr(" (مزدوجة)", " (Dual)")
+            }
+            dialogue = value
+        } else if info.isMultiAudio {
+            dialogue = store.tr("متعددة", "Multiple")
+        } else if info.isDualAudio {
+            dialogue = store.tr("مزدوجة", "Dual")
+        } else if info.isDubbed {
+            dialogue = store.tr("مدبلج — اللغة غير معروفة",
+                                "Dubbed — language unknown")
+        } else if info.hasOriginalLanguageHint {
+            dialogue = store.tr("الأصلية", "Original")
+        } else {
+            dialogue = store.tr("غير معروف", "Unknown")
+        }
+        let subtitles: String
+        if !info.subtitleLanguageCodes.isEmpty {
+            subtitles = names(info.subtitleLanguageCodes,
+                              limit: 4)
+        } else if info.isMultiSubtitles {
+            subtitles = store.tr("متعددة", "Multiple")
+        } else if info.hasSubtitleHint {
+            subtitles = store.tr("موجودة (اللغة غير معروفة)",
+                                 "Available (language unknown)")
+        } else if info.subtitlesExplicitlyNone {
+            subtitles = store.tr("لا توجد", "None")
+        } else {
+            subtitles = store.tr("غير معروف", "Unknown")
+        }
+        return "🗣️ " + store.tr(
+            "لغة الحوار: \(dialogue) | الترجمة المدمجة: \(subtitles)",
+            "Dialogue: \(dialogue) | Embedded Subtitles: \(subtitles)")
     }
 
     /// Only the states the photo can't express: a torrent with
@@ -4731,6 +5161,10 @@ struct SnowyGlassFocusButtonStyle: ButtonStyle {
 
     private struct SnowyBody: View {
         @Environment(\.isFocused) private var isFocused
+        /// Dynamic work colour, set ONLY by DetailView
+        /// (build 42). Nil everywhere else (player), where
+        /// the unified warm-gold ring below is unchanged.
+        @Environment(\.detailWorkTint) private var workTint
         let configuration: ButtonStyleConfiguration
         let cornerRadius: CGFloat
         let scale: CGFloat
@@ -4738,30 +5172,33 @@ struct SnowyGlassFocusButtonStyle: ButtonStyle {
         var body: some View {
             let shape = RoundedRectangle(
                 cornerRadius: cornerRadius, style: .continuous)
+            let gold = Color(red: 233 / 255, green: 196 / 255,
+                             blue: 106 / 255)
             configuration.label
                 .focusEffectDisabled()
                 .background {
                     if isFocused {
                         shape.fill(.ultraThinMaterial)
                             .overlay(shape.fill(
-                                Color.white.opacity(0.20)))
+                                workTint?.opacity(0.38)
+                                    ?? Color.white.opacity(0.20)))
                     }
                 }
                 .overlay(
                     shape.stroke(
-                        // Unified warm-gold focus (Dexter
-                        // poster edges), follows cursor only.
-                        isFocused
-                            ? Color(red: 233 / 255,
-                                    green: 196 / 255,
-                                    blue: 106 / 255)
-                            : Color.clear,
+                        // Detail (work tint present): NO
+                        // cursor outline ring at all — the
+                        // work-colour fill change above is
+                        // the focus indicator (build 42,
+                        // season chips included). Outside
+                        // detail: unified warm-gold focus
+                        // (Dexter poster edges), cursor only.
+                        isFocused && workTint == nil
+                            ? gold : Color.clear,
                         lineWidth: 3))
                 .shadow(color: isFocused
-                            ? Color(red: 233 / 255,
-                                    green: 196 / 255,
-                                    blue: 106 / 255)
-                                .opacity(0.35) : .clear,
+                            ? (workTint ?? gold).opacity(0.40)
+                            : .clear,
                         radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98
@@ -4788,11 +5225,15 @@ struct DetailFocusRing<Content: View>: View {
     var body: some View { content() }
 }
 
-/// Circular icon-only action label. Static frosted glass; the
-/// primary (Play) button is a larger snow disc with a dark
-/// glyph. Focus is drawn only by SnowyGlassFocusButtonStyle.
+/// Circular icon-only action label. Build 42: EVERY
+/// action button is the same diameter (96) — Play is no
+/// longer bigger — and the focused disc fills with the
+/// dynamic work colour (fill change only, no outline).
+/// `isPrimary` is kept for call-site compatibility.
 struct DetailIconLabel: View {
     @Environment(\.isFocused) private var isFocused
+    @Environment(\.detailWorkTint) private var workTint
+    @Environment(\.detailWorkOnTint) private var workOnTint
     let symbol: String
     let palette: ThemePalette
     let isPrimary: Bool
@@ -4800,30 +5241,53 @@ struct DetailIconLabel: View {
 
     var body: some View {
         Image(systemName: symbol)
-            .font(.system(size: isPrimary ? 42 : 34,
-                          weight: .semibold))
-            // Play reads white ONLY while it truly holds
-            // focus; unfocused it is glass like the rest
-            // (the always-white play was the stuck second
-            // cursor while focus sat on +).
-            .foregroundColor(isPrimary && isFocused
-                             ? .black : .white)
-            .frame(width: isPrimary ? 112 : 92,
-                   height: isPrimary ? 112 : 92)
+            .font(.system(size: 36, weight: .semibold))
+            .foregroundColor(isFocused
+                             ? (workOnTint ?? .black) : .white)
+            .frame(width: 96, height: 96)
             .background(
-                Circle().fill(isPrimary && isFocused
-                              ? Color.white
-                              : Color.white.opacity(
-                                    isActive ? 0.30 : 0.14)))
-            .overlay(
-                Circle().stroke(Color.white.opacity(0.22),
-                                lineWidth: 1))
+                Circle().fill(isFocused
+                              ? (workTint ?? Color.white)
+                              : isActive
+                                  ? (workTint?.opacity(0.38)
+                                     ?? Color.white.opacity(0.30))
+                                  : Color.white.opacity(0.14)))
+    }
+}
+
+/// «☰ مشابه» pill (build 42, option 1): icon + text,
+/// height 96 = the unified action-button diameter,
+/// always filled with the work colour; focus deepens it
+/// (fill change + the button style's scale/glow, no ring).
+struct SimilarPillLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.detailWorkTint) private var workTint
+    @Environment(\.detailWorkOnTint) private var workOnTint
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 32, weight: .bold))
+            Text(title)
+                .font(.readex(size: 30, weight: .bold))
+                .lineLimit(1)
+        }
+        .foregroundColor(workOnTint ?? .black)
+        .padding(.horizontal, 36)
+        .frame(height: 96)
+        .background(
+            Capsule().fill((workTint ?? Color.white)
+                .opacity(isFocused ? 1 : 0.82)))
     }
 }
 
 /// Pill label for secondary Detail buttons (compare/subtitles/
 /// speed): static frosted glass, no focus drawing of its own.
 struct DetailPillLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.detailWorkTint) private var workTint
+    @Environment(\.detailWorkOnTint) private var workOnTint
     let title: String
     let symbol: String
     let palette: ThemePalette
@@ -4831,23 +5295,27 @@ struct DetailPillLabel: View {
     var body: some View {
         Label(title, systemImage: symbol)
             .font(.readex(size: 27, weight: .semibold))
-            .foregroundColor(.white)
+            .foregroundColor(isFocused
+                             ? (workOnTint ?? .black) : .white)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 28)
             .frame(minWidth: 360, minHeight: 76)
             .background(
-                Capsule().fill(Color.white.opacity(0.14)))
-            .overlay(
-                Capsule().stroke(Color.white.opacity(0.22),
-                                 lineWidth: 1))
+                Capsule().fill(isFocused
+                               ? (workTint ?? Color.white)
+                               : Color.white.opacity(0.14)))
     }
 }
 
-/// Season/filter chip: selected = snow fill with dark text;
-/// focus is only the button style's snowy ring (never a second
-/// outline, never orange).
+/// Season/filter chip (build 42): selected season =
+/// dynamic work-colour fill with readable text; focus is
+/// a work-colour fill change ONLY — the cursor outline
+/// ring around the season chip is removed.
 struct SeasonChipLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.detailWorkTint) private var workTint
+    @Environment(\.detailWorkOnTint) private var workOnTint
     let title: String
     let isSelected: Bool
     let palette: ThemePalette
@@ -4855,7 +5323,8 @@ struct SeasonChipLabel: View {
     var body: some View {
         Text(title)
             .font(.readex(size: 28, weight: .semibold))
-            .foregroundColor(isSelected ? .black : .white)
+            .foregroundColor(isSelected
+                             ? (workOnTint ?? .black) : .white)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
             .padding(.horizontal, 32)
@@ -4863,11 +5332,12 @@ struct SeasonChipLabel: View {
             // Season/filter chips are never under 56 tall.
             .frame(minHeight: WamdaMetrics.chipMinHeight)
             .background(
-                Capsule().fill(isSelected ? Color.white
-                               : Color.white.opacity(0.14)))
-            .overlay(
-                Capsule().stroke(Color.white.opacity(0.22),
-                                 lineWidth: 1))
+                Capsule().fill(isSelected
+                               ? (workTint ?? Color.white)
+                               : isFocused
+                                   ? (workTint?.opacity(0.45)
+                                      ?? Color.white.opacity(0.30))
+                                   : Color.white.opacity(0.14)))
     }
 }
 
@@ -5027,6 +5497,289 @@ struct DetailClearLogoView: View {
                 failedURL = logoURL
                 if loadedURL == logoURL { image = nil }
             }
+        }
+    }
+}
+
+// MARK: Dynamic work colour (build 42, detail page only)
+
+/// Environment carrier for the work colour. DetailView is
+/// the ONLY place that sets these, so the colour cannot
+/// leak to Home/top-nav; the player cover and comparison
+/// sheet explicitly reset them to nil.
+private struct DetailWorkTintKey: EnvironmentKey {
+    static let defaultValue: Color? = nil
+}
+private struct DetailWorkOnTintKey: EnvironmentKey {
+    static let defaultValue: Color? = nil
+}
+extension EnvironmentValues {
+    var detailWorkTint: Color? {
+        get { self[DetailWorkTintKey.self] }
+        set { self[DetailWorkTintKey.self] = newValue }
+    }
+    var detailWorkOnTint: Color? {
+        get { self[DetailWorkOnTintKey.self] }
+        set { self[DetailWorkOnTintKey.self] = newValue }
+    }
+}
+
+/// One extracted poster colour (sRGB components 0...1)
+/// with the contrast adjustments the detail page needs.
+struct WorkColorValue: Equatable {
+    var red: Double
+    var green: Double
+    var blue: Double
+
+    var color: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+
+    /// Saturation/brightness normalised so the colour
+    /// reads as a fill on the dark page and carries text:
+    /// muted-but-coloured posters get lifted saturation,
+    /// near-black/near-white results are pulled into a
+    /// usable brightness band. Genuinely grey posters stay
+    /// grey (no invented hue).
+    var adjusted: WorkColorValue {
+        var (hue, saturation, brightness) = hsb
+        if saturation > 0.12 {
+            saturation = max(saturation, 0.42)
+        }
+        brightness = min(max(brightness, 0.42), 0.88)
+        return WorkColorValue(hue: hue,
+                              saturation: saturation,
+                              brightness: brightness)
+    }
+
+    /// Black or white, whichever reads on this colour.
+    var onColor: Color {
+        let luminance = 0.2126 * red + 0.7152 * green
+            + 0.0722 * blue
+        return luminance > 0.58 ? .black : .white
+    }
+
+    /// Brightened variant for text on the dark backdrop
+    /// (finished-episode titles).
+    var textColor: Color {
+        let (hue, saturation, brightness) = adjusted.hsb
+        return WorkColorValue(
+            hue: hue,
+            saturation: min(saturation, 0.85),
+            brightness: max(brightness, 0.74)).color
+    }
+
+    private var hsb: (hue: Double, saturation: Double,
+                      brightness: Double) {
+        let maxValue = max(red, green, blue)
+        let minValue = min(red, green, blue)
+        let delta = maxValue - minValue
+        var hue = 0.0
+        if delta > 0.0001 {
+            if maxValue == red {
+                hue = (green - blue) / delta
+                if hue < 0 { hue += 6 }
+            } else if maxValue == green {
+                hue = (blue - red) / delta + 2
+            } else {
+                hue = (red - green) / delta + 4
+            }
+            hue /= 6
+        }
+        let saturation = maxValue == 0 ? 0 : delta / maxValue
+        return (hue, saturation, maxValue)
+    }
+
+    init(red: Double, green: Double, blue: Double) {
+        self.red = min(max(red, 0), 1)
+        self.green = min(max(green, 0), 1)
+        self.blue = min(max(blue, 0), 1)
+    }
+
+    init(hue: Double, saturation: Double, brightness: Double) {
+        let sector = (hue - floor(hue)) * 6
+        let index = Int(floor(sector)) % 6
+        let fraction = sector - floor(sector)
+        let p = brightness * (1 - saturation)
+        let q = brightness * (1 - saturation * fraction)
+        let t = brightness * (1 - saturation * (1 - fraction))
+        switch index {
+        case 0: self.init(red: brightness, green: t, blue: p)
+        case 1: self.init(red: q, green: brightness, blue: p)
+        case 2: self.init(red: p, green: brightness, blue: t)
+        case 3: self.init(red: p, green: q, blue: brightness)
+        case 4: self.init(red: t, green: p, blue: brightness)
+        default: self.init(red: brightness, green: p, blue: q)
+        }
+    }
+}
+
+/// Vibrant/dominant colour sampling for poster artwork,
+/// cached by poster URL for the app session.
+enum WorkColorExtractor {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache:
+        [String: WorkColorValue] = [:]
+
+    static func cached(for url: String) -> WorkColorValue? {
+        lock.withLock { cache[url] }
+    }
+
+    static func store(_ value: WorkColorValue, for url: String) {
+        lock.withLock {
+            if cache.count > 200 { cache.removeAll() }
+            cache[url] = value
+        }
+    }
+
+    /// Downsamples to 40x60, buckets saturated pixels by
+    /// hue (weighted by saturation and mid brightness),
+    /// and averages the winning bucket — a blue poster
+    /// yields its blue, not the muddy whole-image average.
+    /// Posters with no vibrant pixels fall back to the
+    /// plain average (near-black/white excluded).
+    static func extract(from image: UIImage)
+        -> WorkColorValue? {
+        guard let cgImage = image.cgImage else { return nil }
+        let width = 40
+        let height = 60
+        var pixels = [UInt8](repeating: 0,
+                             count: width * height * 4)
+        let drawn: Bool = pixels.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(
+                data: buffer.baseAddress,
+                width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo
+                    .premultipliedLast.rawValue)
+            else { return false }
+            context.interpolationQuality = .low
+            context.draw(cgImage, in: CGRect(
+                x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return nil }
+
+        var binWeight = [Double](repeating: 0, count: 24)
+        var binRed = [Double](repeating: 0, count: 24)
+        var binGreen = [Double](repeating: 0, count: 24)
+        var binBlue = [Double](repeating: 0, count: 24)
+        var totalWeight = 0.0
+        var sumRed = 0.0, sumGreen = 0.0, sumBlue = 0.0
+        var counted = 0.0
+
+        var offset = 0
+        while offset + 3 < pixels.count {
+            let alpha = Double(pixels[offset + 3]) / 255
+            if alpha > 0.8 {
+                let r = Double(pixels[offset]) / 255
+                let g = Double(pixels[offset + 1]) / 255
+                let b = Double(pixels[offset + 2]) / 255
+                let maxValue = max(r, g, b)
+                let minValue = min(r, g, b)
+                let delta = maxValue - minValue
+                let saturation = maxValue == 0
+                    ? 0 : delta / maxValue
+                if maxValue > 0.06,
+                   !(maxValue > 0.96 && saturation < 0.10) {
+                    sumRed += r; sumGreen += g; sumBlue += b
+                    counted += 1
+                }
+                if saturation >= 0.28, maxValue >= 0.18 {
+                    var hue = 0.0
+                    if delta > 0.0001 {
+                        if maxValue == r {
+                            hue = (g - b) / delta
+                            if hue < 0 { hue += 6 }
+                        } else if maxValue == g {
+                            hue = (b - r) / delta + 2
+                        } else {
+                            hue = (r - g) / delta + 4
+                        }
+                        hue /= 6
+                    }
+                    let bin = min(23, Int(hue * 24))
+                    let weight = saturation * saturation
+                        * (1 - abs(maxValue - 0.62)) + 0.01
+                    binWeight[bin] += weight
+                    binRed[bin] += r * weight
+                    binGreen[bin] += g * weight
+                    binBlue[bin] += b * weight
+                    totalWeight += weight
+                }
+            }
+            offset += 4
+        }
+
+        if let best = binWeight.indices.max(by: {
+            binWeight[$0] < binWeight[$1]
+        }), totalWeight > 0,
+           binWeight[best] > totalWeight * 0.08 {
+            let weight = binWeight[best]
+            return WorkColorValue(red: binRed[best] / weight,
+                                  green: binGreen[best] / weight,
+                                  blue: binBlue[best] / weight)
+        }
+        guard counted > 0 else { return nil }
+        return WorkColorValue(red: sumRed / counted,
+                              green: sumGreen / counted,
+                              blue: sumBlue / counted)
+    }
+}
+
+/// Focused episode-card gloss: mounts the sweep only
+/// while the card genuinely holds focus (and Reduce
+/// Motion is off), exactly like focused posters.
+private struct EpisodeCardShine: View {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
+
+    var body: some View {
+        if isFocused && !reduceMotion {
+            DetailShineSweep(width: 480, height: 270,
+                             cornerRadius: 18)
+        }
+    }
+}
+
+/// Replica of Components' PosterShineSweep (private
+/// there) at the SAME level: white 0.16/0.05 sheen,
+/// 0.55-width band, 18-degree tilt, 0.9s sweep,
+/// repeating every 4.2s while focused.
+private struct DetailShineSweep: View {
+    let width: CGFloat
+    let height: CGFloat
+    var cornerRadius: CGFloat = 20
+    @State private var swept = false
+
+    var body: some View {
+        LinearGradient(
+            colors: [.clear,
+                     Color.white.opacity(0.16),
+                     Color.white.opacity(0.05),
+                     .clear],
+            startPoint: .leading, endPoint: .trailing)
+            .frame(width: width * 0.55, height: height * 1.5)
+            .rotationEffect(.degrees(18))
+            .offset(x: swept ? width * 0.95 : -width * 0.95)
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(
+                cornerRadius: cornerRadius, style: .continuous))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task { await sweepLoop() }
+    }
+
+    @MainActor
+    private func sweepLoop() async {
+        while !Task.isCancelled {
+            swept = false
+            withAnimation(.easeInOut(duration: 0.9)) {
+                swept = true
+            }
+            try? await Task.sleep(nanoseconds: 4_200_000_000)
         }
     }
 }

@@ -59,6 +59,57 @@ struct StreamInfo: Hashable {
     var sizeGB: Double? = nil
     var bitrateMbps: Double? = nil
     var languageHints: [String] = []
+    /// Dialogue/audio languages stated by the add-on, as
+    /// ISO-ish codes ("en", "hi", …) in mention order.
+    /// Empty = not stated (the card shows «غير معروف»,
+    /// never a guess).
+    var audioLanguageCodes: [String] = []
+    /// Embedded-subtitle languages stated by the add-on,
+    /// Arabic first when present. Empty = not stated.
+    var subtitleLanguageCodes: [String] = []
+    /// A subtitle track is stated (subs/hardsub/مترجم/…)
+    /// even when its language is not.
+    var hasSubtitleHint: Bool = false
+    /// The add-on explicitly states there are no subtitles
+    /// ("no subs" / «بدون ترجمة») and states no positive
+    /// subtitle signal beside it.
+    var subtitlesExplicitlyNone: Bool = false
+    var isMultiAudio: Bool = false
+    var isDualAudio: Bool = false
+    var isMultiSubtitles: Bool = false
+    /// Original-language dialogue signal: explicit
+    /// "original audio", MULTI/dual audio (the original
+    /// track rides along), subbed/VOSTFR, or English audio
+    /// on a non-dubbed release. The work's true original
+    /// language is not passed to the ranker (see
+    /// StreamRanker.rank), so English is the stand-in for
+    /// the common case; a stated non-English language
+    /// alone is neutral, never assumed dubbed or original.
+    var hasOriginalLanguageHint: Bool = false
+    /// Dubbed dialogue stated (dubbed/dub/مدبلج/Latino/VF…).
+    var isDubbed: Bool = false
+
+    var hasArabicSubtitles: Bool {
+        subtitleLanguageCodes.contains("ar")
+    }
+
+    /// Rakan's language tier inside one quality tier:
+    /// 3 = original dialogue + Arabic subtitles,
+    /// 2 = original dialogue, 1 = Arabic subtitles,
+    /// 0 = neither stated, -1 = dubbed (a dubbed source
+    /// never outranks an unstated one on subtitles alone;
+    /// MULTI/dual/original stated beside a dub keeps its
+    /// original track and is not penalised).
+    var languageTier: Int {
+        if isDubbed, !hasOriginalLanguageHint { return -1 }
+        switch (hasOriginalLanguageHint, hasArabicSubtitles) {
+        case (true, true): return 3
+        case (true, false): return 2
+        case (false, true): return 1
+        case (false, false): return 0
+        }
+    }
+
     var isCachedHint: Bool = false
     /// ⌛/⏳ stated by the add-on (not cached yet) — the card's
     /// server line shows ⌛ instead of ⚡.
@@ -82,6 +133,99 @@ struct StreamInfo: Hashable {
             result.append(String(format: "%.1f GB", sizeGB))
         }
         return result
+    }
+}
+
+/// Languages a stream name/description can state, with the
+/// whole tokens that state them (English name, release-tag
+/// code, Arabic name). Conservative on purpose: ambiguous
+/// short codes that are also words/names ("may", "ben",
+/// "pan", "mal", "per") are omitted, so an unstated
+/// language stays «غير معروف» instead of a false claim.
+enum StreamLanguage {
+    static let table:
+        [(code: String, english: String, arabic: String,
+          tokens: [String])] = [
+        ("ar", "Arabic", "العربية",
+         ["arabic", "ara", "عربي", "العربي", "عربية",
+          "العربية", "بالعربية"]),
+        ("en", "English", "الإنجليزية",
+         ["english", "eng", "إنجليزي", "انجليزي",
+          "الإنجليزية", "الانجليزية", "بالإنجليزية"]),
+        ("hi", "Hindi", "الهندية",
+         ["hindi", "hin", "الهندية", "هندي"]),
+        ("ur", "Urdu", "الأردية", ["urdu", "urd", "الأردية"]),
+        ("ta", "Tamil", "التاميلية", ["tamil", "tam"]),
+        ("te", "Telugu", "التيلوغوية", ["telugu"]),
+        ("ml", "Malayalam", "المالايالامية", ["malayalam"]),
+        ("kn", "Kannada", "الكانادية", ["kannada"]),
+        ("bn", "Bengali", "البنغالية", ["bengali", "bangla"]),
+        ("pa", "Punjabi", "البنجابية", ["punjabi"]),
+        ("ko", "Korean", "الكورية",
+         ["korean", "kor", "الكورية", "كوري"]),
+        ("ja", "Japanese", "اليابانية",
+         ["japanese", "jpn", "اليابانية", "ياباني"]),
+        ("zh", "Chinese", "الصينية",
+         ["chinese", "mandarin", "cantonese", "zho",
+          "الصينية", "صيني"]),
+        ("es", "Spanish", "الإسبانية",
+         ["spanish", "espanol", "español", "castellano",
+          "spa", "الإسبانية", "إسباني"]),
+        ("fr", "French", "الفرنسية",
+         ["french", "francais", "français", "fra", "fre",
+          "الفرنسية", "فرنسي"]),
+        ("de", "German", "الألمانية",
+         ["german", "deutsch", "deu", "ger", "الألمانية"]),
+        ("it", "Italian", "الإيطالية",
+         ["italian", "italiano", "الإيطالية"]),
+        ("pt", "Portuguese", "البرتغالية",
+         ["portuguese", "portugues", "português",
+          "pt-br", "البرتغالية"]),
+        ("ru", "Russian", "الروسية",
+         ["russian", "rus", "русский", "الروسية", "روسي"]),
+        ("tr", "Turkish", "التركية",
+         ["turkish", "turkce", "türkçe", "tur", "التركية",
+          "تركي"]),
+        ("fa", "Persian", "الفارسية",
+         ["persian", "farsi", "fas", "الفارسية"]),
+        ("nl", "Dutch", "الهولندية",
+         ["dutch", "nederlands", "nld", "dut", "الهولندية"]),
+        ("pl", "Polish", "البولندية", ["polish", "polski"]),
+        ("he", "Hebrew", "العبرية", ["hebrew", "heb", "العبرية"]),
+        ("th", "Thai", "التايلاندية", ["thai", "tha"]),
+        ("vi", "Vietnamese", "الفيتنامية", ["vietnamese"]),
+        ("uk", "Ukrainian", "الأوكرانية",
+         ["ukrainian", "ukr", "الأوكرانية"]),
+        ("el", "Greek", "اليونانية",
+         ["greek", "gre", "اليونانية"]),
+        ("id", "Indonesian", "الإندونيسية",
+         ["indonesian", "bahasa", "الإندونيسية"]),
+        ("sv", "Swedish", "السويدية", ["swedish", "swe"]),
+        ("da", "Danish", "الدنماركية", ["danish"]),
+        ("no", "Norwegian", "النرويجية", ["norwegian"]),
+        ("fi", "Finnish", "الفنلندية", ["finnish"]),
+        ("cs", "Czech", "التشيكية", ["czech", "ces", "cze"]),
+        ("hu", "Hungarian", "المجرية", ["hungarian", "hun"]),
+        ("ro", "Romanian", "الرومانية", ["romanian", "ron"]),
+        ("bg", "Bulgarian", "البلغارية", ["bulgarian", "bul"]),
+        ("hr", "Croatian", "الكرواتية", ["croatian", "hrv"]),
+        ("sr", "Serbian", "الصربية", ["serbian", "srp"]),
+    ]
+
+    static let codeByToken: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in table {
+            for token in entry.tokens where map[token] == nil {
+                map[token] = entry.code
+            }
+        }
+        return map
+    }()
+
+    static func name(code: String, arabic: Bool) -> String {
+        guard let entry = table.first(where: { $0.code == code })
+        else { return code.uppercased() }
+        return arabic ? entry.arabic : entry.english
     }
 }
 
@@ -325,18 +469,305 @@ enum StreamParser {
             // resolution beside it (initials/title words).
             || (has(["ts"]) && info.qualityRank == 0)
 
-        // Language hints (best-effort from title text)
+        // Dialogue/subtitle languages (context-aware: an
+        // "ENG" tag is audio, "Arabic Subs" is a subtitle
+        // track, "Subtitles: English, Arabic" is a list).
         // Bare "ar"/"en" are aspect-ratio / initials tokens
-        // in release names, not language evidence.
-        let languageWords: [(String, [String])] = [
-            ("ar", ["arabic", "عربي", "ara"]),
-            ("en", ["english", "eng"]),
-            ("multi", ["multi", "dual audio", "dual-audio"])
-        ]
-        for (code, words) in languageWords where has(words) {
-            info.languageHints.append(code)
+        // in release names, not language evidence; "ar"
+        // counts only beside a subtitle marker ("AR Subs").
+        let languages = parseLanguages(fields: [
+            stream.name, stream.title, stream.description
+        ].compactMap { $0 }.map { String($0.prefix(2000)) })
+        info.audioLanguageCodes = languages.audioCodes
+        info.subtitleLanguageCodes = languages.subtitleCodes
+        info.hasSubtitleHint = languages.hasSubtitleHint
+        info.subtitlesExplicitlyNone =
+            languages.subtitlesExplicitlyNone
+            && !languages.hasSubtitleHint
+            && languages.subtitleCodes.isEmpty
+        info.isMultiAudio = languages.isMultiAudio
+        info.isDualAudio = languages.isDualAudio
+        info.isMultiSubtitles = languages.isMultiSubtitles
+        info.hasOriginalLanguageHint =
+            languages.hasOriginalLanguageHint
+        info.isDubbed = languages.isDubbed
+        // Legacy hints (preferred-language scoring, the
+        // comparison table's «عربي مذكور» cell).
+        if languages.audioCodes.contains("ar")
+            || languages.subtitleCodes.contains("ar") {
+            info.languageHints.append("ar")
+        }
+        if languages.audioCodes.contains("en")
+            || languages.subtitleCodes.contains("en") {
+            info.languageHints.append("en")
+        }
+        if languages.isMultiAudio || languages.isDualAudio {
+            info.languageHints.append("multi")
         }
         return info
+    }
+
+    private struct LanguageSignals {
+        var audioCodes: [String] = []
+        var subtitleCodes: [String] = []
+        var hasSubtitleHint = false
+        var subtitlesExplicitlyNone = false
+        var isMultiAudio = false
+        var isDualAudio = false
+        var isMultiSubtitles = false
+        var hasOriginalLanguageHint = false
+        var isDubbed = false
+    }
+
+    /// Which stated languages are dialogue and which are
+    /// subtitle tracks. Per clause (line / |-separated
+    /// segment) a small state machine: an audio/subtitle
+    /// marker colours the language list after it
+    /// ("Subtitles: English, Arabic"), a marker right
+    /// after a language colours that language ("Arabic
+    /// Subs", "Hindi Dubbed"), and a bare mention falls
+    /// back to release-name convention (a language tag is
+    /// dialogue; a bare Arabic mention is the Arabic
+    /// subtitle availability these add-ons state).
+    /// Negations ("no subs", «بدون ترجمة», "not dubbed")
+    /// never count as the thing they negate. Nothing
+    /// stated = empty codes = «غير معروف» on the card.
+    private static func parseLanguages(fields: [String])
+        -> LanguageSignals {
+        var signals = LanguageSignals()
+        var explicitOriginal = false
+        let audioMarkers: Set<String> = [
+            "audio", "dubbed", "dub", "dublado", "dublaj",
+            "صوت", "الصوت", "الحوار", "مدبلج", "مدبلجة",
+            "دبلجة", "دوبلاج",
+        ]
+        let subtitleMarkers: Set<String> = [
+            "sub", "subs", "subtitle", "subtitles",
+            "subtitled", "hardsub", "hardsubs", "softsub",
+            "softsubs", "hardcoded", "ترجمة", "الترجمة",
+        ]
+        let dubMarkers: Set<String> = [
+            "dubbed", "dub", "dublado", "dublaj", "مدبلج",
+            "مدبلجة", "دبلجة", "دوبلاج",
+        ]
+        let negations: Set<String> = [
+            "no", "not", "without", "بدون", "لا", "ليس", "غير",
+            "ليست",
+        ]
+        func addAudio(_ code: String) {
+            if !signals.audioCodes.contains(code) {
+                signals.audioCodes.append(code)
+            }
+        }
+        func addSubtitle(_ code: String) {
+            signals.hasSubtitleHint = true
+            if !signals.subtitleCodes.contains(code) {
+                signals.subtitleCodes.append(code)
+            }
+        }
+
+        for field in fields {
+            let clauses = field.split(whereSeparator: {
+                $0.isNewline || $0 == "|" || $0 == "•"
+                    || $0 == "·" || $0 == ";" || $0 == "—"
+            })
+            for clause in clauses {
+                // Hyphen/colon compounds state both halves
+                // ("arabic-subs", "dual-audio",
+                // "audio:english"); a compound that is
+                // itself a language token ("pt-br") stays
+                // whole.
+                let tokens = tokenize(String(clause))
+                    .flatMap { token -> [String] in
+                        if StreamLanguage.codeByToken[token]
+                            != nil {
+                            return [token]
+                        }
+                        return token.split(
+                            whereSeparator: {
+                                $0 == "-" || $0 == ":"
+                            }).map(String.init)
+                    }
+                // "audio" / "subtitle" list state, and how
+                // many tokens since its marker (a state
+                // never colours a whole description).
+                var state: String? = nil
+                var stateAge = 100
+                var lastLanguageNegated = false
+                for (index, token) in tokens.enumerated() {
+                    stateAge += 1
+                    if stateAge > 16 { state = nil }
+                    let previous = index > 0
+                        ? tokens[index - 1] : ""
+                    let beforePrevious = index > 1
+                        ? tokens[index - 2] : ""
+                    let next = index + 1 < tokens.count
+                        ? tokens[index + 1] : ""
+                    let negated = negations.contains(previous)
+                        || (negations.contains(beforePrevious)
+                            && ["توجد", "يوجد"].contains(previous))
+
+                    // مترجم alone is the Arabic subtitle
+                    // statement («فيلم مترجم»).
+                    if token == "مترجم" || token == "مترجمة" {
+                        if !negated { addSubtitle("ar") }
+                        state = "subtitle"; stateAge = 0
+                        continue
+                    }
+                    // Subbed / VOSTFR: original dialogue
+                    // with subtitles (French for VOSTFR).
+                    if token == "subbed" {
+                        if !negated {
+                            signals.hasSubtitleHint = true
+                            explicitOriginal = true
+                        }
+                        state = "subtitle"; stateAge = 0
+                        continue
+                    }
+                    if token == "vostfr" {
+                        addSubtitle("fr")
+                        explicitOriginal = true
+                        continue
+                    }
+                    // Latino / VF are dubbed-dialogue tags.
+                    if token == "latino" {
+                        addAudio("es")
+                        signals.isDubbed = true
+                        continue
+                    }
+                    if token == "vf" || token == "vff" {
+                        addAudio("fr")
+                        signals.isDubbed = true
+                        continue
+                    }
+                    if token == "undubbed" {
+                        explicitOriginal = true
+                        continue
+                    }
+                    if token == "multi" || token == "dual" {
+                        if subtitleMarkers.contains(next) {
+                            signals.isMultiSubtitles = true
+                            signals.hasSubtitleHint = true
+                        } else if token == "multi" {
+                            signals.isMultiAudio = true
+                        } else {
+                            signals.isDualAudio = true
+                        }
+                        continue
+                    }
+                    if token == "original",
+                       (["audio", "language", "version",
+                         "soundtrack"].contains(next)
+                        || ["audio", "language"]
+                            .contains(previous)) {
+                        explicitOriginal = true
+                        continue
+                    }
+                    if token == "الأصلية" || token == "الاصلية" {
+                        explicitOriginal = true
+                        continue
+                    }
+                    // A marker after its language
+                    // ("Arabic Subs ENG", "Hindi Dubbed")
+                    // has already named its track; only a
+                    // marker before a list ("Subtitles:
+                    // Arabic, English") colours what
+                    // follows, or the ENG after "Arabic
+                    // Subs" would read as a subtitle.
+                    let previousIsLanguage =
+                        StreamLanguage.codeByToken[previous]
+                            != nil || previous == "ar"
+                    if audioMarkers.contains(token) {
+                        if dubMarkers.contains(token), !negated {
+                            signals.isDubbed = true
+                        }
+                        state = previousIsLanguage
+                            ? nil : "audio"
+                        stateAge = 0
+                        continue
+                    }
+                    if subtitleMarkers.contains(token) {
+                        if negated {
+                            // "no subs" / «بدون ترجمة عربية»:
+                            // a stated absence, not a track;
+                            // the negated state also swallows
+                            // a language named right after it.
+                            signals.subtitlesExplicitlyNone = true
+                            state = "none"; stateAge = 0
+                        } else if lastLanguageNegated,
+                                  ["sub", "subs", "subtitle",
+                                   "subtitles"].contains(token) {
+                            // "no Arabic subs" negates the
+                            // Arabic track only; whether
+                            // other subtitles exist is
+                            // unstated, so claim nothing.
+                            state = nil
+                        } else {
+                            signals.hasSubtitleHint = true
+                            state = previousIsLanguage
+                                ? nil : "subtitle"
+                            stateAge = 0
+                        }
+                        lastLanguageNegated = false
+                        continue
+                    }
+                    // "AR Subs": bare "ar" counts only
+                    // directly beside a subtitle marker.
+                    if token == "ar",
+                       subtitleMarkers.contains(next)
+                        || subtitleMarkers.contains(previous) {
+                        if !negated, state != "none" {
+                            addSubtitle("ar")
+                        }
+                        lastLanguageNegated = negated
+                        continue
+                    }
+                    guard let code =
+                        StreamLanguage.codeByToken[token]
+                    else { continue }
+                    if negated {
+                        lastLanguageNegated = true
+                        continue
+                    }
+                    // Inside a negated subtitle statement
+                    // («بدون ترجمة عربية») a bare language
+                    // is part of the negation, unless its
+                    // own marker says otherwise.
+                    if state == "none",
+                       !subtitleMarkers.contains(next),
+                       !audioMarkers.contains(next) {
+                        continue
+                    }
+                    lastLanguageNegated = false
+                    if subtitleMarkers.contains(next)
+                        || next == "subbed"
+                        || next == "مترجم" || next == "مترجمة" {
+                        addSubtitle(code)
+                    } else if audioMarkers.contains(next) {
+                        addAudio(code)
+                    } else if state == "subtitle" {
+                        addSubtitle(code)
+                    } else if state == "audio" {
+                        addAudio(code)
+                    } else if code == "ar" {
+                        addSubtitle(code)
+                    } else {
+                        addAudio(code)
+                    }
+                }
+            }
+        }
+        // Arabic first on the card, mention order otherwise.
+        if let arabic = signals.subtitleCodes
+            .firstIndex(of: "ar"), arabic > 0 {
+            signals.subtitleCodes.remove(at: arabic)
+            signals.subtitleCodes.insert("ar", at: 0)
+        }
+        signals.hasOriginalLanguageHint = explicitOriginal
+            || signals.isMultiAudio || signals.isDualAudio
+            || (signals.audioCodes.contains("en")
+                && !signals.isDubbed)
+        return signals
     }
 
     /// Release-name tokens: lowercased, split on anything that
@@ -606,6 +1037,18 @@ enum StreamRanker {
     /// Scores a stream against the user's ranking preferences.
     /// Higher is better. Streams that can neither play nor be
     /// Debrid-resolved score -infinity.
+    ///
+    /// Rakan's ranking rule is lexicographic, encoded as
+    /// bands so no preference bonus can cross them:
+    /// quality tier first (a 1080p original+Arabic-subs
+    /// source never outranks a 4K one), then the language
+    /// tier inside that quality (original+Arabic subs >
+    /// original > Arabic subs > unstated > dubbed), then
+    /// every preference below (remux/HDR/audio/size/…) as
+    /// the tiebreaker inside one quality+language tier.
+    /// Band widths: language step 2000 > the clamped
+    /// preference spread (±900), quality step 20000 > the
+    /// whole language range (-1…3) plus that spread.
     static func score(info: StreamInfo, stream: AddonStream,
                       settings: CustomizationSettings) -> Double {
         guard stream.isPlayable
@@ -713,7 +1156,15 @@ enum StreamRanker {
         if info.codecLabel == "HEVC" || info.codecLabel == "AV1" {
             score += 2
         }
-        return score
+        // Lexicographic bands (see the doc comment above):
+        // quality, then language tier, then preferences.
+        // The clamp only binds on an absurd over-cap size
+        // penalty; ordinary preference scores sit far
+        // inside ±900, so their order is unchanged.
+        let preference = min(max(score, -900), 900)
+        return Double(info.qualityRank) * 20_000
+            + Double(info.languageTier) * 2_000
+            + preference
     }
 
     /// Streams in exactly the order the add-ons returned them
@@ -752,27 +1203,44 @@ enum StreamRanker {
         return ranked
     }
 
-    /// Applies the chosen sort order. Only an explicitly chosen
-    /// order reorders anything: `.addonOrder` (the default)
-    /// returns the add-ons' order untouched, and quality/size
-    /// ties keep that order too (Swift's sort is stable) rather
-    /// than falling back to the smart score. `.smart` remains
-    /// available as an explicit choice.
+    /// Applies the chosen sort order to the sources list.
+    ///
+    /// Rakan's rule (build 42): quality first, then inside
+    /// one quality the language tier — original dialogue
+    /// with Arabic subtitles first, then original, then
+    /// Arabic subtitles, then unstated, dubbed last — so
+    /// of five 4K sources the original+Arabic-subs one is
+    /// first in the list. Nothing is hidden; every source
+    /// stays, ties keep add-on order (Swift's sort is
+    /// stable). This is the default list order: the
+    /// persisted default sort is `.addonOrder`, so that
+    /// case applies the rule instead of returning raw
+    /// add-on order (a true raw add-on order would need a
+    /// new default sort case in Settings/DetailView).
+    /// `.smart` reaches the same order through the banded
+    /// score, with preferences breaking ties inside a
+    /// tier; an explicitly chosen `.size` order still
+    /// sorts by size, language tier breaking size ties.
     static func sorted(_ ranked: [RankedStream],
                        order: StreamSortOrder) -> [RankedStream] {
         switch order {
         case .smart:
             return ranked.sorted { $0.score > $1.score }
-        case .quality:
+        case .quality, .addonOrder:
             return ranked.sorted {
-                $0.info.qualityRank > $1.info.qualityRank
+                ($0.info.qualityRank, $0.info.languageTier)
+                    > ($1.info.qualityRank,
+                       $1.info.languageTier)
             }
         case .size:
             return ranked.sorted {
-                ($0.info.sizeGB ?? -1) > ($1.info.sizeGB ?? -1)
+                (($0.info.sizeGB ?? -1),
+                 Double($0.info.qualityRank),
+                 Double($0.info.languageTier))
+                    > (($1.info.sizeGB ?? -1),
+                       Double($1.info.qualityRank),
+                       Double($1.info.languageTier))
             }
-        case .addonOrder:
-            return ranked
         }
     }
 

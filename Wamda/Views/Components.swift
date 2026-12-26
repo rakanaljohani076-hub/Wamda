@@ -476,18 +476,25 @@ extension Notification.Name {
         Notification.Name("wamda.focusChrome")
 }
 
-/// Built-in profile avatar: one of Rakan's embedded images
-/// (`ProfileAvatarImages`), fill-cropped CIRCULAR everywhere it
-/// shows (picker, profile header, top bar) with a subtle border
-/// and glow. Falls back to a gradient + SF Symbol if the embedded
+/// Built-in profile avatar: an embedded instrument photo
+/// (`ProfileAvatarInstruments`, checked first) or one of
+/// Rakan's embedded images (`ProfileAvatarImages`),
+/// fill-cropped SQUARE with soft corners (~22% radius)
+/// everywhere it shows (accounts screen, picker, profile
+/// header, top-bar corner) with a subtle border and glow.
+/// Falls back to a gradient + SF Symbol if the embedded
 /// image ever fails to decode.
 struct ProfileAvatarView: View {
     let avatar: ProfileAvatar
     var size: CGFloat = 84
 
+    /// Soft-corner radius shared by the clip and border.
+    var cornerRadius: CGFloat { size * 0.22 }
+
     var body: some View {
         Group {
-            if let image = ProfileAvatarImages.image(for: avatar.id) {
+            if let image = ProfileAvatarInstruments.image(for: avatar.id)
+                ?? ProfileAvatarImages.image(for: avatar.id) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -504,9 +511,11 @@ struct ProfileAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(Circle())
+        .clipShape(RoundedRectangle(
+            cornerRadius: cornerRadius, style: .continuous))
         .overlay(
-            Circle()
+            RoundedRectangle(
+                cornerRadius: cornerRadius, style: .continuous)
                 .stroke(Color.white.opacity(0.28),
                         lineWidth: max(1.5, size * 0.022)))
         .shadow(color: (Color(hex: avatar.gradientEndHex) ?? .black)
@@ -937,11 +946,14 @@ struct PosterImage: View {
 /// badges still follow their settings (default off).
 ///
 /// Focused poster (item 3): NO morph to landscape, NO crop.
-/// The card keeps its exact portrait geometry and the whole
-/// poster stays visible (aspect-fit); focus only scales it
-/// (button style) and lights the snowy-glass border/glow
-/// (item 8). `morphsOnFocus` is kept for call-site
-/// compatibility and deliberately ignored.
+/// The whole poster stays visible (aspect-fit) at rest;
+/// focus only scales it (button style) and lights the
+/// snowy-glass border/glow (item 8). Build 42: while the
+/// focus preview plays, the card EXPANDS WIDE (animated
+/// width, height unchanged) and the trailer plays muted
+/// inside the expanded rect, like the reference clip;
+/// moving focus collapses it and stops playback.
+/// `morphsOnFocus` is kept for call-site compatibility.
 struct PosterCard: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
@@ -977,19 +989,16 @@ struct PosterCard: View {
         }
         return height
     }
-    /// Muted trailer preview state (round 8). Root cause of
-    /// "enabled in Settings but never plays on a poster":
-    /// the dwell timer existed ONLY on the Home/Discover
-    /// hero banner — PosterCard itself had no focus timer,
-    /// no trailer lookup, and no player, so resting on any
-    /// poster in a row/grid did nothing. The card now owns
-    /// the same contract as the banner: focus rests for
-    /// `trailerPreviewDelay` (off/1/3/5 s), then a DIRECT
-    /// trailer (add-on meta trailerStreams) plays muted
-    /// inside the poster rect; moving focus cancels both
-    /// the timer and playback. YouTube-only trailers never
-    /// preview (no extraction) — most TMDB trailers are
-    /// YouTube keys, so those titles honestly stay posters.
+    /// Muted focus-preview state. Focus rests for
+    /// `trailerPreviewDelay`, then the OFFICIAL trailer
+    /// (ranked across add-ons/TMDB/KinoCheck, YouTube
+    /// extracted to a playable file — see
+    /// DiscoveryService.directTrailer) plays muted inside
+    /// the expanded card. `focusPreviewMode` decides what
+    /// plays: shortClips (default) loops a ~20 s segment
+    /// from ~25% in, trailers plays it full from the
+    /// start, off never previews. Moving focus cancels
+    /// the timer, collapses the card and stops playback.
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
 
@@ -1010,8 +1019,20 @@ struct PosterCard: View {
     private var height: CGFloat {
         baseWidth / effectiveShape.aspectRatio
     }
-    /// Fixed geometry, focused or not (item 3).
-    private var currentWidth: CGFloat { baseWidth }
+    /// Expanded while the preview plays: landscape width
+    /// (16:9 of the unchanged height), capped at 2.4x the
+    /// base width so a large portrait card cannot swallow
+    /// the row; already-landscape cards don't grow.
+    private var isExpanded: Bool {
+        isFocused && previewTrailer != nil
+            && store.settings.focusPreviewMode != .off
+    }
+    private var expandedWidth: CGFloat {
+        max(baseWidth, min(height * 16 / 9, baseWidth * 2.4))
+    }
+    private var currentWidth: CGFloat {
+        isExpanded ? expandedWidth : baseWidth
+    }
     private var artworkMaxPixelSize: CGFloat {
         max(baseWidth, height) * 2
     }
@@ -1051,25 +1072,31 @@ struct PosterCard: View {
                 // flashes a placeholder.
                 PosterImage(
                     urlString: effectiveShape == .landscape
+                        || isExpanded
                         ? (meta.background ?? meta.poster)
                         : meta.poster,
                     title: meta.name,
                     fallbackURLString: effectiveShape
-                        == .landscape ? meta.poster : meta.background,
+                        == .landscape || isExpanded
+                        ? meta.poster : meta.background,
                     maxPixelSize: artworkMaxPixelSize,
-                    // Whole poster, never cropped (item 3).
-                    contentMode: .fit
+                    // Whole poster, never cropped at rest
+                    // (item 3); expanded, the backdrop fills
+                    // the landscape rect behind the trailer.
+                    contentMode: isExpanded ? .fill : .fit
                 )
                 .frame(width: currentWidth, height: height)
                 // Trailer preview fills the same poster rect
                 // (geometry/focus ring unchanged); the outer
                 // clipShape rounds its corners with the card.
                 if isFocused, let trailer = previewTrailer,
+                   store.settings.focusPreviewMode != .off,
                    let url = trailer.url
                     .flatMap(URL.init(string:)) {
-                    TrailerPreviewView(
+                    FocusTrailerPreviewView(
                         url: url,
-                        headers: trailer.requestHeaders)
+                        headers: trailer.requestHeaders,
+                        mode: store.settings.focusPreviewMode)
                         .frame(width: currentWidth,
                                height: height)
                         .allowsHitTesting(false)
@@ -1078,7 +1105,11 @@ struct PosterCard: View {
                         Spacer(minLength: 0)
                         HStack {
                             Label(
-                                store.tr("إعلان", "Trailer"),
+                                store.settings.focusPreviewMode
+                                    == .shortClips
+                                    ? store.tr("مقطع قصير",
+                                               "Short Clip")
+                                    : store.tr("إعلان", "Trailer"),
                                 systemImage: "speaker.slash.fill")
                                 .font(WamdaTypography.font(
                                     store.settings,
@@ -1133,6 +1164,29 @@ struct PosterCard: View {
                 badges
                     .padding(10)
             }
+            // Expanded focus ring on the WIDE rect (the
+            // poster button style rings the base poster
+            // size, which the expanded card outgrows).
+            .overlay {
+                if isExpanded {
+                    RoundedRectangle(
+                        cornerRadius:
+                            store.palette.cardCornerRadius,
+                        style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.95),
+                                    Color(red: 233 / 255,
+                                          green: 196 / 255,
+                                          blue: 106 / 255)
+                                        .opacity(0.90)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: 3)
+                        .allowsHitTesting(false)
+                }
+            }
             .shadow(color: .black.opacity(cardShadowOpacity),
                     radius: cardShadowRadius, y: 8)
             if showPosterTitle {
@@ -1173,6 +1227,14 @@ struct PosterCard: View {
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
+        // Expansion animates the frame width in place;
+        // the expanded card paints above its neighbours
+        // (rows push them aside, grids overlap briefly)
+        // and focus geometry follows the animated frame.
+        .zIndex(isExpanded ? 2 : 0)
+        .animation(reduceMotion ? nil
+                   : .easeInOut(duration: 0.45),
+                   value: isExpanded)
         // Report this poster's global frame so the قائمتي
         // add/remove animation can start from the actual card.
         // ONLY while focused: a GeometryReader on every poster
@@ -1241,6 +1303,11 @@ struct PosterCard: View {
             stopTrailerPreview()
             if isFocused { scheduleTrailerPreview() }
         }
+        .onChange(of: store.settings.focusPreviewMode) {
+            _, _ in
+            stopTrailerPreview()
+            if isFocused { scheduleTrailerPreview() }
+        }
         .onDisappear { stopTrailerPreview() }
     }
 
@@ -1253,7 +1320,8 @@ struct PosterCard: View {
     private func scheduleTrailerPreview() {
         previewTask?.cancel()
         previewTrailer = nil
-        guard let delay = store.settings
+        guard store.settings.focusPreviewMode != .off,
+              let delay = store.settings
             .trailerPreviewDelay.seconds else { return }
         let target = meta
         previewTask = Task { @MainActor in
@@ -1729,9 +1797,74 @@ struct RatingsChipsRow: View {
         }
     }
 
+    /// TMDB + Trakt render as ONE split capsule (Rakan,
+    /// 2026-12-26, option 10) in place of their coloured
+    /// dots, at the exact spot the first of the two sat in
+    /// the row — position unchanged. Single rating = single
+    /// fully-rounded half; none = nothing.
+    private var tmdbRating: TitleRating? {
+        ratings.first { $0.source == .tmdb }
+    }
+    private var traktRating: TitleRating? {
+        ratings.first { $0.source == .trakt }
+    }
+    private var firstSplitSource: TitleRating.Source? {
+        ratings.first {
+            $0.source == .tmdb || $0.source == .trakt
+        }?.source
+    }
+
+    @ViewBuilder
+    private var splitCapsule: some View {
+        if tmdbRating != nil || traktRating != nil {
+            HStack(spacing: 0) {
+                if let tmdbRating {
+                    Text("TMDB \(tmdbRating.display)")
+                        .foregroundColor(Color(
+                            red: 3 / 255, green: 37 / 255,
+                            blue: 65 / 255))
+                        .padding(.horizontal, 22)
+                        .frame(minHeight: 72)
+                        .background(LinearGradient(
+                            colors: [
+                                Color(red: 1 / 255,
+                                      green: 180 / 255,
+                                      blue: 228 / 255),
+                                Color(red: 144 / 255,
+                                      green: 206 / 255,
+                                      blue: 161 / 255)],
+                            startPoint: .leading,
+                            endPoint: .trailing))
+                }
+                if let traktRating {
+                    Text("Trakt \(traktRating.display)")
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 22)
+                        .frame(minHeight: 72)
+                        .background(Color(
+                            red: 237 / 255, green: 28 / 255,
+                            blue: 36 / 255))
+                }
+            }
+            .font(WamdaTypography.displayFont(
+                store.settings, size: 28, weight: .bold))
+            .lineLimit(1)
+            .fixedSize()
+            .clipShape(Capsule(style: .continuous))
+            .environment(\.layoutDirection, .leftToRight)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 16) {
             ForEach(ratings) { rating in
+              if rating.source == .tmdb
+                    || rating.source == .trakt {
+                if rating.source == firstSplitSource {
+                    splitCapsule
+                }
+              } else {
                 HStack(spacing: 10) {
                     if rating.source == .imdb {
                         Image(systemName: "star.fill")
@@ -1791,6 +1924,7 @@ struct RatingsChipsRow: View {
                                      style: .continuous)
                         .stroke(Color.white.opacity(0.16),
                                 lineWidth: 1))
+              }
             }
             Spacer(minLength: 0)
         }

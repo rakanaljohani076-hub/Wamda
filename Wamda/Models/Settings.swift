@@ -550,6 +550,43 @@ enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// What plays inside a focused poster (build 42): nothing,
+/// short muted clips (the default for every install/account
+/// unless the user changes it), or full official trailers.
+/// Raw values are stable storage keys — never renumber.
+enum FocusPreviewMode: Int, Codable, CaseIterable, Identifiable {
+    case off = 0
+    case shortClips = 1
+    case trailers = 2
+    var id: Int { rawValue }
+    var labelArabic: String {
+        switch self {
+        case .off: return "إيقاف"
+        case .shortClips: return "مقاطع قصيرة"
+        case .trailers: return "إعلانات"
+        }
+    }
+    var labelEnglish: String {
+        switch self {
+        case .off: return "Off"
+        case .shortClips: return "Short clips"
+        case .trailers: return "Trailers"
+        }
+    }
+
+    /// Tolerant: an unknown saved value falls back to the
+    /// default (short clips) instead of failing the whole
+    /// settings decode.
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(Int.self)
+        self = FocusPreviewMode(rawValue: raw) ?? .shortClips
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
 enum PosterQuality: String, Codable, CaseIterable, Identifiable {
     case normal, high, uhd4k
     var id: String { rawValue }
@@ -875,6 +912,11 @@ struct CustomizationSettings: Codable, Hashable {
     /// (poster rows, hero/banner, detail trailer tile).
     /// Default 3 s; .off disables every preview.
     var trailerPreviewDelay: TrailerPreviewDelay = .threeSeconds
+    /// Focused-poster preview content (build 42). Default
+    /// `.shortClips` for every install/account; only an
+    /// explicit user change in Settings turns it off or
+    /// switches it to full trailers.
+    var focusPreviewMode: FocusPreviewMode = .shortClips
     /// Optional on-screen clock (top corner overlay).
     var showClock: Bool = true
     var clockPosition: ClockPosition = .right
@@ -1047,6 +1089,12 @@ struct CustomizationSettings: Codable, Hashable {
             TrailerPreviewDelay.self, forKey: .trailerPreviewDelay,
             default: (trailerAutoplayOnFocus && posterFocusPreviewEnabled)
                 ? d.trailerPreviewDelay : .off)
+        // Absent in every pre-build-42 save: defaults to
+        // short clips ON, whatever the legacy preview
+        // switches said — the mode is a fresh choice.
+        focusPreviewMode = c.tolerant(
+            FocusPreviewMode.self, forKey: .focusPreviewMode,
+            default: .shortClips)
         showSmartTopRatedRow = c.tolerant(Bool.self, forKey: .showSmartTopRatedRow, default: d.showSmartTopRatedRow)
         showSmartUnwatchedRow = c.tolerant(Bool.self, forKey: .showSmartUnwatchedRow, default: d.showSmartUnwatchedRow)
         showSmartNewThisWeekRow = c.tolerant(Bool.self, forKey: .showSmartNewThisWeekRow, default: d.showSmartNewThisWeekRow)
@@ -1155,11 +1203,39 @@ struct ProfileAvatar: Identifiable, Hashable {
 }
 
 enum ProfileAvatars {
-    /// Rakan's own avatar images (uploaded 2026-12-22):
+    /// Instrument photos lead the list (build 42, approved
+    /// 2026-12-26): oud first, then piano, violin, guitar,
+    /// drums, trumpet, headphones. Their images live in
+    /// `ProfileAvatarInstruments.base64ByID`; the rest are
+    /// Rakan's own avatar images (uploaded 2026-12-22:
     /// Batman x4, Patrick Jane x4, silhouette scenes and the
-    /// gaming cat. Images live in
-    /// `ProfileAvatarImages.base64ByID`, keyed by id.
+    /// gaming cat) in `ProfileAvatarImages.base64ByID`.
+    /// Legacy-ID migration maps by index into the
+    /// pre-instrument set, so it skips this many entries —
+    /// existing profiles keep their exact avatar.
+    static let instrumentAvatarCount = 7
     static let all: [ProfileAvatar] = [
+        ProfileAvatar(id: "instrumentOud", nameArabic: "عود", nameEnglish: "Oud",
+                      symbol: "music.note",
+                      gradientStartHex: "#292524", gradientEndHex: "#D6A85C"),
+        ProfileAvatar(id: "instrumentPiano", nameArabic: "بيانو", nameEnglish: "Piano",
+                      symbol: "pianokeys",
+                      gradientStartHex: "#111827", gradientEndHex: "#DC2626"),
+        ProfileAvatar(id: "instrumentViolin", nameArabic: "كمان", nameEnglish: "Violin",
+                      symbol: "music.quarternote.3",
+                      gradientStartHex: "#1C1917", gradientEndHex: "#B45309"),
+        ProfileAvatar(id: "instrumentGuitar", nameArabic: "قيتار", nameEnglish: "Guitar",
+                      symbol: "guitars.fill",
+                      gradientStartHex: "#44403C", gradientEndHex: "#F59E0B"),
+        ProfileAvatar(id: "instrumentDrums", nameArabic: "طبول", nameEnglish: "Drums",
+                      symbol: "music.note.list",
+                      gradientStartHex: "#450A0A", gradientEndHex: "#EF4444"),
+        ProfileAvatar(id: "instrumentTrumpet", nameArabic: "بوق", nameEnglish: "Trumpet",
+                      symbol: "megaphone.fill",
+                      gradientStartHex: "#111827", gradientEndHex: "#E9C46A"),
+        ProfileAvatar(id: "instrumentHeadphones", nameArabic: "سماعات", nameEnglish: "Headphones",
+                      symbol: "headphones",
+                      gradientStartHex: "#18181B", gradientEndHex: "#A1A1AA"),
         ProfileAvatar(id: "batmanBats", nameArabic: "باتمان والخفافيش", nameEnglish: "Batman Bats",
                       symbol: "moon.fill",
                       gradientStartHex: "#111827", gradientEndHex: "#6B7280"),
@@ -1248,9 +1324,17 @@ enum ProfileAvatars {
         if let current = all.first(where: { $0.id == stored }) {
             return current
         }
+        // Legacy sets predate the instrument avatars, so
+        // their index mapping targets the set that followed
+        // them (skipping the instruments at the front);
+        // without the offset every migrated profile would
+        // silently change avatar in build 42.
+        let legacyTargets = Array(
+            all.dropFirst(instrumentAvatarCount))
         for legacyIDs in legacyIDListsInOrder {
-            if let index = legacyIDs.firstIndex(of: stored) {
-                return all[index % all.count]
+            if let index = legacyIDs.firstIndex(of: stored),
+               !legacyTargets.isEmpty {
+                return legacyTargets[index % legacyTargets.count]
             }
         }
         return all[0]
@@ -1434,8 +1518,13 @@ struct Profile: Codable, Identifiable, Hashable {
             || ProfileAvatars.legacyIDsInOrder.contains(stored) {
             avatarID = ProfileAvatars.migratedAvatar(id: stored).id
         } else if let index = ProfileAvatars.legacySymbolsInOrder
-            .firstIndex(of: avatarSymbol), index < ProfileAvatars.all.count {
-            avatarID = ProfileAvatars.all[index].id
+            .firstIndex(of: avatarSymbol),
+                  index + ProfileAvatars.instrumentAvatarCount
+                    < ProfileAvatars.all.count {
+            // Offset past the build-42 instrument avatars:
+            // legacy symbols map into the pre-instrument set.
+            avatarID = ProfileAvatars.all[
+                index + ProfileAvatars.instrumentAvatarCount].id
         } else {
             avatarID = ProfileAvatars.all[0].id
         }

@@ -1113,16 +1113,32 @@ struct SettingsView: View {
 
     /// Trailer-delay choice as a popup row (choices appear only
     /// after pressing the setting; current value on the row).
+    /// This is only the DWELL delay; what plays is
+    /// `focusPreviewMode` below.
     @MainActor
     private func trailerPreviewDelayRow(
         description: (String, String)? = nil) -> some View {
-        popupRow("معاينة الإعلان عند التركيز",
-                 "Trailer Preview on Focus",
+        popupRow("تأخير بدء المعاينة",
+                 "Preview Delay",
                  value: store.tr(
                     store.settings.trailerPreviewDelay.labelArabic,
                     store.settings.trailerPreviewDelay.labelEnglish),
                  description: description,
                  popup: .trailerDelay)
+    }
+
+    /// «معاينة عند التركيز» (build 42): مقاطع قصيرة (default)
+    /// / إعلانات / إيقاف, bound to focusPreviewMode.
+    @MainActor
+    private func focusPreviewModeRow(
+        description: (String, String)? = nil) -> some View {
+        popupRow("معاينة عند التركيز",
+                 "Preview on Focus",
+                 value: store.tr(
+                    store.settings.focusPreviewMode.labelArabic,
+                    store.settings.focusPreviewMode.labelEnglish),
+                 description: description,
+                 popup: .focusPreviewMode)
     }
 
     @MainActor
@@ -1672,9 +1688,12 @@ struct SettingsView: View {
             row("البانر الرئيسي", "Hero Banner") {
                 Toggle("", isOn: bind(\.showHeroBanner)).labelsHidden()
             }
+            focusPreviewModeRow(
+                description: ("إذا وقف المؤشر على بوستر، يتوسع ويشتغل إعلان العمل الرسمي صامتًا داخله، والبانر يتزامن مع العمل. مقاطع قصيرة: مقطع مثير حوالي ٢٠ ثانية من الإعلان. إعلانات: الإعلان الرسمي كاملًا من البداية.",
+                              "When focus rests on a poster it expands and the official trailer plays muted inside it, with the banner synced to the title. Short Clips: an exciting ~20-second segment. Trailers: the full official trailer from the start."))
             trailerPreviewDelayRow(
-                description: ("إذا وقف المؤشر على بوستر أو البانر الرئيسي هذي المدة، يشتغل إعلان العمل صامتًا في البانر (روابط مباشرة فقط؛ إعلانات يوتيوب ما تشتغل داخل Wamda). يوقف أول ما يتحرك المؤشر.",
-                              "When focus rests on a poster or the hero for this long, the trailer plays muted in the hero (direct streams only; YouTube trailers can't play in Wamda). It stops as soon as focus moves."))
+                description: ("كم يوقف المؤشر على البوستر أو البانر قبل ما تبدأ المعاينة. توقف أول ما يتحرك المؤشر.",
+                              "How long focus rests on a poster or the hero before the preview starts. It stops as soon as focus moves."))
             row("صف أعلى تقييم في قائمتي",
                 "Highest Rated Row") {
                 Toggle("", isOn: bind(\.showSmartTopRatedRow))
@@ -1689,8 +1708,8 @@ struct SettingsView: View {
                     .labelsHidden()
             }
             Text(store.tr(
-                "القوائم الذكية تُبنى من قائمتك: الأعلى تقييمًا، ما لم تشاهده، وما أضفته آخر ٧ أيام. معاينة التركيز تشغّل الإعلان صامتًا في البانر إذا توفر رابط مباشر.",
-                "Smart rows build from your list: top rated, unwatched, added in the last 7 days. Focus preview plays the trailer muted in the hero when a direct stream exists."))
+                "القوائم الذكية تُبنى من قائمتك: الأعلى تقييمًا، ما لم تشاهده، وما أضفته آخر ٧ أيام. معاينة التركيز تشغّل الإعلان الرسمي صامتًا داخل البوستر المتوسع.",
+                "Smart rows build from your list: top rated, unwatched, added in the last 7 days. Focus preview plays the official trailer muted inside the expanded poster."))
                 .foregroundColor(store.palette.secondaryText)
 
             Text(store.tr(
@@ -3381,6 +3400,8 @@ struct SettingsView: View {
                 .font(scaledFont(SettingsMetrics.captionSize))
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
+            note("صور الآلات الموسيقية للحسابات من Wikimedia Commons: العود (ملك عام)، البيانو والكمان والقيتار والسماعات (CC0)، الطبول © Mostafameraji (CC BY 4.0)، البوق © User:PJ / EWikist (CC BY 3.0) — مقصوصة مربعة.",
+                 "Instrument account photos from Wikimedia Commons: oud (public domain), piano/violin/guitar/headphones (CC0), drums © Mostafameraji (CC BY 4.0), trumpet © User:PJ / EWikist (CC BY 3.0) — square-cropped.")
         }
     }
 
@@ -3558,6 +3579,7 @@ enum SettingsPopup: String, Identifiable {
     case language, theme, accent, background, clockPosition
     case dayTheme, eveningTheme, dayHour, eveningHour, screensaver
     case trailerDelay
+    case focusPreviewMode
     case detailLayout, subtitleColor, subtitlePosition
     case player, quality, contentQuality, contentHDR, audioLanguage, subtitleLanguage
     case buffer, audioOutput, audioCodec, subtitleFormat
@@ -4193,10 +4215,25 @@ extension SettingsView {
                         }
                     })
             })
+        case .focusPreviewMode:
+            return AnyView(Group {
+                choicePopup("معاينة عند التركيز",
+                            "Preview on Focus",
+                    [FocusPreviewMode.shortClips, .trailers,
+                     .off].map { mode in
+                        SettingsChoice(
+                            title: store.tr(mode.labelArabic,
+                                            mode.labelEnglish),
+                            selected: store.settings
+                                .focusPreviewMode == mode) {
+                            store.settings.focusPreviewMode = mode
+                        }
+                    })
+            })
         case .trailerDelay:
             return AnyView(Group {
-                choicePopup("معاينة الإعلان عند التركيز",
-                            "Trailer Preview on Focus",
+                choicePopup("تأخير بدء المعاينة",
+                            "Preview Delay",
                     TrailerPreviewDelay.allCases.map { delay in
                         SettingsChoice(
                             title: store.tr(delay.labelArabic,
