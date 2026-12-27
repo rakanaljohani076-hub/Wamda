@@ -12,9 +12,9 @@ import SwiftUI
 private enum SettingsMetrics {
     static let sideMargin: CGFloat = WamdaMetrics.sideMargin
     static let verticalMargin: CGFloat = WamdaMetrics.verticalMargin
-    static let sidebarWidth: CGFloat = 420
+    static let sidebarWidth: CGFloat = 392
     /// Gap between the sidebar panel and the content pane.
-    static let paneGap: CGFloat = 48
+    static let paneGap: CGFloat = 64
     /// Inset inside the sidebar panel so the 1.03 focus scale
     /// of a section row is never clipped by the panel edge.
     static let sidebarInset: CGFloat = 16
@@ -129,6 +129,10 @@ struct SettingsView: View {
     /// default focus when a popup opens, not the Close button.
     @Namespace private var popupFocusScope
     @FocusState private var sideFocus: SettingsSection?
+    /// Build 48: pending focus-preview section switch,
+    /// debounced so sweeping the sidebar does not rebuild
+    /// the content pane for every row passed.
+    @State private var sidePreviewWork: DispatchWorkItem?
     /// Focus inside the content pane, addressed by stable string IDs
     /// (first control per section + text-size stepper neighbours).
     /// Lets Select on a section move focus into its content, and
@@ -697,6 +701,30 @@ struct SettingsView: View {
                 Self.rememberedRows[section] = focused
             }
         }
+        // Build 48 (Rakan): the content follows the cursor
+        // — moving focus over a sidebar section switches
+        // the pane to it with no OK press, so the shown
+        // content always matches the highlighted section.
+        // Debounced 0.28 s: a fast sweep rebuilds once, at
+        // rest. Focus STAYS on the sidebar (preview only);
+        // OK still enters the content, arrows still walk
+        // the list, Back on the sidebar still exits.
+        .onChange(of: sideFocus) { _, focused in
+            sidePreviewWork?.cancel()
+            guard let focused, focused != selectedSection,
+                  activePopup == nil else { return }
+            let work = DispatchWorkItem {
+                guard settingsAlive, activePopup == nil,
+                      sideFocus == focused,
+                      selectedSection != focused else { return }
+                contentFocus = nil
+                resetHeavyStaging(for: focused)
+                selectedSection = focused
+            }
+            sidePreviewWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.28, execute: work)
+        }
     }
 
     @MainActor
@@ -709,7 +737,7 @@ struct SettingsView: View {
                 // Aligns with the section-row icons below.
                 .padding(.horizontal,
                          SettingsMetrics.sidebarInset + 22)
-                .padding(.top, SettingsMetrics.verticalMargin)
+                .padding(.top, SettingsMetrics.verticalMargin + 44)
                 .padding(.bottom, 24)
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -781,7 +809,7 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, SettingsMetrics.sidebarInset)
-                .padding(.bottom, SettingsMetrics.verticalMargin)
+                .padding(.bottom, SettingsMetrics.verticalMargin + 48)
             }
         }
         .frame(width: SettingsMetrics.sidebarWidth)
@@ -878,8 +906,9 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.leading, SettingsMetrics.paneGap)
-                .padding(.top, SettingsMetrics.verticalMargin)
-                .padding(.bottom, SettingsMetrics.verticalMargin)
+                .padding(.trailing, 8)
+                .padding(.top, SettingsMetrics.verticalMargin + 36)
+                .padding(.bottom, SettingsMetrics.verticalMargin + 64)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .focusSection()
@@ -1179,6 +1208,7 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, 4))
     }
 
@@ -2607,8 +2637,8 @@ struct SettingsView: View {
             sectionTitle("المزامنة", "Sync")
 
             Text(store.tr(
-                "كل المزامنة في مكان واحد، قبل تسجيل الدخول. مزامنة Trakt تلقائية بالكامل بعد الربط: سجل التقدّم والمشاهدة مربوط بين Wamda وInfuse عن طريق Trakt بدون أي تدخل منك — تحديث عند فتح التطبيق والعناوين وقبل التشغيل وبعد الرجوع من Infuse وكل ٥ دقائق. حساب Stremio يرتبط من قسم الحسابات لاستيراد إضافاتك؛ Nuvio ما له واجهة حسابات عامة (الشرح والبدائل في قسم الحسابات)، ومزامنة TMDB لسا قيد التفعيل.",
-                "All sync in one place, before sign-in. Trakt sync is fully automatic once connected: progress and watched history bridge Wamda and Infuse through Trakt with no action needed — refreshing on launch, on opening titles, before playback, after returning from Infuse, and every 5 minutes. Stremio connects from the Accounts section to import your add-ons; Nuvio has no public account API (see Accounts for alternatives), and TMDB sync is still pending."))
+                "كل المزامنة هنا. Trakt يزامن التقدّم والمشاهدة مع Infuse تلقائياً بعد الربط. Stremio يرتبط من قسم الحسابات، ومزامنة TMDB لسا قيد التفعيل.",
+                "All sync lives here. Trakt syncs progress and watched history with Infuse automatically once connected. Stremio connects from Accounts; TMDB sync is still pending."))
                 .foregroundColor(store.palette.secondaryText)
 
             syncStatusRow(
@@ -2650,8 +2680,8 @@ struct SettingsView: View {
             }
             SettingsDeferred {
             Text(store.tr(
-                "عشان يرتبط سجل التقدّم والمشاهدة بين Wamda وInfuse: ١) فعّل نفس حساب Trakt داخل Infuse (الإعدادات ← Trakt) — المزامنة باتجاهين في Infuse تحتاج Infuse Pro، والمجاني يرسل لـ Trakt. ٢) سوِّ تطبيق API خاص فيك على trakt.tv/oauth/applications وحط رابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID فقط هنا واضغط ربط، ثم أدخل الرمز اللي يظهر على صفحة التفعيل — ما تحتاج Client Secret (Trakt ألغاه لتسجيل الدخول لصالح PKCE، والتطبيقات الجديدة ممكن ما يجيها سر أصلًا). المطابقة تعتمد على معرّفات IMDb/TMDB؛ العناوين بدونها تتخطى المزامنة.",
-                "To bridge progress and watched history between Wamda and Infuse: 1) Enable the same Trakt account inside Infuse (Settings > Trakt) — two-way sync in Infuse needs Infuse Pro; free sends to Trakt. 2) Create your own API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste only its Client ID here, tap Connect, then enter the shown code on the activation page — no Client Secret needed (Trakt deprecated it for sign-in in favour of PKCE; new apps may not receive one at all). Matching depends on IMDb/TMDB ids; titles without them skip sync."))
+                "١) فعّل نفس حساب Trakt داخل Infuse. ٢) سوِّ تطبيق API على trakt.tv/oauth/applications برابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID هنا واضغط ربط — ما تحتاج Client Secret.",
+                "1) Enable the same Trakt account in Infuse. 2) Create an API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste only its Client ID here and tap Connect — no Client Secret needed."))
                 .foregroundColor(store.palette.secondaryText)
 
             if trakt.isConnected {

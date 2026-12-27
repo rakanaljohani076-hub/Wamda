@@ -2680,6 +2680,16 @@ struct HomeView: View {
                 // True 16:9 at 1920 wide: no fill-crop zoom.
                 .frame(height: HeroZone.height,
                        alignment: .top)
+                // Build 48: the artwork itself dissolves
+                // at its bottom edge (the 16:9 frame ended
+                // in a hard line over the gradient).
+                .mask(LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.72),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom))
                 .id(meta.typeScopedID)
                 .transition(.opacity)
             if previewItem?.typeScopedID
@@ -2698,6 +2708,13 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: HeroZone.height,
                            alignment: .top)
+                    .mask(LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.72),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom))
                     .transition(.opacity)
             }
             // Vertical readability gradient: light top dim
@@ -2717,9 +2734,9 @@ struct HomeView: View {
                     .init(color: store.palette.background
                             .opacity(0.42), location: 0.58),
                     .init(color: store.palette.background
-                            .opacity(0.70), location: 0.76),
+                            .opacity(0.88), location: 0.76),
                     .init(color: store.palette.background
-                            .opacity(0.93), location: 0.90),
+                            .opacity(0.97), location: 0.90),
                     .init(color: store.palette.background,
                           location: 1),
                 ],
@@ -3537,8 +3554,8 @@ struct HomeView: View {
         // with no reschedule. focusBlocked clearing (and
         // the launch focus claim) restarts it.
         guard !focusBlocked, !deferHeavyLoad else { return }
-        guard store.settings.focusPreviewMode != .off,
-              let delay = store.settings.trailerPreviewDelay.seconds
+        // Build 48: banner preview also fixed at 3 s.
+        guard store.settings.focusPreviewMode != .off
         else {
             // Diagnostic code (build 44): the gate itself
             // blocked the attempt — mode/delay values show
@@ -3555,6 +3572,7 @@ struct HomeView: View {
             return
         }
         stopPreview()
+        let delay: TimeInterval = 3
         previewTask = Task { @MainActor in
             // 0.6 s focus-rest gate before fetching.
             let rest = min(0.6, delay)
@@ -5101,6 +5119,7 @@ private struct HomePosterRow: View {
                 .padding(.trailing, 90)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+            ScrollViewReader { rowProxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 // Spacing/padding sized for the round-8
                 // larger posters (standard 320x480 via
@@ -5128,7 +5147,12 @@ private struct HomePosterRow: View {
                                 portraitCard(meta,
                                              rank: ranked
                                                 ? index + 1
-                                                : nil)
+                                                : nil,
+                                             onPreviewExpanded: {
+                                                 withAnimation(.easeInOut(duration: 0.4)) {
+                                                     rowProxy.scrollTo(meta.typeScopedID, anchor: .center)
+                                                 }
+                                             })
                             }
                         }
                         // Scale style for both card kinds:
@@ -5148,6 +5172,7 @@ private struct HomePosterRow: View {
                         .focused($focus, equals: .poster(
                             rowID: rowID,
                             itemID: meta.typeScopedID))
+                        .id(meta.typeScopedID)
                     }
                 }
                 // Row scrolls LTR; the overlay sidebar sits on
@@ -5161,6 +5186,7 @@ private struct HomePosterRow: View {
                 // Room for the focus scale so the focused
                 // poster is never clipped by the row.
                 .padding(.vertical, 28)
+            }
             }
             .environment(\.layoutDirection, .leftToRight)
             .frame(maxWidth: .infinity)
@@ -5179,9 +5205,11 @@ private struct HomePosterRow: View {
     /// poster-shape setting.
     @ViewBuilder
     private func portraitCard(_ meta: MetaPreview,
-                              rank: Int?) -> some View {
+                              rank: Int?,
+                              onPreviewExpanded: (() -> Void)? = nil) -> some View {
         PosterCard(meta: meta, showsTitleBelow: false,
-                   shapeOverride: .portrait)
+                   shapeOverride: .portrait,
+                   onPreviewExpanded: onPreviewExpanded)
             .overlay(alignment: .bottomLeading) {
                 if let rank {
                     Text(rankLabel(rank))
@@ -6011,7 +6039,13 @@ final class FocusTrailerPreviewUIView: UIView {
                 "AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
-        player.isMuted = true
+        // Build 48: previews play WITH sound (Rakan),
+        // fading in from silence so resting on a poster
+        // never blasts; stop() on focus-move/leave cuts
+        // it, and the player/intro never share the screen
+        // with a preview.
+        player.isMuted = false
+        player.volume = 0
         // A preview must never stall the focus engine or
         // fight the real player for bandwidth priority.
         player.automaticallyWaitsToMinimizeStalling = true
@@ -6050,6 +6084,11 @@ final class FocusTrailerPreviewUIView: UIView {
     private func tick(currentSeconds: Double) {
         guard let player, let item = player.currentItem,
               !seeking else { return }
+        // Audio fade-in (~1 s at 4 ticks/s) to a
+        // comfortable preview level.
+        if player.volume < 0.85 {
+            player.volume = min(0.85, player.volume + 0.22)
+        }
         let duration = item.duration.seconds
         guard duration.isFinite, duration > 0 else { return }
         if currentMode == .shortClips, segmentStart == nil {

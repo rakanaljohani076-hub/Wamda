@@ -66,6 +66,11 @@ struct PlaybackRequest: Identifiable, Hashable {
     /// Subtitle file chosen in اختيار ملف الترجمة (remembered per
     /// title); nil = automatic preferred-language sync.
     var preferredSubtitleURL: String? = nil
+    /// Build 48: the exact per-episode subtitle-memory
+    /// key the sources page used, so a manual pick (or
+    /// «تلقائي») inside the player writes the SAME key
+    /// DetailView restores from. Nil = metaID key.
+    var subtitleMemoryKey: String? = nil
     var preferredSubtitleTrackName: String? = nil
     /// Original dialogue language (ISO code, e.g. "ja"),
     /// when the metadata knows it; nil = unknown, and
@@ -6046,9 +6051,10 @@ struct PlayerView: View {
         // Source unknown until the pipeline picks: zero
         // now, exact entry (or zero) when it is known.
         resetSubtitleOffsetToZero()
-        if let metaID = request.metaID {
+        if let key = request.subtitleMemoryKey
+            ?? request.metaID {
             store.rememberSubtitleChoice(
-                metaID: metaID, subtitle: nil)
+                metaID: key, subtitle: nil)
         }
         startSubtitleSync()
     }
@@ -6091,8 +6097,9 @@ struct PlayerView: View {
         subtitleSelectionName = subtitle.trackName
         subtitleSelectionNonce += 1
         resetSubtitleOffset(external: subtitle)
-        if let metaID = request.metaID {
-            store.rememberSubtitleChoice(metaID: metaID,
+        if let key = request.subtitleMemoryKey
+            ?? request.metaID {
+            store.rememberSubtitleChoice(metaID: key,
                                          subtitle: subtitle)
         }
         startSubtitleSync()

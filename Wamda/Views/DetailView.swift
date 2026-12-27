@@ -4881,6 +4881,7 @@ struct DetailView: View {
                     // Never a remembered URL from another
                     // episode: only this episode's chosen file.
                     preferredSubtitleURL: preferredSubtitle?.url,
+                    subtitleMemoryKey: subtitleMemoryKey,
                     preferredSubtitleTrackName:
                         preferredSubtitle?.trackName,
                     // Build 45: the work's original

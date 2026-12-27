@@ -242,6 +242,11 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
                            value: isFocused)
                 .animation(.easeOut(duration: 0.12),
                            value: configuration.isPressed)
+                // Build 48: the focused (expanding trailer
+                // preview) card paints ABOVE its neighbours
+                // in every row/grid — قائمتي neighbours used
+                // to cover the preview.
+                .zIndex(isFocused ? 10 : 0)
         }
     }
 }
@@ -504,7 +509,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 // Horizontal keeps the old limit exactly.
                 let isVertical = direction == .upArrow
                     || direction == .downArrow
-                if unchangedSteps >= (isVertical ? 5 : 2) {
+                if unchangedSteps >= (isVertical ? 8 : 2) {
                     stopRepeating()
                     return
                 }
@@ -516,7 +521,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             let isVertical = direction == .upArrow
                 || direction == .downArrow
             scheduleStep(after: isVertical
-                         ? (elapsed > 1.6 ? 0.14 : 0.19)
+                         ? (elapsed > 1.6 ? 0.16 : 0.22)
                          : (elapsed > 1.6 ? 0.11 : 0.17))
         }
 
@@ -740,7 +745,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             // before. Guards above (banner/player/text/
             // modal) already filtered every candidate.
             let attempts = isVertical
-                ? Array(scored.prefix(5))
+                ? Array(scored.prefix(8))
                 : Array(scored.prefix(1))
             for (index, attempt) in attempts.enumerated() {
                 focusSystem.requestFocusUpdate(
@@ -1216,14 +1221,17 @@ struct RootView: View {
             // history unwinds instead of ping-ponging.
             if suppressSectionHistory {
                 suppressSectionHistory = false
+                // Build 48: back is ONE step to the last
+                // actual page, never a retrace of every
+                // top-nav stop in reverse (Rakan filmed
+                // walking the whole bar, then Menu replayed
+                // his path backwards). A back-driven switch
+                // consumes the single remembered page.
+                sectionHistory.removeAll()
             } else if oldSection != newSection,
-                      oldSection != .settings,
-                      sectionHistory.last != oldSection {
-                sectionHistory.append(oldSection)
-                if sectionHistory.count > 12 {
-                    sectionHistory.removeFirst(
-                        sectionHistory.count - 12)
-                }
+                      oldSection != .settings {
+                // Remember ONLY the page he just left.
+                sectionHistory = [oldSection]
             }
         }
         .alert(store.tr("خرج التطبيق فجأة آخر مرة",

@@ -594,6 +594,9 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
                            value: isFocused)
                 .animation(.easeOut(duration: 0.12),
                            value: configuration.isPressed)
+                // Build 48: focused/expanded card above
+                // neighbours (see RootView style note).
+                .zIndex(isFocused ? 10 : 0)
         }
     }
 }
@@ -1099,6 +1102,12 @@ struct PosterCard: View {
     /// results fit exactly three across beside the
     /// keyboard, slightly under the row card width.
     var widthOverride: CGFloat? = nil
+    /// Build 48: fired when the trailer preview expands
+    /// the card, so the owning row can scroll it fully
+    /// into view when it opens near a screen edge
+    /// instead of clipping (Rakan: no advancing two
+    /// titles to see the whole preview).
+    var onPreviewExpanded: (() -> Void)? = nil
 
     /// Height of the title block under the poster, so
     /// callers overlaying the card's bottom edge (Home
@@ -1296,7 +1305,7 @@ struct PosterCard: View {
                                     ? store.tr("مقطع قصير",
                                                "Short Clip")
                                     : store.tr("إعلان", "Trailer"),
-                                systemImage: "speaker.slash.fill")
+                                systemImage: "speaker.wave.2.fill")
                                 .font(WamdaTypography.font(
                                     store.settings,
                                     size: WamdaMetrics.captionSize,
@@ -1561,9 +1570,13 @@ struct PosterCard: View {
     private func scheduleTrailerPreview() {
         previewTask?.cancel()
         previewTrailer = nil
-        guard store.settings.focusPreviewMode != .off,
-              let delay = store.settings
-            .trailerPreviewDelay.seconds else { return }
+        // Build 48: preview starts after 3 seconds of
+        // resting on the title (Rakan fixed it at 3),
+        // whatever the legacy delay setting holds; the
+        // mode setting still turns previews off.
+        guard store.settings.focusPreviewMode != .off
+        else { return }
+        let delay: TimeInterval = 3
         let target = meta
         previewTask = Task { @MainActor in
             let rest = min(0.6, delay)
@@ -1589,6 +1602,9 @@ struct PosterCard: View {
             withAnimation(.easeInOut(duration: 0.4)) {
                 previewTrailer = trailer
             }
+            // Row auto-scrolls the expanded card fully
+            // into view (edge clipping fix).
+            onPreviewExpanded?()
         }
     }
 
@@ -1777,6 +1793,7 @@ struct PosterRow: View {
                 // next, Left = previous, like every tvOS row);
                 // the row title above and the text inside each
                 // PosterCard stay in the UI language direction.
+                ScrollViewReader { rowProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: WamdaMetrics.itemSpacing) {
                         ForEach(items,
@@ -1786,20 +1803,32 @@ struct PosterRow: View {
                                let firstItemFocus {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta,
-                                           showsTitleBelow: false)
+                                           showsTitleBelow: false,
+                                           onPreviewExpanded: {
+                                               withAnimation(.easeInOut(duration: 0.4)) {
+                                                   rowProxy.scrollTo(meta.typeScopedID, anchor: .center)
+                                               }
+                                           })
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
                                 .focused(firstItemFocus)
+                                .id(meta.typeScopedID)
                             } else {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta,
-                                           showsTitleBelow: false)
+                                           showsTitleBelow: false,
+                                           onPreviewExpanded: {
+                                               withAnimation(.easeInOut(duration: 0.4)) {
+                                                   rowProxy.scrollTo(meta.typeScopedID, anchor: .center)
+                                               }
+                                           })
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
                                 .focused($focusedID,
                                          equals: meta.typeScopedID)
+                                .id(meta.typeScopedID)
                             }
                         }
                     }
@@ -1816,6 +1845,7 @@ struct PosterRow: View {
                     // Room for the glass glow + subtle scale so the
                     // focused poster is never clipped by the row.
                     .padding(.vertical, 16)
+                }
                 }
                 .environment(\.layoutDirection, .leftToRight)
                 .frame(maxWidth: .infinity)
