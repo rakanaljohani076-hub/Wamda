@@ -880,7 +880,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 if let moved = focusSystem.focusedItem
                     as? UIView, moved !== focused {
                     lastFocusedView = moved
-                    noteDiagScroll(index == 0
+                    Self.noteDiagScroll(index == 0
                                    ? "S0 moved"
                                    : "S0 movedRetry\(index + 1)")
                     return true
