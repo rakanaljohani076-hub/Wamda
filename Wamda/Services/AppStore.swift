@@ -395,6 +395,12 @@ final class AppStore: ObservableObject {
     /// add-on graph (and its Keychain refs) when it has
     /// not changed (round 10 perf).
     private var lastFlushedAddons: [InstalledAddon]?
+    /// In-flight stored-manifest refresh + the URLs it
+    /// excludes, so launch/sync refreshes coalesce
+    /// instead of double-fetching every manifest.
+    private var manifestRefreshTask: Task<Void, Never>?
+    private var manifestRefreshExcluded: Set<String> = []
+    private var manifestRefreshGeneration = 0
     private var lastFlushedRefsData: Data?
 
     private static let addonRefsKeychainKey = "addons.refs"
@@ -528,7 +534,7 @@ final class AppStore: ObservableObject {
         // refreshed, so catalog/resource/language changes on
         // the add-on side never reached the app).
         Task { @MainActor [weak self] in
-            await self?.refreshAddonManifests()
+            await self?.refreshStoredAddonManifests()
         }
         // The shelf may still show a previous session/profile's
         // items; republish the active profile's list now.
@@ -543,16 +549,58 @@ final class AppStore: ObservableObject {
             settings.language == .arabic ? "ar" : "en")
     }
 
-    /// Background manifest refresh for every installed add-on
-    /// (once per launch): placeholders restored from refs get
-    /// their manifest back, and stale cached manifests pick up
-    /// catalog/resource/language changes. Failures keep the
-    /// cached manifest — an add-on being down at launch never
-    /// drops or disables it. Enabled flags are preserved.
-    private func refreshAddonManifests() async {
-        guard !addons.isEmpty else { return }
+    /// Re-fetch the stored manifest of every installed
+    /// add-on and replace it wholesale — types,
+    /// idPrefixes, resources, catalogs, config (build
+    /// 47). Runs at launch and after account sync
+    /// (`excluding` the add-ons that sync just imported
+    /// fresh): a stale stored manifest must not hide an
+    /// add-on whose live manifest changed, and add-ons
+    /// the sync did not return (or whose import fetch
+    /// failed) get retried here instead of keeping the
+    /// stale copy until next launch. Placeholders
+    /// restored from refs get their manifest back too.
+    /// Failures keep the cached manifest — an add-on
+    /// being down never drops or disables it. Enabled
+    /// flags and manifest URLs (identity, incl. baked
+    /// config) are preserved; only the manifest body
+    /// updates. Concurrent calls coalesce: a call whose
+    /// exclusions cover the in-flight run's joins it,
+    /// otherwise it runs again after.
+    func refreshStoredAddonManifests(
+        excluding excludedURLs: Set<String> = []
+    ) async {
+        while let inFlight = manifestRefreshTask {
+            if excludedURLs.isSuperset(
+                of: manifestRefreshExcluded) {
+                await inFlight.value
+                return
+            }
+            await inFlight.value
+        }
+        let task = Task { @MainActor [weak self] in
+            await self?.performManifestRefresh(
+                excluding: excludedURLs)
+        }
+        manifestRefreshGeneration += 1
+        let generation = manifestRefreshGeneration
+        manifestRefreshTask = task
+        manifestRefreshExcluded = excludedURLs
+        await task.value
+        if manifestRefreshGeneration == generation {
+            manifestRefreshTask = nil
+            manifestRefreshExcluded = []
+        }
+    }
+
+    private func performManifestRefresh(
+        excluding excludedURLs: Set<String>
+    ) async {
+        let targets = addons.filter {
+            !excludedURLs.contains($0.manifestURL)
+        }
+        guard !targets.isEmpty else { return }
         let client = addonClient
-        let targets = addons
         // Bounded concurrency: 100 installed add-ons must not
         // become 100 simultaneous manifest fetches at launch.
         let fetched = await withTaskGroup(
@@ -595,6 +643,9 @@ final class AppStore: ObservableObject {
             changed = true
         }
         if changed {
+            // Fresh resources/catalogs may answer where
+            // the cached (pre-refresh) answers did not.
+            AddonResponseCache.shared.clear()
             refreshCatalogRows()
             flushPersistence(forceRotation: true)
         }

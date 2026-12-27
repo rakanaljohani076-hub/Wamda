@@ -76,6 +76,12 @@ struct DetailView: View {
     @State private var detailRetryToken = 0
     @State private var streamsFailed = false
     @State private var streamDiagnostics = ""
+    /// Per-add-on stream outcomes (build 47): add-ons
+    /// that contributed nothing and why, shown compactly
+    /// in the sources panel even when other add-ons
+    /// succeed. Names + failure categories only.
+    @State private var streamAddonOutcomes:
+        [AddonClient.AddonStreamOutcome] = []
     @State private var streamsRetryToken = 0
     /// Cached default episode (in-progress / first unwatched):
     /// computing it scans progress aliases for every episode,
@@ -1537,6 +1543,106 @@ struct DetailView: View {
         applySourcesReturnFocus()
     }
 
+    /// Compact per-add-on failure lines (build 47):
+    /// every enabled add-on that brought no streams —
+    /// empty / filtered N / timeout / http-XXX — stays
+    /// visible in the sheet even when others succeed,
+    /// so an absent add-on (e.g. Torrentio) is
+    /// diagnosable on the spot. Declared-stream add-ons
+    /// first (catalog/meta-only add-ons now also get
+    /// asked and may 404 — they sort last), capped with
+    /// a remainder line. Non-focusable text: never in
+    /// the remote's path. Names/categories only, no
+    /// URLs or keys (scrubbed in AddonClient).
+    @ViewBuilder
+    private var addonOutcomeLines: some View {
+        let problems = streamAddonOutcomes
+            .filter(\.isProblem)
+            .sorted {
+                if $0.declaresStream != $1.declaresStream {
+                    return $0.declaresStream
+                }
+                return $0.index < $1.index
+            }
+        if !problems.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(store.tr(
+                    "إضافات ما جابت روابط:",
+                    "Add-ons with no streams:"))
+                    .font(.readex(size: 22, weight: .semibold))
+                    .foregroundColor(
+                        Color.white.opacity(0.55))
+                ForEach(Array(problems.prefix(8))) { outcome in
+                    Text("\(outcome.addonName): "
+                         + addonOutcomeLabel(outcome.kind))
+                        .font(.readex(size: 22))
+                        .foregroundColor(
+                            Color.white.opacity(0.75))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                if problems.count > 8 {
+                    Text(store.tr(
+                        "و\(problems.count - 8) إضافة أخرى",
+                        "and \(problems.count - 8) more"))
+                        .font(.readex(size: 22))
+                        .foregroundColor(
+                            Color.white.opacity(0.55))
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func addonOutcomeLabel(
+        _ kind: AddonClient.AddonStreamOutcome.Kind
+    ) -> String {
+        switch kind {
+        case .streams(let count):
+            return store.tr("\(count) مصدر",
+                            "\(count) sources")
+        case .empty:
+            return store.tr("ما رجّعت روابط", "no streams")
+        case .filtered(let count):
+            return store.tr(
+                "\(count) نتيجة غير قابلة للتشغيل",
+                "\(count) unplayable results")
+        case .failed(let category):
+            if category == "timeout" {
+                return store.tr("انتهت المهلة", "timed out")
+            }
+            if category.hasPrefix("http-") {
+                return store.tr(
+                    "خطأ HTTP \(category.dropFirst(5))",
+                    "HTTP \(category.dropFirst(5))")
+            }
+            switch category {
+            case "bad-url":
+                return store.tr("رابط غير صالح",
+                                "bad URL")
+            case "empty-response":
+                return store.tr("رد فارغ", "empty response")
+            case "bad-json":
+                return store.tr("رد غير مفهوم",
+                                "unreadable response")
+            case "too-large":
+                return store.tr("رد كبير جدًا",
+                                "response too large")
+            case "invalid-manifest":
+                return store.tr("manifest غير صالح",
+                                "invalid manifest")
+            case "cancelled":
+                return store.tr("أُلغي الطلب", "cancelled")
+            default:
+                if category.hasPrefix("network-") {
+                    return store.tr("خطأ شبكة",
+                                    "network error")
+                }
+                return store.tr("خطأ", "error")
+            }
+        }
+    }
+
     /// Stremio-style side panel: physical-left column over a
     /// dimmed detail page, same stream cards/filters as the
     /// old under-title list, in filter/sort order.
@@ -1604,6 +1710,7 @@ struct DetailView: View {
                     .accessibilityLabel(store.tr(
                         "إغلاق المصادر", "Close Sources"))
                 }
+                addonOutcomeLines
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         streamControls
@@ -5459,6 +5566,7 @@ struct DetailView: View {
             // Series with no episode selected/known yet: issue
             // no series-level request (see streamRequestID).
             streamGroups = []
+            streamAddonOutcomes = []
             cachedRanked = []
             cachedDisplayed = []
             cachedBest = nil
@@ -5473,6 +5581,7 @@ struct DetailView: View {
             pendingAutoPlayNext = false
             pendingStreamFocus = false
             streamGroups = []
+            streamAddonOutcomes = []
             cachedRanked = []
             cachedDisplayed = []
             cachedBest = nil
@@ -5484,6 +5593,7 @@ struct DetailView: View {
         isLoadingStreams = true
         streamsFailed = false
         streamDiagnostics = ""
+        streamAddonOutcomes = []
         CrashBreadcrumb.mark(
             "streams:start id=\(requestedID) type=\(canonicalStreamType) candidates=[\(candidateStreamIDs.joined(separator: ","))] addons=\(store.enabledAddons.count)")
         // Previous episode's streams/subtitles must not stay
@@ -5540,9 +5650,10 @@ struct DetailView: View {
             videoID: requestedID,
             alternateVideoID: alternateStreamRequestID,
             candidateVideoIDs: candidateStreamIDs,
-            onPartial: { groups in
+            onPartial: { groups, outcomes in
                 guard stillCurrent(requestedID) else { return }
                 streamGroups = groups
+                streamAddonOutcomes = outcomes
                 refreshRankedCache(force: true)
                 // Auto-play: give other add-ons 2 s after the
                 // first answer, not the slowest one's timeout.
@@ -5564,6 +5675,7 @@ struct DetailView: View {
             })
         guard stillCurrent(requestedID) else { return }
         streamGroups = result.groups
+        streamAddonOutcomes = result.outcomes
         streamsLoadedAt = Date()
         streamsLoadedKey = "\(canonicalStreamType)"
             + "|\(requestedID)|\(streamsRetryToken)"

@@ -1939,13 +1939,16 @@ enum BestSubtitlePipeline {
 
     /// Build the frozen picker snapshot off the main
     /// thread: scoring up to ~600 add-on files must not
-    /// hitch the chrome. Embedded Arabic first, then
-    /// add-on Arabic (display filter in the picker);
-    /// add-on rows sorted by release-match score and
-    /// near-identical duplicates (same meaningful file
-    /// tokens + language + format from another add-on)
-    /// collapsed, keeping the best-scored — or the
-    /// active one, which is always shown.
+    /// hitch the chrome. The actually active file is
+    /// FIRST (and the only row marked «الحالية» /
+    /// checkmarked, with the cursor on it); after it,
+    /// embedded Arabic first, then add-on Arabic
+    /// (display filter in the picker); add-on rows
+    /// sorted by release-match score and near-identical
+    /// duplicates (same meaningful file tokens +
+    /// language + format from another add-on) collapsed,
+    /// keeping the best-scored — or the active one,
+    /// which is always shown.
     static func pickerSnapshot(
         id: Int, embeddedLabels: [String],
         subtitles: [AddonSubtitle], stream: AddonStream,
@@ -1957,23 +1960,72 @@ enum BestSubtitlePipeline {
         labels: SubtitlePickerLabels
     ) async -> SubtitlePickerSnapshot {
         await Task.detached(priority: .utility) {
-            let externalNames = Set(subtitles.map(\.trackName))
-            func head(_ label: String) -> String {
-                label.components(separatedBy: " · ").first
-                    ?? label
-            }
-            // Robust identity (build 45, item 6): labels
-            // are "name · language · codec" and the same
-            // track can surface with/without the tail, so
-            // active/last-tested matching compares heads
-            // (normalized), never only the full string.
-            func sameHead(_ a: String?, _ b: String?)
+            let externalTrackNames =
+                subtitles.map(\.trackName)
+            let trackNameByURL = Dictionary(
+                subtitles.map { ($0.url, $0.trackName) },
+                uniquingKeysWith: { first, _ in first })
+            // File identity (build 47): NEVER compare
+            // the head before the first " · ". An add-on
+            // trackName is "lang · format · source |
+            // filename" and an engine label is "name ·
+            // language · codec", so that head is only
+            // the LANGUAGE — head-matching marked every
+            // Arabic file «الحالية» on device, and also
+            // never excluded external tracks from the
+            // embedded list (a language never equals a
+            // full trackName), duplicating every add-on
+            // file as an embedded row. Identity is the
+            // WHOLE label (embedded) or the WHOLE
+            // trackName, filename included (add-on).
+            func sameLabel(_ a: String?, _ b: String?)
                 -> Bool {
                 guard let a, let b else { return false }
-                let ha = normalized(head(a))
-                return !ha.trimmingCharacters(
+                let na = normalized(a)
+                return !na.trimmingCharacters(
                     in: .whitespaces).isEmpty
-                    && ha == normalized(head(b))
+                    && na == normalized(b)
+            }
+            /// True when an engine label IS this add-on
+            /// file's track: the label is the trackName
+            /// itself, or the trackName plus the
+            /// engine's " · language · codec" tail.
+            /// Prefix matching requires the filename
+            /// part, so files sharing only
+            /// lang/format/source never match.
+            func labelMatchesTrackName(
+                _ label: String?, _ trackName: String
+            ) -> Bool {
+                guard let label else { return false }
+                if label == trackName { return true }
+                let filePart = trackName
+                    .components(separatedBy: " | ").last?
+                    .trimmingCharacters(
+                        in: .whitespaces) ?? ""
+                guard !filePart.isEmpty else {
+                    return false
+                }
+                if label.hasPrefix(trackName + " · ") {
+                    return true
+                }
+                let nTrack = normalized(trackName)
+                guard !nTrack.trimmingCharacters(
+                    in: .whitespaces).isEmpty else {
+                    return false
+                }
+                // normalized() pads both ends with a
+                // space, so a prefix match ends on a
+                // token boundary (the tail), never
+                // mid-token.
+                let nLabel = normalized(label)
+                return nLabel == nTrack
+                    || nLabel.hasPrefix(nTrack)
+            }
+            func isExternalLabel(_ label: String)
+                -> Bool {
+                externalTrackNames.contains {
+                    labelMatchesTrackName(label, $0)
+                }
             }
             func sameURL(_ a: String?, _ b: String?)
                 -> Bool {
@@ -2004,11 +2056,13 @@ enum BestSubtitlePipeline {
             var embedded: [SubtitlePickerEntry] = []
             var seenEmbedded = Set<String>()
             var labelPool = embeddedLabels.filter {
-                !externalNames.contains(head($0))
+                !isExternalLabel($0)
             }
-            if let activeLabel,
-               !externalNames.contains(head(activeLabel)),
-               !labelPool.contains(activeLabel) {
+            if let activeLabel, !manuallyOff,
+               !isExternalLabel(activeLabel),
+               !labelPool.contains(where: {
+                   sameLabel($0, activeLabel)
+               }) {
                 // Currently active is always shown.
                 labelPool.append(activeLabel)
             }
@@ -2026,8 +2080,13 @@ enum BestSubtitlePipeline {
                     embeddedLabel: label,
                     isArabic: arabic,
                     isUnknownLanguage: unknown,
-                    isActive: label == activeLabel
-                        || sameHead(label, activeLabel)))
+                    // Candidate only: resolved to exactly
+                    // one active row below. Embedded
+                    // identity is the whole label — the
+                    // pool and the active label come from
+                    // the same trackLabel construction.
+                    isActive: !manuallyOff
+                        && sameLabel(label, activeLabel)))
             }
             func embeddedRank(
                 _ entry: SubtitlePickerEntry) -> Int {
@@ -2062,11 +2121,21 @@ enum BestSubtitlePipeline {
                 let text = candidateText(subtitle)
                 let arabic = isArabicText(subtitle.lang)
                     || isArabicText(text)
-                let active = sameURL(subtitle.url, chosenURL)
-                    || subtitle.trackName
-                        == activeLabel.map(head)
-                    || sameHead(subtitle.trackName,
-                                activeLabel)
+                // Candidate only (single winner below).
+                // The engine's active label is ground
+                // truth when present: this file is active
+                // only if that label IS its track. The
+                // chosen URL marks a file only when the
+                // engine has not reported an active
+                // track yet — never in addition to a
+                // different active track.
+                let active = !manuallyOff
+                    && (activeLabel != nil
+                        ? labelMatchesTrackName(
+                            activeLabel,
+                            subtitle.trackName)
+                        : sameURL(subtitle.url,
+                                  chosenURL))
                 let fileTokens = meaningfulFileTokens(subtitle)
                 let ext = URL(string: subtitle.url)?
                     .pathExtension.lowercased() ?? ""
@@ -2107,22 +2176,66 @@ enum BestSubtitlePipeline {
             ]
             entries += embedded
             entries += addon
+            // Exactly ONE file may carry «الحالية» /
+            // the checkmark (build 47): identical
+            // trackNames from different add-ons can
+            // still produce several candidates, so
+            // keep the chosen URL's row when it is
+            // among them, else the first (embedded
+            // before add-on, then best score), and
+            // clear every other candidate. When
+            // subtitles are off, no file is active.
+            if manuallyOff {
+                for index in entries.indices
+                where entries[index].kind != .off {
+                    entries[index].isActive = false
+                }
+            } else {
+                let candidates = entries.indices.filter {
+                    entries[$0].isActive
+                        && entries[$0].kind != .off
+                }
+                if candidates.count > 1 {
+                    let winner = candidates.first {
+                        sameURL(entries[$0].subtitleURL,
+                                chosenURL)
+                    } ?? candidates[0]
+                    for index in candidates
+                    where index != winner {
+                        entries[index].isActive = false
+                    }
+                }
+                // Active file FIRST in the list; the
+                // embedded-first, then add-on ordering
+                // of every other row is preserved
+                // after it (automatic/off follow it).
+                if let activeIndex = entries.firstIndex(
+                    where: {
+                        $0.isActive && $0.kind != .off
+                    }), activeIndex != 0 {
+                    let activeEntry =
+                        entries.remove(at: activeIndex)
+                    entries.insert(activeEntry, at: 0)
+                }
+            }
             let noArabic = !entries.contains { $0.isArabic }
             // Cursor stands on (build 45, item 6): the
-            // active entry, else the last chosen/tested
-            // entry when it is in this list, else
-            // off/automatic — never the first row.
+            // active entry (now first), else the last
+            // chosen/tested entry when it is in this
+            // list, else off/automatic. Last-tested
+            // identity is strict too: exact URL, whole
+            // embedded label, or whole trackName.
             let lastTested = entries.first { entry in
                 sameURL(entry.subtitleURL, lastTestedURL)
-                    || sameHead(entry.embeddedLabel,
-                                lastTestedLabel)
+                    || sameLabel(entry.embeddedLabel,
+                                 lastTestedLabel)
                     || (entry.kind == .addon
-                        && sameHead(
-                            subtitles.first {
-                                $0.url
-                                    == entry.subtitleURL
-                            }?.trackName,
-                            lastTestedLabel))
+                        && entry.subtitleURL.flatMap {
+                            trackNameByURL[$0]
+                        }.map {
+                            labelMatchesTrackName(
+                                lastTestedLabel, $0)
+                        } ?? false)
             }
             let selected = manuallyOff
                 ? "off"
@@ -2430,7 +2543,10 @@ enum BestSubtitlePipeline {
 /// shown too — they may be Arabic; the active row is
 /// always shown), «إظهار كل اللغات» at the bottom
 /// always toggles the full list, and the no-Arabic
-/// guard shows everything with a notice.
+/// guard shows everything with a notice. Build 47:
+/// the snapshot puts the one actually active file
+/// first (sole «الحالية»/checkmark) and selects it,
+/// so the focus claim below lands the cursor on it.
 struct SubtitlePickerView: View, Equatable {
     var snapshot: SubtitlePickerSnapshot
     var onSelect: (SubtitlePickerEntry) -> Void
@@ -2481,8 +2597,7 @@ struct SubtitlePickerView: View, Equatable {
                     LazyVStack(alignment: .leading,
                                spacing: 10) {
                         ForEach(visibleEntries) { entry in
-                            if entry.id
-                                == firstID(of: entry.kind) {
+                            if showsSectionHeader(entry) {
                                 Text(entry.kind == .embedded
                                      ? snapshot.labels
                                          .embeddedSection
@@ -2572,11 +2687,28 @@ struct SubtitlePickerView: View, Equatable {
         .onExitCommand { onClose() }
     }
 
-    private func firstID(
-        of kind: SubtitlePickerEntry.Kind) -> String? {
-        guard kind == .embedded || kind == .addon
-        else { return nil }
-        return visibleEntries.first { $0.kind == kind }?.id
+    /// Section header above the first visible row of
+    /// each file section. The promoted active file
+    /// sits above both sections (its «الحالية» tag
+    /// identifies it), so it gets no header and does
+    /// not suppress its own section's header below.
+    private func showsSectionHeader(
+        _ entry: SubtitlePickerEntry) -> Bool {
+        guard entry.kind == .embedded
+                || entry.kind == .addon else {
+            return false
+        }
+        let visible = visibleEntries
+        func isPromotedActive(
+            _ candidate: SubtitlePickerEntry) -> Bool {
+            candidate.isActive
+                && visible.first?.id == candidate.id
+        }
+        if isPromotedActive(entry) { return false }
+        return visible.first {
+            $0.kind == entry.kind
+                && !isPromotedActive($0)
+        }?.id == entry.id
     }
 
     private func row(_ entry: SubtitlePickerEntry)

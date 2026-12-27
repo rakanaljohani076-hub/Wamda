@@ -2650,10 +2650,16 @@ struct HomeView: View {
     }
 
     /// Banner artwork + readability gradients, clipped to
-    /// the screen bounds. Backdrop is capped (round 10
-    /// perf): `.high` rewrites TMDB to w1280 — the largest
-    /// TMDB backdrop below `original` — and decode is
-    /// capped at 1920px, never the original 4K file.
+    /// the screen bounds. Build 47 quality/zoom fix: the
+    /// image itself renders in a true 16:9 frame
+    /// (1920x1080) at the highest backdrop variant
+    /// (TMDB original, decode 3840 like detail/screensaver).
+    /// Before, it filled the 1420pt-tall artwork frame
+    /// (aspect 1.35 vs backdrop 1.78) so fill-crop zoomed
+    /// ~32% into a w1280 source — soft and over-zoomed.
+    /// Gradients still extend to artworkHeight so the fade
+    /// into the first row is unchanged; below 1080 the
+    /// gradient ends in the theme background.
     private func heroArtwork(_ meta: MetaPreview) -> some View {
         let textSideIsRight = store.settings
             .language.layoutDirection == .rightToLeft
@@ -2662,15 +2668,18 @@ struct HomeView: View {
         // banner image -> gradual fade -> posters, with no
         // black band in between.
         let artworkHeight = HeroZone.height + 340
-        return ZStack {
-            PosterImage(urlString: meta.background,
+        return ZStack(alignment: .top) {
+            PosterImage(urlString: ArtworkURL
+                            .highestBackdrop(meta.background),
                         title: meta.name, kind: .backdrop,
                         fallbackURLString: meta.poster,
-                        qualityOverride: .high,
-                        maxPixelSize: 1920,
+                        qualityOverride: .uhd4k,
+                        maxPixelSize: 3840,
                         imageAlignment: .top)
                 .frame(maxWidth: .infinity)
-                .frame(height: artworkHeight)
+                // True 16:9 at 1920 wide: no fill-crop zoom.
+                .frame(height: HeroZone.height,
+                       alignment: .top)
                 .id(meta.typeScopedID)
                 .transition(.opacity)
             if previewItem?.typeScopedID
@@ -2687,7 +2696,8 @@ struct HomeView: View {
                         }
                     })
                     .frame(maxWidth: .infinity)
-                    .frame(height: artworkHeight)
+                    .frame(height: HeroZone.height,
+                           alignment: .top)
                     .transition(.opacity)
             }
             // Vertical readability gradient: light top dim
@@ -2753,13 +2763,12 @@ struct HomeView: View {
         guard candidates.count > 1 else { return }
         let next = candidates[
             (currentHeroIndex + 1) % candidates.count]
-        guard let url = ArtworkURL.upgraded(
-            next.background ?? next.poster,
-            quality: .high, kind: .backdrop),
+        guard let url = ArtworkURL.highestBackdrop(
+            next.background ?? next.poster),
               !url.isEmpty else { return }
         Task.detached(priority: .utility) {
             _ = await ArtworkImageCache.shared.image(
-                urlString: url, maxPixelSize: 1920)
+                urlString: url, maxPixelSize: 3840)
         }
     }
 

@@ -899,10 +899,61 @@ struct AddonClient {
 
     // MARK: Aggregation helpers
 
-    /// Streams from every enabled add-on that declares the stream resource
-    /// for this type/id (manifest top-level types/idPrefixes included —
-    /// see AddonManifest decoding). Failures from individual add-ons are
-    /// skipped so one broken add-on never blocks the rest.
+    /// Per-add-on stream outcome for the sources sheet
+    /// (build 47): why an enabled add-on contributed
+    /// nothing, visible even when other add-ons succeed
+    /// (previously diagnostics showed only when the whole
+    /// list was empty, so a silently-absent add-on was
+    /// undiagnosable). Carries the manifest NAME only —
+    /// never the manifest URL or any key/token in it.
+    struct AddonStreamOutcome: Identifiable, Equatable {
+        enum Kind: Equatable {
+            case streams(Int)
+            /// Answered with zero rows.
+            case empty
+            /// Rows came back, none playable/debrid/yt.
+            case filtered(Int)
+            /// Secret-free category from
+            /// `streamFailureReason` (timeout, http-404…).
+            case failed(String)
+        }
+        /// Installed-order index; identity without URLs.
+        let index: Int
+        let addonName: String
+        /// Stored manifest declares a matching stream
+        /// resource. Display ordering only (declared
+        /// add-ons' failures first) — never a fetch gate.
+        let declaresStream: Bool
+        let kind: Kind
+        var id: Int { index }
+        var isProblem: Bool {
+            if case .streams = kind { return false }
+            return true
+        }
+        /// Best-outcome ranking across primary/alt-ID
+        /// phases: a later success erases an earlier
+        /// failure line, never the reverse.
+        var rank: Int {
+            switch kind {
+            case .streams(let n): return 3000 + min(n, 999)
+            case .filtered(let n): return 2000 + min(n, 999)
+            case .empty: return 1000
+            case .failed: return 0
+            }
+        }
+    }
+
+    /// Streams from EVERY enabled add-on (build 47): the
+    /// stored manifest's stream declaration no longer
+    /// gates who gets asked. A stale/partial stored
+    /// manifest (types/idPrefixes/resources drifted from
+    /// the live add-on) silently hid a working add-on
+    /// whenever any declaring add-on succeeded — the
+    /// declared/undeclared fallback only asked the rest
+    /// when nothing usable came back. Failures from
+    /// individual add-ons are skipped so one broken
+    /// add-on never blocks the rest, and reported per
+    /// add-on via `AddonStreamOutcome`.
     func allStreams(
         addons: [InstalledAddon],
         type: String,
@@ -911,9 +962,15 @@ struct AddonClient {
             [(addon: InstalledAddon, streams: [AddonStream])]
         ) -> Void)? = nil
     ) async -> [(addon: InstalledAddon, streams: [AddonStream])] {
-        await allStreamsResult(
+        let wrapped: (@MainActor (
+            [(addon: InstalledAddon, streams: [AddonStream])],
+            [AddonStreamOutcome]
+        ) -> Void)? = onPartial.map { partial in
+            { groups, _ in partial(groups) }
+        }
+        return await allStreamsResult(
             addons: addons, type: type, videoID: videoID,
-            onPartial: onPartial).groups
+            onPartial: wrapped).groups
     }
 
     /// `allStreams` plus how many candidate add-ons failed, so
@@ -930,12 +987,14 @@ struct AddonClient {
         alternateVideoID: String? = nil,
         candidateVideoIDs: [String] = [],
         onPartial: (@MainActor (
-            [(addon: InstalledAddon, streams: [AddonStream])]
+            [(addon: InstalledAddon, streams: [AddonStream])],
+            [AddonStreamOutcome]
         ) -> Void)? = nil
     ) async -> (groups: [(addon: InstalledAddon,
                           streams: [AddonStream])],
                 failures: Int, candidates: Int,
-                diagnostics: String) {
+                diagnostics: String,
+                outcomes: [AddonStreamOutcome]) {
         var seenAddonIDs: Set<String> = []
         let enabled = addons.enumerated().filter { _, addon in
             addon.isEnabled
@@ -976,17 +1035,13 @@ struct AddonClient {
                 candidateIDs = fixed
             }
         }
-        let declared = enabled.filter { _, addon in
-            addon.manifest.hasResource(
-                named: "stream", matchingType: canonicalType,
-                id: videoID)
-        }
-        let declaredIDs = Set(declared.map { $0.1.id })
-        let undeclared = enabled.filter {
-            !declaredIDs.contains($0.1.id)
-        }
+        // Build 47: no declared/undeclared split — every
+        // enabled add-on is asked (see `allStreams` doc).
+        // The declaration is kept per outcome for display
+        // ordering only.
         typealias Collected = (Int, InstalledAddon,
-                               [AddonStream], Bool, String)
+                               [AddonStream], Bool, String,
+                               AddonStreamOutcome)
         var collected: [Collected] = []
         var diagnostics: [String] = []
 
@@ -1021,6 +1076,21 @@ struct AddonClient {
                 .filter { !$0.streams.isEmpty }
         }
 
+        /// Best outcome per add-on across phases so far,
+        /// installed order kept.
+        func outcomeSnapshot() -> [AddonStreamOutcome] {
+            var best: [Int: AddonStreamOutcome] = [:]
+            for entry in collected {
+                let outcome = entry.5
+                if let existing = best[outcome.index],
+                   existing.rank >= outcome.rank {
+                    continue
+                }
+                best[outcome.index] = outcome
+            }
+            return best.values.sorted { $0.index < $1.index }
+        }
+
         func fetch(
             _ candidates: [(Int, InstalledAddon)],
             id: String, phase: String
@@ -1041,7 +1111,28 @@ struct AddonClient {
                 ) { group in
                     for (index, addon) in batch {
                         group.addTask {
-                            let name = addon.manifest.name
+                            // Name only, scrubbed: a
+                            // manifest name must never
+                            // smuggle a URL/key into the
+                            // sheet or diagnostics.
+                            let name = String(
+                                SecretRedactor.scrub(
+                                    addon.manifest.name)
+                                    .prefix(60))
+                            let declares = addon.manifest
+                                .hasResource(
+                                    named: "stream",
+                                    matchingType: canonicalType,
+                                    id: videoID)
+                            func outcome(
+                                _ kind: AddonStreamOutcome.Kind
+                            ) -> AddonStreamOutcome {
+                                AddonStreamOutcome(
+                                    index: index,
+                                    addonName: name,
+                                    declaresStream: declares,
+                                    kind: kind)
+                            }
                             do {
                                 let answer = try await self
                                     .streamsDetailed(
@@ -1049,20 +1140,30 @@ struct AddonClient {
                                         type: canonicalType,
                                         videoID: id)
                                 let reason: String
+                                let kind: AddonStreamOutcome.Kind
                                 if !answer.streams.isEmpty {
                                     reason = "\(name): \(answer.streams.count)"
+                                    kind = .streams(
+                                        answer.streams.count)
                                 } else if answer.rawCount > 0 {
                                     reason = "\(name): filtered \(answer.rawCount)"
+                                    kind = .filtered(
+                                        answer.rawCount)
                                 } else {
                                     reason = "\(name): empty"
+                                    kind = .empty
                                 }
                                 return (index, addon,
                                         answer.streams,
-                                        false, reason)
+                                        false, reason,
+                                        outcome(kind))
                             } catch {
+                                let category = Self
+                                    .streamFailureReason(error)
                                 return (index, addon, [],
                                         true,
-                                        "\(name): \(Self.streamFailureReason(error))")
+                                        "\(name): \(category)",
+                                        outcome(.failed(category)))
                             }
                         }
                     }
@@ -1075,25 +1176,23 @@ struct AddonClient {
                         // the first answers hostage to the
                         // slowest add-on in the batch.
                         if let onPartial {
-                            await onPartial(snapshot())
+                            await onPartial(snapshot(),
+                                            outcomeSnapshot())
                         }
                     }
                 }
             }
         }
 
-        // Phase 1: add-ons declaring this type/id (or every
-        // enabled add-on when none declare it — stale/partial
-        // manifests must not silently hide sources).
-        await fetch(declared.isEmpty ? enabled : declared,
-                    id: videoID, phase: "id")
-        // Phase 2: a declaring add-on answering empty used to
-        // block every undeclared add-on from ever being asked,
-        // even when the real source add-on's stored manifest
-        // did not match. Ask the rest before giving up.
-        // Junk ytId-only rows must not block fallback/alt
-        // phases: only a playable or debrid-resolvable
-        // stream counts as "sources found".
+        // Phase 1 (build 47): EVERY enabled add-on, always
+        // — declared or not. Batches of 8 with progressive
+        // delivery (see `fetch`) keep the fan-out bounded
+        // and Play/list unblocked; per-add-on timeout is
+        // the existing 15 s in `streamsDetailed`.
+        await fetch(enabled, id: videoID, phase: "id")
+        // Junk ytId-only rows must not block alt phases:
+        // only a playable or debrid-resolvable stream
+        // counts as "sources found".
         func hasUsableStream() -> Bool {
             collected.contains { entry in
                 entry.2.contains {
@@ -1101,11 +1200,7 @@ struct AddonClient {
                 }
             }
         }
-        if !hasUsableStream(), !declared.isEmpty {
-            await fetch(undeclared, id: videoID,
-                        phase: "fallback")
-        }
-        // Phase 3: metadata add-ons key titles by tmdb:/etc.
+        // Phase 2: metadata add-ons key titles by tmdb:/etc.
         // while stream add-ons key by tt… (and vice versa).
         // Try each alternate candidate ID sequentially,
         // stopping as soon as one yields a usable stream.
@@ -1115,13 +1210,23 @@ struct AddonClient {
                         phase: "alt-id")
         }
         let groups = snapshot()
+        let outcomes = outcomeSnapshot()
         let header = "type=\(canonicalType) candidates=["
             + candidateIDs.joined(separator: ",") + "]"
         return (groups: groups,
-                failures: collected.filter { $0.3 }.count,
+                // Per-add-on final failures (an alt-ID
+                // success no longer leaves the primary
+                // failure counted against the total).
+                failures: outcomes.filter {
+                    if case .failed = $0.kind {
+                        return true
+                    }
+                    return false
+                }.count,
                 candidates: enabled.count,
                 diagnostics: ([header] + diagnostics).joined(
-                    separator: " • "))
+                    separator: " • "),
+                outcomes: outcomes)
     }
 
     /// Drops exact duplicate streams within one add-on's answer

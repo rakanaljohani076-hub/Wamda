@@ -2251,14 +2251,26 @@ struct SettingsView: View {
                 .fetchAddonManifestURLs()
             var imported = 0
             var failed = 0
+            var importedURLs: Set<String> = []
             for url in urls {
                 do {
                     try await store.importAddon(manifestURL: url)
                     imported += 1
+                    importedURLs.insert(
+                        AppStore.normalizedManifestURL(url))
                 } catch {
                     failed += 1
                 }
             }
+            // Build 47: sync refreshes stored manifests
+            // too — add-ons the account did not return,
+            // and ones whose import fetch just failed,
+            // re-fetch their manifest now instead of
+            // keeping a stale stored copy (types/
+            // idPrefixes/resources) until next launch.
+            // Just-imported add-ons are already fresh.
+            await store.refreshStoredAddonManifests(
+                excluding: importedURLs)
             statusMessage = store.tr(
                 "استوردنا \(imported) إضافة من حساب Stremio" +
                     (failed > 0 ? "، وتعذّر استيراد \(failed)" : ""),
@@ -2279,9 +2291,7 @@ struct SettingsView: View {
                  "Debrid turns torrent (infoHash) streams from your add-ons into fast direct links using your own API key. Both services can be active together: every saved key is enabled, conversion tries the preferred one first and falls back to the other on failure or an uncached file. Keys live in the Keychain only; no key is bundled with the app.")
             popupRow("خدمة Debrid المفضلة أولاً",
                      "Preferred Debrid Provider",
-                     value: store.settings.debridProvider == .none
-                         ? store.tr("بدون خدمة", "None")
-                         : store.settings.debridProvider.label,
+                     value: debridPreferenceValueText,
                      popup: .debridProvider)
             row("تحويل الروابط تلقائيًا", "Auto-Resolve Streams",
                 description: ("عند تشغيل رابط تورنت، يحوّله Debrid تلقائيًا لرابط مباشر قبل التشغيل.",
@@ -2291,6 +2301,59 @@ struct SettingsView: View {
             debridProviderCard(.realDebrid, keyInput: $realDebridKeyInput)
             debridProviderCard(.torBox, keyInput: $torBoxKeyInput)
         }
+    }
+
+    /// Row value names BOTH active services, not just the
+    /// preferred one: showing only "Real-Debrid" after
+    /// picking "Real-Debrid first, then TorBox" read as
+    /// TorBox being switched off. The selector is try
+    /// order only; every saved key stays active.
+    @MainActor
+    private var debridPreferenceValueText: String {
+        let preferred = store.settings.debridProvider
+        guard preferred != .none else {
+            return store.tr("بدون خدمة — إيقاف الكل",
+                            "None — disable both")
+        }
+        let active = DebridService.activeProviders(
+            preferred: preferred)
+        let other: DebridProvider =
+            preferred == .realDebrid ? .torBox : .realDebrid
+        if active.count > 1 {
+            return store.tr(
+                "\(preferred.label) أولاً ثم \(other.label) — الثنتين مفعّلتين",
+                "\(preferred.label) first, then \(other.label) — both active")
+        }
+        if active.count == 1 {
+            return store.tr(
+                "\(active[0].label) مفعّلة — \(other.label) بلا مفتاح",
+                "\(active[0].label) active — \(other.label) has no key")
+        }
+        return store.tr(
+            "\(preferred.label) أولاً ثم \(other.label) — ما في مفاتيح محفوظة",
+            "\(preferred.label) first, then \(other.label) — no keys saved")
+    }
+
+    /// Per-card activation state: a saved key means the
+    /// service is ACTIVE (fallback included) unless the
+    /// selector is "none"; preference order never
+    /// deactivates the other service.
+    @MainActor
+    private func debridCardStatusText(
+        _ provider: DebridProvider) -> String {
+        guard DebridService.hasKey(for: provider) else {
+            return store.tr("لا يوجد مفتاح بعد", "No key yet")
+        }
+        if store.settings.debridProvider == .none {
+            return store.tr(
+                "مفتاح محفوظ — موقفة (بدون خدمة)",
+                "Key saved — off (None selected)")
+        }
+        return store.settings.debridProvider == provider
+            ? store.tr("مفعّلة أولاً — مفتاح محفوظ",
+                       "Active first — key saved")
+            : store.tr("مفعّلة احتياطاً — مفتاح محفوظ",
+                       "Active as fallback — key saved")
     }
 
     @MainActor
@@ -2304,9 +2367,7 @@ struct SettingsView: View {
                     .font(scaledFont(SettingsMetrics.labelSize,
                                      weight: .bold))
                     .foregroundColor(store.palette.primaryText)
-                Text(DebridService.hasKey(for: provider)
-                     ? store.tr("مفتاح محفوظ في Keychain", "Key saved in Keychain")
-                     : store.tr("لا يوجد مفتاح بعد", "No key yet"))
+                Text(debridCardStatusText(provider))
                     .font(scaledFont(25))
                     .foregroundColor(store.palette.secondaryText)
                 Spacer()

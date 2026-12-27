@@ -19,13 +19,13 @@ enum AppSection: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .home: return "house.fill"
-        case .series: return "tv.fill"
-        case .movies: return "film.fill"
+        case .home: return "house"
+        case .series: return "tv"
+        case .movies: return "film"
         case .search: return "magnifyingglass"
-        case .myList: return "bookmark.fill"
+        case .myList: return "bookmark"
         case .calendar: return "calendar"
-        case .settings: return "gearshape.fill"
+        case .settings: return "gearshape"
         }
     }
 
@@ -2218,7 +2218,10 @@ struct RootView: View {
         HStack(spacing: 14) {
             profileCircle
             logoButton
-            HStack(spacing: 1) {
+            // Build 47 design 14: icon + word inline,
+            // comfortable 14pt between items (clustered
+            // corner, not scattered, not cramped).
+            HStack(spacing: 14) {
                 ForEach(AppSection.allCases) { item in
                     pillButton(item)
                 }
@@ -2946,54 +2949,50 @@ struct NavPillLabel: View {
         red: 233 / 255, green: 196 / 255, blue: 106 / 255)
 
     var body: some View {
-        // Build 46: the underline is an OVERLAY on the
-        // text, not a VStack sibling. As a sibling the
-        // bare Capsule (height frame only) was
-        // horizontally flexible and stretched every
-        // pill to an equal share of the bar — the
-        // scattered-words bug. As an overlay it takes
-        // exactly the word's width and cannot affect
-        // the label's size at all. The 10pt bottom
-        // padding reserves the old VStack geometry
-        // (7 gap + 3 underline) below the text.
-        Text(title)
-            .font(design.font(size: fontSize,
-                              weight: isSelected
-                                  || isFocused
-                                  ? .bold : .semibold))
-            .lineLimit(1)
-            .fixedSize()
-            .overlay(alignment: .bottom) {
-                // Light, smooth, thin gold underline —
-                // the ONE cursor, following focus only.
-                // Selected section gets no underline/
-                // fill (that was the stuck second
-                // indicator on الرئيسية).
-                Capsule(style: .continuous)
-                    .fill(Self.gold.opacity(
-                        isFocused ? 0.95 : 0))
-                    .frame(height: 3)
-                    .shadow(color: isFocused
-                            ? Self.gold.opacity(0.45)
-                            : .clear,
-                            radius: 8, y: 2)
-                    .scaleEffect(x: isFocused ? 1 : 0.55)
-                    .offset(y: 10)
-            }
-            .padding(.bottom, 10)
-            .foregroundColor(.white.opacity(
-                isFocused || isSelected ? 1 : 0.72))
-            .shadow(color: .black.opacity(0.55),
-                    radius: 8, y: 2)
-            // Build 45: side padding 4 (was 6) — with
-            // the top bar's inner spacing 1 the
-            // glyph-to-glyph gap between words is 9pt,
-            // one close group.
-            .padding(.horizontal, 4)
-            .padding(.vertical, 6)
-            .animation(.timingCurve(0.22, 0.61, 0.21, 1.0,
-                                    duration: 0.32),
-                       value: isFocused)
+        // Build 47 design 14 (approved): SF Symbol icon
+        // + word inline on one line, no background.
+        // Selected/focused item is gold with a gold
+        // underline; others snow-white. The underline
+        // stays an OVERLAY (build 46 root cause: as a
+        // VStack sibling the flexible Capsule stretched
+        // every pill to an equal share of the bar and
+        // scattered the words). 10pt bottom padding
+        // reserves the underline geometry.
+        let active = isSelected || isFocused
+        HStack(spacing: 7) {
+            Image(systemName: symbol)
+                .font(.system(size: fontSize * 0.82,
+                              weight: active
+                                  ? .semibold : .regular))
+            Text(title)
+                .font(design.font(size: fontSize,
+                                  weight: active
+                                      ? .bold : .semibold))
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .overlay(alignment: .bottom) {
+            Capsule(style: .continuous)
+                .fill(Self.gold.opacity(active ? 0.95 : 0))
+                .frame(height: 3)
+                .shadow(color: active
+                        ? Self.gold.opacity(0.45)
+                        : .clear,
+                        radius: 8, y: 2)
+                .scaleEffect(x: active ? 1 : 0.55)
+                .offset(y: 10)
+        }
+        .padding(.bottom, 10)
+        .foregroundColor(active
+                         ? Self.gold
+                         : .white.opacity(0.85))
+        .shadow(color: .black.opacity(0.55),
+                radius: 8, y: 2)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 6)
+        .animation(.timingCurve(0.22, 0.61, 0.21, 1.0,
+                                duration: 0.32),
+                   value: isFocused)
     }
 }
 
