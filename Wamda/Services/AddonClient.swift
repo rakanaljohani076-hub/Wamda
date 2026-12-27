@@ -965,8 +965,17 @@ struct AddonClient {
         let wrapped: (@MainActor (
             [(addon: InstalledAddon, streams: [AddonStream])],
             [AddonStreamOutcome]
-        ) -> Void)? = onPartial.map { partial in
-            { groups, _ in partial(groups) }
+        ) -> Void)?
+        if let partial = onPartial {
+            // Assigned directly to the @MainActor-typed
+            // variable so the closure itself is
+            // main-actor-isolated (via `map` it was
+            // nonisolated and could not call `partial`
+            // synchronously). Delivery stays synchronous
+            // and in order at the awaited call site.
+            wrapped = { groups, _ in partial(groups) }
+        } else {
+            wrapped = nil
         }
         return await allStreamsResult(
             addons: addons, type: type, videoID: videoID,

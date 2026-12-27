@@ -579,7 +579,8 @@ final class AppStore: ObservableObject {
             await inFlight.value
         }
         let task = Task { @MainActor [weak self] in
-            await self?.performManifestRefresh(
+            guard let self else { return }
+            await self.performManifestRefresh(
                 excluding: excludedURLs)
         }
         manifestRefreshGeneration += 1
