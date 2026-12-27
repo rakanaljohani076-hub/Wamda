@@ -205,6 +205,12 @@ struct WamdaScaleFocusButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .focusEffectDisabled()
+                // Ring has NO fixed frame (build 45 note):
+                // an unframed overlay shape takes the
+                // label's actual bounds, so on Home rows
+                // it expands with the trailer-preview
+                // card instead of staying poster-size.
+                // WamdaPosterFocusButtonStyle now matches.
                 .overlay {
                     if glassBorder {
                         RoundedRectangle(
@@ -285,8 +291,10 @@ final class IdleTracker {
 // - Repeating stops on release/cancel, on any other press
 //   (select/menu/play-pause), when disabled (splash,
 //   playback, PIN, screensaver), after 20 s (missed
-//   release watchdog), or after two steps that fail to
-//   move focus (edge of a row/page — no wrap, no trap).
+//   release watchdog), or after steps that fail to move
+//   focus (2 horizontal, 5 vertical — build 45, row
+//   scrolls need settle time; edge of a row/page —
+//   no wrap, no trap).
 // - No repeating inside the player or text fields, and
 //   no horizontal repeating from a full-width banner
 //   (left/right there switch titles via onMoveCommand;
@@ -485,13 +493,31 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 unchangedSteps = 0
             } else {
                 unchangedSteps += 1
-                if unchangedSteps >= 2 {
+                // Build 45: vertical holds tolerate more
+                // dead steps before giving up. A row is
+                // ~480pt tall, so each vertical step
+                // starts a long scroll animation; mid-
+                // settle the focused item can briefly
+                // read as nil (diag S1) or reject the
+                // update (S10), and the old limit of 2
+                // killed the hold after ~2 rows.
+                // Horizontal keeps the old limit exactly.
+                let isVertical = direction == .upArrow
+                    || direction == .downArrow
+                if unchangedSteps >= (isVertical ? 5 : 2) {
                     stopRepeating()
                     return
                 }
             }
             // Gentle acceleration the longer it is held.
-            scheduleStep(after: elapsed > 1.6 ? 0.11 : 0.17)
+            // Vertical steps a touch slower (build 45)
+            // so each row's scroll can settle before
+            // the next geometric step is measured.
+            let isVertical = direction == .upArrow
+                || direction == .downArrow
+            scheduleStep(after: isVertical
+                         ? (elapsed > 1.6 ? 0.14 : 0.19)
+                         : (elapsed > 1.6 ? 0.11 : 0.17))
         }
 
         /// Diagnostic exit code (build 44): records the
@@ -623,12 +649,20 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             }
             let centre = CGPoint(x: focusedFrame.midX,
                                  y: focusedFrame.midY)
+            let isVertical = direction == .upArrow
+                || direction == .downArrow
             // Next items may sit just off-screen in a
             // scrolling row; far-off lazy items may not.
+            // Build 45: vertical reach is much larger —
+            // one row pitch is ~550-600pt (480 poster +
+            // title/spacing), so the old 700 inset could
+            // exclude the next row's posters entirely
+            // when the focused row sat high on screen,
+            // ending the hold after ~2 rows. Horizontal
+            // reach is unchanged.
             let reachable = window.bounds.insetBy(
-                dx: -700, dy: -700)
-            var best: UIView?
-            var bestScore = CGFloat.greatestFiniteMagnitude
+                dx: -700, dy: isVertical ? -1400 : -700)
+            var scored: [(score: CGFloat, view: UIView)] = []
             for candidate in leaves {
                 let frame = candidate.convert(
                     candidate.bounds, to: window)
@@ -665,26 +699,63 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                     return false
                 }
                 guard primary > 4 else { continue }
+                // Build 45: never leap more than about
+                // two row pitches vertically — with the
+                // larger reach, an edge-of-page hold
+                // must stop, not jump to a far section.
+                if isVertical, primary > 1300 { continue }
                 // Prefer straight-ahead neighbours; a
                 // diagonal item only wins when nothing
                 // aligned exists in that direction.
-                let score = primary + cross * 2.5
-                if score < bestScore {
-                    bestScore = score
-                    best = candidate
+                // Build 45 vertical scoring also weighs
+                // centre-column offset (ranges overlap
+                // for any poster within one column, so
+                // the gap alone could not tell aligned
+                // from half-a-column off) and punishes
+                // cross-axis gaps harder. Horizontal
+                // scoring is byte-for-byte the old one.
+                let score: CGFloat
+                if isVertical {
+                    let columnOffset = abs(
+                        frame.midX - centre.x)
+                    score = primary + cross * 3.5
+                        + columnOffset * 0.35
+                } else {
+                    score = primary + cross * 2.5
                 }
+                scored.append((score: score, view: candidate))
             }
-            guard let best else {
+            guard !scored.isEmpty else {
                 noteDiagScroll("S9 nocandidate")
                 return false
             }
-            focusSystem.requestFocusUpdate(to: best)
-            focusSystem.updateFocusIfNeeded()
-            let moved = (focusSystem.focusedItem as? UIView)
-                !== focused
-            noteDiagScroll(moved ? "S0 moved"
-                                 : "S10 focusRejected")
-            return moved
+            scored.sort { $0.score < $1.score }
+            // Build 45: one rejected candidate no longer
+            // ends the step vertically. Mid-scroll the
+            // best geometric target is often inside a
+            // focus section / lazy row that refuses the
+            // update until it settles; trying the next
+            // few aligned candidates keeps the hold
+            // moving. Horizontal tries exactly one, as
+            // before. Guards above (banner/player/text/
+            // modal) already filtered every candidate.
+            let attempts = isVertical
+                ? Array(scored.prefix(5))
+                : Array(scored.prefix(1))
+            for (index, attempt) in attempts.enumerated() {
+                focusSystem.requestFocusUpdate(
+                    to: attempt.view)
+                focusSystem.updateFocusIfNeeded()
+                if (focusSystem.focusedItem as? UIView)
+                    !== focused {
+                    noteDiagScroll(index == 0
+                                   ? "S0 moved"
+                                   : "S0 movedRetry\(index + 1)")
+                    return true
+                }
+            }
+            noteDiagScroll("S10 focusRejected")
+            return false
         }
 
         /// Gap between two ranges on the cross axis
@@ -1192,14 +1263,27 @@ struct RootView: View {
                !(store.cinemaModeActive && store.isPlaybackActive) {
                 // minuteTick read: recompute effective theme hourly
                 let _ = minuteTick
-                // Extreme physical top-right corner (Rakan's
-                // red dot), independent of RTL: force LTR
-                // inside the clock container so يمين always
-                // means the physical right. Small safe padding
-                // only (40 top / 60 side in the top-bar style);
-                // see clockHorizontalPadding/clockTopPadding
-                // for the styles whose chrome owns that corner.
-                clockView
+                // Build 45: top-bar style = smaller clock
+                // centred UNDER the profile picture. The
+                // 48pt frame matches the profile's width
+                // and the capsule centres in it (over-
+                // flowing both sides unclipped, whatever
+                // the locale's time width), with the
+                // frame's leading edge at the bar's 60pt
+                // padding — exact centring, no width
+                // guessing. Other styles keep the fixed
+                // physical top-right corner. LTR is forced
+                // inside so the digits never mirror; see
+                // clockAlignment/clockHorizontalPadding/
+                // clockTopPadding for the per-style math.
+                Group {
+                    if store.settings.navigationStyle
+                        == .topBar {
+                        clockView.frame(width: 48)
+                    } else {
+                        clockView
+                    }
+                }
                     .environment(\.layoutDirection, .leftToRight)
                     .padding(.horizontal, clockHorizontalPadding)
                     .padding(.top, clockTopPadding)
@@ -1866,55 +1950,68 @@ struct RootView: View {
 
     // MARK: Clock placement (clear of profile/sidebar, item 7)
 
-    /// The clock is FIXED at the physical top-right corner
-    /// (item 4) in every chrome style and language — an
-    /// overlay on the root, so it never scrolls with Home.
-    /// Leading is the physical right under RTL.
+    /// Build 45: in the top-bar style the (smaller) clock
+    /// sits UNDER the profile picture, so it anchors to
+    /// the profile's corner — leading in both languages
+    /// (physical right in RTL, physical left in LTR,
+    /// matching where topBar puts the profile). Other
+    /// styles keep the fixed physical top-right corner
+    /// (item 4). An overlay on the root either way, so
+    /// it never scrolls with Home.
     private var clockAlignment: Alignment {
-        store.settings.language.layoutDirection == .rightToLeft
-            ? .topLeading : .topTrailing
+        if store.settings.navigationStyle == .topBar {
+            return .topLeading
+        }
+        return store.settings.language.layoutDirection
+            == .rightToLeft ? .topLeading : .topTrailing
     }
 
     private var clockHorizontalPadding: CGFloat {
-        // Extreme physical right with a small safe inset:
-        // 60 from the corner in every style — except when
-        // the sidebar itself owns that corner (RTL sidebar
-        // sits on the right, profile chip at its top), where
-        // the capsule insets past the sidebar instead of
-        // covering the profile chip; and except the RTL top
-        // bar (build 42), where the profile picture owns
-        // the corner and the capsule sits just inward of
-        // it: 60 bar inset + 48 profile + 20 gap.
+        // Top bar: 60 = the bar's own horizontal padding,
+        // so the clock's 48pt centring frame (see the
+        // overlay) starts exactly where the 48pt profile
+        // picture starts and their centres line up.
+        // Sidebar RTL: inset past the sidebar instead of
+        // covering its profile chip. Elsewhere: 60 from
+        // the physical right corner.
         let isRTL = store.settings.language.layoutDirection
             == .rightToLeft
         if store.settings.navigationStyle == .sidebar, isRTL {
             return sidebarWidth + 40
         }
-        if store.settings.navigationStyle == .topBar, isRTL {
-            return 128
-        }
         return 60
     }
 
     private var clockTopPadding: CGFloat {
-        // Extreme top: 40 in the top-bar/sidebar styles (the
-        // top bar reserves the capsule's corner, so nothing
-        // sits under it there). The minimal bar runs its
-        // icons/profile/brand across the whole top edge, so
-        // there the capsule drops below it (60 + 76 + 20)
-        // instead of overlapping them.
         switch store.settings.navigationStyle {
-        case .topBar: return 28
+        case .topBar:
+            // Under the profile picture (build 45):
+            // bar top padding 30 + 64 row height with
+            // the 48pt profile centred in it puts the
+            // profile's bottom at 30 + 8 + 48 = 86;
+            // +8 gap = 94. The small capsule (~40 tall)
+            // then sits in the bar's bottom-padding
+            // zone over the banner, clear of the words.
+            return 94
         case .sidebar: return 40
-        case .none: return 156
+        case .none:
+            // The minimal bar runs its icons/profile/
+            // brand across the whole top edge, so there
+            // the capsule drops below it (60 + 76 + 20)
+            // instead of overlapping them.
+            return 156
         }
     }
 
     /// Glassy capsule clock (Components.swift). It floats over
     /// hero/banner artwork and never intercepts focus or presses
-    /// (allowsHitTesting off in the capsule).
+    /// (allowsHitTesting off in the capsule). Smaller in
+    /// the top-bar style, where it lives under the
+    /// profile picture; full size elsewhere.
     private var clockView: some View {
-        ClockCapsuleView()
+        ClockCapsuleView(
+            sizeScale: store.settings.navigationStyle
+                == .topBar ? 0.72 : 1)
     }
 
     // MARK: Layout insets
@@ -2061,24 +2158,19 @@ struct RootView: View {
         .focusSection()
     }
 
-    // MARK: Top bar (approved reference shape, 2026-12-22)
+    // MARK: Top bar (integrated into the banner)
     //
-    // Exactly: «Wamda» wordmark top-left (plain text, not a
-    // focus stop), ONE centered frosted-glass pill with the
-    // seven sections and nothing else — الرئيسية، مسلسلات،
-    // أفلام، بحث، قائمتي، تقويم، إعدادات (no إحصائيات, no
-    // Add-ons item — that lives in Settings),
-    // icons + complete words, selected
-    // item in its own lighter inner pill — and the clock
-    // capsule top-right (overlay above), in the SAME glass
-    // material as the pill (ultraThinMaterial + the clock's
-    // exact stroke gradient/shadow). No avatar in this bar;
-    // profile switching is a long-press on الرئيسية here (the
-    // sidebar/minimal styles keep their profile chip). Focus
-    // ONLY scales the item: no outline, no fill change.
-    // Physical left/right are fixed, so the bar itself is LTR;
-    // the pill follows the UI language direction inside (RTL:
-    // الرئيسية at the pill's physical right, الإعدادات left).
+    // One close group at the leading corner: profile
+    // picture (square, soft corners), ومضة logo
+    // (decorative, not a focus stop), then the seven
+    // sections — الرئيسية، مسلسلات، أفلام، بحث، قائمتي،
+    // تقويم، إعدادات (no إحصائيات, no Add-ons item —
+    // that lives in Settings) as complete words with a
+    // gold underline cursor. The smaller clock capsule
+    // sits under the profile picture (root overlay, no
+    // reserve in this row). The row follows the UI
+    // language direction (RTL: profile at the physical
+    // right, الرئيسية next to the logo; LTR mirrored).
 
     private var topBar: some View {
         // Integrated into the banner (2026-12-26): no
@@ -2086,50 +2178,36 @@ struct RootView: View {
         // artwork with only a subtle top gradient for
         // legibility. Order (RTL, physical right→left):
         // profile picture at the top corner (square, soft
-        // corners, build 42), clock reserve (the capsule
-        // sits just inward of the profile — see
-        // clockHorizontalPadding), ومضة logo (same
-        // size/font, unchanged, decorative, still between
-        // the profile and الرئيسية), then الرئيسية …
-        // إعدادات. In LTR the profile takes the left corner
-        // and the clock reserve moves to the trailing end,
-        // where the capsule actually sits. The cursor is a
-        // light, smooth, thin gold underline that follows
-        // focus ONLY (selected section is just bold white,
-        // so there is never a second stuck indicator).
-        HStack(spacing: 26) {
+        // corners, build 42), ومضة logo (same size/font,
+        // unchanged artwork, decorative non-focus, still
+        // between the profile and الرئيسية), then
+        // الرئيسية … إعدادات. In LTR the profile takes
+        // the left corner and the same order reads
+        // left→right. Build 45: NO clock reserve in the
+        // row in either language — the smaller clock now
+        // sits under the profile picture (root overlay),
+        // so nothing pushes the logo/words away from
+        // the profile. The cursor is a light, smooth,
+        // thin gold underline that follows focus ONLY
+        // (selected section is just bold white, so there
+        // is never a second stuck indicator). Focus order
+        // is الرئيسية <-> profile directly: the logo
+        // between them is not a focus stop.
+        // One close group (build 45): outer spacing 14
+        // (was 26) and inner word spacing 1 with the
+        // labels' side padding trimmed to 4 (see
+        // NavPillLabel), so profile + logo + seven words
+        // read as a single grouped menu instead of
+        // scattering across the bar.
+        HStack(spacing: 14) {
             profileCircle
-            if store.settings.language.layoutDirection
-                == .rightToLeft {
-                Color.clear.frame(
-                    width: store.settings.showClock ? 190 : 0,
-                    height: 1)
-            }
             logoButton
-            // The seven words as ONE close group
-            // (2026-12-26): inner spacing 2 (was 10, i.e.
-            // a 22pt glyph-to-glyph gap with the labels'
-            // 6pt side padding; now 14pt — Rakan still
-            // felt them scattered at 22), so they read
-            // as a single grouped menu instead of
-            // scattering across the bar.
-            // The outer row keeps spacing 26, so the
-            // profile corner, clock reserve, logo and
-            // الرئيسية all stay exactly where they were;
-            // only مسلسلات … إعدادات pull in toward it.
-            // Order/focus stops are unchanged.
-            HStack(spacing: 2) {
+            HStack(spacing: 1) {
                 ForEach(AppSection.allCases) { item in
                     pillButton(item)
                 }
             }
             Spacer(minLength: 0)
-            if store.settings.language.layoutDirection
-                == .leftToRight {
-                Color.clear.frame(
-                    width: store.settings.showClock ? 190 : 0,
-                    height: 1)
-            }
         }
         .frame(minHeight: 64)
         .padding(.horizontal, 60)
@@ -2245,11 +2323,11 @@ struct RootView: View {
                      ? 1.07 : 1.0)
     }
 
-    /// Pill labels are 26pt, text scale capped at 1.02 so all
-    /// seven complete words always fit beside the logo and
-    /// the clock reserve in either language; the rest of the
-    /// UI uses the full percent. Labels are fixed-size
-    /// (never truncated).
+    /// Pill labels are 27pt, text scale capped at 1.02 so all
+    /// seven complete words always fit beside the profile
+    /// and logo in either language (no clock reserve since
+    /// build 45); the rest of the UI uses the full percent.
+    /// Labels are fixed-size (never truncated).
     private var pillFontSize: CGFloat {
         27 * min(max(store.settings.textScale, 0.9), 1.02)
     }
@@ -2873,7 +2951,10 @@ struct NavPillLabel: View {
             isFocused || isSelected ? 1 : 0.72))
         .shadow(color: .black.opacity(0.55),
                 radius: 8, y: 2)
-        .padding(.horizontal, 6)
+        // Build 45: side padding 4 (was 6) — with the
+        // top bar's inner spacing 1 the glyph-to-glyph
+        // gap between words is 9pt, one close group.
+        .padding(.horizontal, 4)
         .padding(.vertical, 6)
         .animation(.timingCurve(0.22, 0.61, 0.21, 1.0,
                                 duration: 0.32),

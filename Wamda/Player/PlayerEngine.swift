@@ -67,6 +67,10 @@ struct PlaybackRequest: Identifiable, Hashable {
     /// title); nil = automatic preferred-language sync.
     var preferredSubtitleURL: String? = nil
     var preferredSubtitleTrackName: String? = nil
+    /// Original dialogue language (ISO code, e.g. "ja"),
+    /// when the metadata knows it; nil = unknown, and
+    /// original-audio preference simply does not apply.
+    var originalLanguageCode: String? = nil
 }
 
 /// Live playback statistics for the overlay. Values the engine cannot
@@ -104,15 +108,66 @@ func wamdaClamped(_ value: Double, _ low: Double,
 /// nothing here; explicit user picks bypass this check.
 func wamdaLanguageMatches(_ candidate: String?,
                           preferred: String) -> Bool {
+    // Region suffixes ("en-US", "pt-BR") match on the
+    // base language; original-language codes arrive in
+    // ISO 639-1, 639-2 or plain-name spellings, so each
+    // known language matches on any of its spellings.
     let pref = preferred.lowercased()
-    guard pref != "original", let candidate else { return false }
-    let aliases: Set<String>
-    switch pref {
-    case "ar": aliases = ["ar", "ara", "arab", "arabic",
-                          "العربية", "عربي"]
-    case "en": aliases = ["en", "eng", "english"]
-    default: aliases = [pref]
-    }
+        .split(whereSeparator: { !$0.isLetter })
+        .first.map(String.init) ?? ""
+    guard pref != "original", !pref.isEmpty,
+          let candidate else { return false }
+    let groups: [[String]] = [
+        ["ar", "ara", "arab", "arabic", "العربية", "عربي"],
+        ["en", "eng", "english"],
+        ["ja", "jpn", "japanese"],
+        ["ko", "kor", "korean"],
+        ["zh", "zho", "chi", "chinese", "mandarin",
+         "cantonese"],
+        ["hi", "hin", "hindi"],
+        ["fr", "fra", "fre", "french"],
+        ["de", "deu", "ger", "german"],
+        ["es", "spa", "spanish", "castilian"],
+        ["it", "ita", "italian"],
+        ["pt", "por", "portuguese"],
+        ["ru", "rus", "russian"],
+        ["tr", "tur", "turkish"],
+        ["nl", "nld", "dut", "dutch"],
+        ["sv", "swe", "swedish"],
+        ["da", "dan", "danish"],
+        ["no", "nor", "norwegian", "nb", "nn"],
+        ["fi", "fin", "finnish"],
+        ["pl", "pol", "polish"],
+        ["cs", "ces", "cze", "czech"],
+        ["hu", "hun", "hungarian"],
+        ["el", "ell", "gre", "greek"],
+        ["he", "heb", "hebrew"],
+        ["th", "tha", "thai"],
+        ["vi", "vie", "vietnamese"],
+        ["id", "ind", "indonesian"],
+        ["ms", "msa", "may", "malay"],
+        ["fa", "fas", "per", "persian", "farsi"],
+        ["ur", "urd", "urdu"],
+        ["bn", "ben", "bengali"],
+        ["ta", "tam", "tamil"],
+        ["te", "tel", "telugu"],
+        ["ml", "mal", "malayalam"],
+        ["kn", "kan", "kannada"],
+        ["mr", "mar", "marathi"],
+        ["pa", "pan", "punjabi"],
+        ["uk", "ukr", "ukrainian"],
+        ["ro", "ron", "rum", "romanian"],
+        ["bg", "bul", "bulgarian"],
+        ["hr", "hrv", "croatian"],
+        ["sr", "srp", "serbian"],
+        ["sk", "slk", "slovak"],
+        ["sl", "slv", "slovenian"],
+        ["lt", "lit", "lithuanian"],
+        ["lv", "lav", "latvian"],
+        ["et", "est", "estonian"]
+    ]
+    let aliases = Set(groups.first { $0.contains(pref) }
+                      ?? [pref])
     let tokens = candidate.lowercased()
         .split(whereSeparator: { !$0.isLetter })
         .map(String.init)
@@ -612,12 +667,12 @@ private final class ThumbnailCancelFlag: @unchecked Sendable {
 /// Any-remote-press observer: a non-consuming gesture recognizer
 /// on the window that reports select / play-pause / arrow presses
 /// the moment they begin, wherever focus currently sits (hidden
-/// anchor, skip pill, transport edge, tools). It fails itself
+/// anchor, skip pill, transport edge, top chrome). It fails
 /// immediately and never cancels the real press, so focus
 /// movement and button activation proceed untouched; the proven
 /// focus/move/play-pause paths still run alongside it. Menu is
 /// deliberately excluded: Menu/Back is handled by the
-/// host's onExitCommand (close open menu/panel/tools,
+/// host's onExitCommand (close open menu/panel/picker,
 /// else exit — build 44, item 9).
 private final class RemotePressGestureRecognizer:
     UIGestureRecognizer {
@@ -907,16 +962,18 @@ extension View {
     }
 }
 
-/// Player-only focus style (build 44, item 10): NO gold
-/// outline, NO fill, NO focus shadow — snow-white icons
-/// and scale-up as the SOLE focus indicator, everywhere
-/// in the episode player (transport, below-bar icons,
-/// close X, skip pill, tools/panel buttons). The scale
-/// floor keeps the indicator readable on the small
-/// below-bar icons and the skip pill, whose call sites
-/// historically asked for only 1.04-1.10. cornerRadius
-/// stays in the API for call-site compatibility; it no
-/// longer draws anything.
+/// Player-only focus style (build 44, item 10; build
+/// 45, item 11): NO gold outline, NO fill, NO focus
+/// shadow — snow-white icons and scale-up as the SOLE
+/// focus indicator, everywhere in the episode player
+/// (transport, below-bar icons, close X, skip pill,
+/// panel buttons). Transport / below-bar / close call
+/// sites ask for 1.38 so the focused icon reads
+/// clearly larger; the skip pill stays at 1.18 and
+/// picker/panel rows keep their small asks (the 1.18
+/// floor below still applies to them, as before).
+/// cornerRadius stays in the API for call-site
+/// compatibility; it no longer draws anything.
 struct PlayerFocusButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 18
     var scale: CGFloat = 1.18
@@ -938,7 +995,7 @@ struct PlayerFocusButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed
                              ? 0.98
                              : (isFocused
-                                ? min(max(scale, 1.18), 1.25)
+                                ? min(max(scale, 1.18), 1.45)
                                 : 1))
                 .animation(.easeOut(duration: 0.12),
                            value: isFocused)
@@ -1894,6 +1951,8 @@ enum BestSubtitlePipeline {
         subtitles: [AddonSubtitle], stream: AddonStream,
         learned: SubtitleLearning?,
         activeLabel: String?, chosenURL: String?,
+        lastTestedURL: String? = nil,
+        lastTestedLabel: String? = nil,
         manuallyOff: Bool, arabicUI: Bool,
         labels: SubtitlePickerLabels
     ) async -> SubtitlePickerSnapshot {
@@ -1902,6 +1961,26 @@ enum BestSubtitlePipeline {
             func head(_ label: String) -> String {
                 label.components(separatedBy: " · ").first
                     ?? label
+            }
+            // Robust identity (build 45, item 6): labels
+            // are "name · language · codec" and the same
+            // track can surface with/without the tail, so
+            // active/last-tested matching compares heads
+            // (normalized), never only the full string.
+            func sameHead(_ a: String?, _ b: String?)
+                -> Bool {
+                guard let a, let b else { return false }
+                let ha = normalized(head(a))
+                return !ha.trimmingCharacters(
+                    in: .whitespaces).isEmpty
+                    && ha == normalized(head(b))
+            }
+            func sameURL(_ a: String?, _ b: String?)
+                -> Bool {
+                guard let a, let b else { return false }
+                return a == b
+                    || (a.removingPercentEncoding ?? a)
+                        == (b.removingPercentEncoding ?? b)
             }
             func tags(_ text: String,
                       unknown: Bool) -> String {
@@ -1947,7 +2026,8 @@ enum BestSubtitlePipeline {
                     embeddedLabel: label,
                     isArabic: arabic,
                     isUnknownLanguage: unknown,
-                    isActive: label == activeLabel))
+                    isActive: label == activeLabel
+                        || sameHead(label, activeLabel)))
             }
             func embeddedRank(
                 _ entry: SubtitlePickerEntry) -> Int {
@@ -1982,9 +2062,11 @@ enum BestSubtitlePipeline {
                 let text = candidateText(subtitle)
                 let arabic = isArabicText(subtitle.lang)
                     || isArabicText(text)
-                let active = subtitle.url == chosenURL
+                let active = sameURL(subtitle.url, chosenURL)
                     || subtitle.trackName
                         == activeLabel.map(head)
+                    || sameHead(subtitle.trackName,
+                                activeLabel)
                 let fileTokens = meaningfulFileTokens(subtitle)
                 let ext = URL(string: subtitle.url)?
                     .pathExtension.lowercased() ?? ""
@@ -2026,10 +2108,29 @@ enum BestSubtitlePipeline {
             entries += embedded
             entries += addon
             let noArabic = !entries.contains { $0.isArabic }
-            let selected = entries.first {
-                    $0.isActive && $0.kind != .off
-                }?.id
-                ?? (manuallyOff ? "off" : "automatic")
+            // Cursor stands on (build 45, item 6): the
+            // active entry, else the last chosen/tested
+            // entry when it is in this list, else
+            // off/automatic — never the first row.
+            let lastTested = entries.first { entry in
+                sameURL(entry.subtitleURL, lastTestedURL)
+                    || sameHead(entry.embeddedLabel,
+                                lastTestedLabel)
+                    || (entry.kind == .addon
+                        && sameHead(
+                            subtitles.first {
+                                $0.url
+                                    == entry.subtitleURL
+                            }?.trackName,
+                            lastTestedLabel))
+            }
+            let selected = manuallyOff
+                ? "off"
+                : (entries.first {
+                        $0.isActive && $0.kind != .off
+                    }?.id
+                   ?? lastTested?.id
+                   ?? "automatic")
             return SubtitlePickerSnapshot(
                 id: id, labels: labels, entries: entries,
                 selectedID: selected,
@@ -2342,6 +2443,13 @@ struct SubtitlePickerView: View, Equatable {
 
     @State private var showAll = false
     @FocusState private var focusedID: String?
+    /// Focus-claim bookkeeping (build 45, item 6): once
+    /// focus has LANDED on the selected row, a later
+    /// move away is the viewer's and retries stop;
+    /// before landing, a competing initial focus (first
+    /// row) must not count as the viewer moving.
+    @State private var didLandOnSelected = false
+    @State private var userMovedFocus = false
 
     private var visibleEntries: [SubtitlePickerEntry] {
         if showAll || snapshot.noArabicFound {
@@ -2350,6 +2458,7 @@ struct SubtitlePickerView: View, Equatable {
         return snapshot.entries.filter { entry in
             entry.kind == .automatic || entry.kind == .off
                 || entry.isArabic || entry.isActive
+                || entry.id == snapshot.selectedID
                 || (entry.kind == .embedded
                     && entry.isUnknownLanguage)
         }
@@ -2393,13 +2502,36 @@ struct SubtitlePickerView: View, Equatable {
                     .padding(.vertical, 4)
                 }
                 .frame(height: 560)
-                .onAppear {
+                .task {
                     // Land on the selected row, scrolled
-                    // to it — never the first row.
-                    DispatchQueue.main.async {
-                        focusedID = snapshot.selectedID
+                    // to it — never the first row. One
+                    // async claim lost to LazyVStack
+                    // realization / competing initial
+                    // focus, so retry at 0/150/400/800 ms
+                    // until landed, unless the viewer has
+                    // moved focus after landing.
+                    for delayMs in [0, 150, 250, 400] {
+                        if delayMs > 0 {
+                            try? await Task.sleep(
+                                for: .milliseconds(delayMs))
+                        }
+                        guard !Task.isCancelled,
+                              !userMovedFocus else { return }
+                        if focusedID == snapshot.selectedID {
+                            didLandOnSelected = true
+                            return
+                        }
                         proxy.scrollTo(snapshot.selectedID,
                                        anchor: .center)
+                        focusedID = snapshot.selectedID
+                    }
+                }
+                .onChange(of: focusedID) { newValue in
+                    if newValue == snapshot.selectedID {
+                        didLandOnSelected = true
+                    } else if didLandOnSelected,
+                              newValue != nil {
+                        userMovedFocus = true
                     }
                 }
             }
@@ -2434,7 +2566,9 @@ struct SubtitlePickerView: View, Equatable {
                      snapshot.arabicUI
                          ? .rightToLeft : .leftToRight)
         .focusSection()
-        .defaultFocus($focusedID, snapshot.selectedID)
+        // No defaultFocus (build 45, item 6): it
+        // competed with the selected-row claim above
+        // and could land the cursor on the first row.
         .onExitCommand { onClose() }
     }
 
@@ -2538,13 +2672,20 @@ final class PlayerBookkeeping {
     /// Focus value held before the skip pill took focus;
     /// restored when the pill hides (never zero-forced).
     var preSkipFocus: Int? = nil
-    /// Viewer arrow-navigated the bar since chrome last
-    /// appeared: no timer may steal focus to the skip
-    /// pill after that (item 10).
-    var userNavigatedBar = false
-    /// Pending skip-pill focus steal; cancelled by ANY
-    /// arrow press (item 6) and by segment/chrome changes.
+    /// Pending skip-pill focus steal (build 45,
+    /// item 1): an arrow press must NOT cancel it —
+    /// the pill always takes focus when it appears,
+    /// except while a menu / subtitle panel / picker
+    /// is open or the player is exiting, and it
+    /// re-steals when that blocker closes.
     var skipFocusTask: Task<Void, Never>? = nil
+    /// Last subtitle entry chosen in the picker or
+    /// verified by sync (build 45, item 6): the
+    /// picker's cursor stands here when no entry is
+    /// currently active. Identity only — URL and/or
+    /// track label, never an offset.
+    var lastTestedSubtitleURL: String? = nil
+    var lastTestedSubtitleLabel: String? = nil
     var skipFocusGeneration = 0
     /// Skip pressed (or auto-skip due) before the engine
     /// reported its first progress: target stored and
@@ -2625,7 +2766,6 @@ struct PlayerView: View {
     @State private var speed: Double = 1.0
     @State private var sleepOption: SleepTimerOption = .off
     @State private var sleepDeadline: Date?
-    @State private var showTools = false
     /// Subtitle-file panel (item 3): opened by the ⇄ button in
     /// the below-bar row (remux) — file list + موازنة offset.
     @State private var showSubtitlePanel = false
@@ -2707,10 +2847,10 @@ struct PlayerView: View {
     @State private var subtitleOffNonce = 0
     // Controls chrome (item 28): visible on entry / any press, hides
     // after a few seconds, paused included (build 44, item 8);
-    // Back closes an open menu/panel/tools, else exits (item 9).
+    // Back closes an open menu/panel/picker, else exits.
     @State private var controlsVisible = true
     // Menu-open chrome suspension (round 9, item 1): while an
-    // audio/subtitle/source (or tools subtitle-file) Menu is
+    // audio/subtitle/source Menu is
     // open, auto-hide is suspended entirely. SwiftUI Menu has
     // no open/close callback on tvOS, so openness is inferred
     // from focus leaving the menu anchor right after a Select
@@ -2776,6 +2916,21 @@ struct PlayerView: View {
     @State private var diagSeekSample = "seek=- t1=- t2=-"
     @State private var diagSeekTask: Task<Void, Never>?
 
+    /// Original dialogue language to prefer (build
+    /// 45, item 12): the request's code, only while
+    /// the setting is on and the code is known.
+    /// Nil = current preferred-language behaviour.
+    private var originalAudioCode: String? {
+        guard store.settings.originalAudioPreferred,
+              let raw = request.originalLanguageCode?
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                .lowercased(),
+              !raw.isEmpty, raw != "original"
+        else { return nil }
+        return raw
+    }
+
     private var traktIdentity: TraktIdentity? {
         TraktIdentity.parse(videoID: request.videoID,
                             metaID: request.metaID, type: request.type)
@@ -2827,8 +2982,10 @@ struct PlayerView: View {
 
     /// Why a skip-pill focus steal would / would not be
     /// allowed right now, mirroring skipStealAllowed's
-    /// conditions in order (diagnostics only; the steal
-    /// behaviour itself is untouched, batch 2).
+    /// conditions in order (build 45, item 1: the pill
+    /// always steals except menu/panel/picker/exiting;
+    /// navigation, focus position, chrome visibility
+    /// and engine no longer block it).
     private var diagStealCode: String {
         guard let segment = activeSkipSegment else {
             return "blocked:no-seg"
@@ -2836,22 +2993,15 @@ struct PlayerView: View {
         guard skipPillIsManual(segment) else {
             return "blocked:auto"
         }
-        if showTools { return "blocked:tools" }
         if menuOpen { return "blocked:menu" }
         if showSubtitlePanel { return "blocked:panel" }
+        if subtitlePickerSnapshot != nil
+            || subtitlePickerPending {
+            return "blocked:picker"
+        }
         if isExiting { return "blocked:exiting" }
-        if !controlsVisible { return "allowed:chrome-hidden" }
-        if playerFocus == 11 || playerFocus == nil {
-            return "allowed:anchor"
-        }
-        if engine == .native {
-            return "blocked:native-chrome"
-        }
-        if playerFocus == 0 && !book.userNavigatedBar {
-            return "allowed:initial"
-        }
-        return book.userNavigatedBar
-            ? "blocked:navigated" : "blocked:focus"
+        return playerFocus == 10
+            ? "allowed:focused" : "allowed:always"
     }
 
     /// Photographable diagnostic codes, top-trailing
@@ -2865,7 +3015,6 @@ struct PlayerView: View {
             Text("DIAG eng=\(engine.rawValue)"
                  + " chrome=\(controlsVisible ? 1 : 0)"
                  + " menu=\(menuOpen ? 1 : 0)"
-                 + " tools=\(showTools ? 1 : 0)"
                  + " panel=\(showSubtitlePanel ? 1 : 0)"
                  + " paused=\(isPaused ? 1 : 0)")
             Text("focus="
@@ -2984,16 +3133,14 @@ struct PlayerView: View {
                     }
                     return
                 }
-                if type == .upArrow || type == .downArrow
-                    || type == .leftArrow
-                    || type == .rightArrow {
-                    // Any arrow cancels a pending skip-pill
-                    // focus steal (item 6): the viewer is
-                    // navigating, timers do not yank focus
-                    // out from under them.
-                    cancelSkipFocusSteal()
-                    book.userNavigatedBar = true
-                }
+                // Build 45, item 1: an arrow press does
+                // NOT cancel a pending skip-pill steal
+                // and does not block later steals — the
+                // pill always takes focus when it
+                // appears (menu/panel/picker/exiting
+                // excepted). Once it has landed the
+                // viewer can still arrow away freely;
+                // no pending steal remains to fight.
                 showControls()
             }
             .frame(width: 1, height: 1)
@@ -3011,8 +3158,13 @@ struct PlayerView: View {
                         startPosition: book.resumeSeconds,
                         controller: nativeController,
                         speed: speed,
+                        // Build 45, item 12: original
+                        // dialogue language wins while the
+                        // setting is on and known.
                         preferredAudioLanguage:
-                            store.settings.preferredAudioLanguage,
+                            originalAudioCode
+                            ?? store.settings
+                                .preferredAudioLanguage,
                         preferredSubtitleLanguage:
                             store.settings.preferredSubtitleLanguage,
                         // Build 43, item 10 (fast engine,
@@ -3025,7 +3177,7 @@ struct PlayerView: View {
                         // showsPlaybackControls, as before.
                         controlsVisible: controlsVisible,
                         statsVisible: controlsVisible
-                            && (showStats || showTools),
+                            && showStats,
                         matchContentEnabled:
                             store.settings.matchContentEnabled,
                         onProgress: { time, duration in
@@ -3035,7 +3187,7 @@ struct PlayerView: View {
                         },
                         onFailure: { handleFailure(of: .native) },
                         onStats: { if engine == .native, controlsVisible,
-                                   showStats || showTools,
+                                   showStats,
                                    stats != $0 { stats = $0 } },
                         onPlayingChange: { playing in
                             if engine == .native, engineReady,
@@ -3062,8 +3214,18 @@ struct PlayerView: View {
                             .map { skipPillIsManual($0) }
                             ?? false,
                         logoImage: logoImage,
-                        statsVisible: showStats || showTools,
-                        onInteraction: { showControls() },
+                        statsVisible: showStats,
+                        // Build 45, item 5: a remux
+                        // interaction ping may only restart
+                        // the hide timer while chrome is
+                        // up; it can never resurrect a
+                        // hidden bar. Waking is the press
+                        // observer's / hidden anchor's job.
+                        onInteraction: {
+                            if controlsVisible {
+                                showControls()
+                            }
+                        },
                         seekTarget: remuxSeekTarget,
                         seekNonce: remuxSeekNonce,
                         subtitleSelectionName: subtitleSelectionName,
@@ -3117,7 +3279,7 @@ struct PlayerView: View {
                             },
                         onClose: { exitPlayer { dismiss() } },
                         onStats: { if engine == .remux, controlsVisible,
-                                  showStats || showTools,
+                                  showStats,
                                   stats != $0 { stats = $0 } }
                     )
                     .ignoresSafeArea()
@@ -3177,7 +3339,7 @@ struct PlayerView: View {
             // Pause emblem cancelled by Rakan — do not display.
             skipSegmentOverlay
             subtitleSyncToast
-            toolsOverlay
+            topChromeOverlay
                 .opacity(controlsVisible ? 1 : 0)
                 // Never .disabled a container that may
                 // hold focus (item 6): focus is relocated
@@ -3202,7 +3364,7 @@ struct PlayerView: View {
                     .transition(.opacity)
             }
             if showStats, controlsVisible,
-               !showTools, !store.cinemaModeActive { statsOverlay }
+               !store.cinemaModeActive { statsOverlay }
             // Remux shows remaining / ends-at in the row under
             // its glass bar; the badge remains for the native
             // (AVKit) path, which has no custom bar.
@@ -3210,19 +3372,22 @@ struct PlayerView: View {
                !request.isTrailer {
                 VStack(alignment: .leading, spacing: 6) {
                     Spacer()
-                    if isPaused {
-                        // Pause overlay (item 4): large clearlogo
-                        // above the episode line, Stremio-style.
-                        PlayerClearLogoView(
-                            image: logoImage,
-                            title: request.title,
-                            maxWidth: 820, maxHeight: 170,
-                            titleFontSize: 56)
-                    } else {
-                        Text(request.title)
-                            .font(.readex(size: 44, weight: .heavy))
-                            .foregroundColor(.white).lineLimit(1)
-                    }
+                    // Build 45, item 4: ALWAYS the
+                    // clearlogo (title text only inside
+                    // the logo view when no logo loaded),
+                    // paused large / playing smaller —
+                    // never logo-when-paused vs
+                    // plain-text-when-playing. Reserved
+                    // height keeps the episode line from
+                    // jumping while the logo loads.
+                    PlayerClearLogoView(
+                        image: logoImage,
+                        title: request.title,
+                        maxWidth: isPaused ? 820 : 560,
+                        maxHeight: isPaused ? 170 : 76,
+                        titleFontSize: isPaused ? 56 : 44)
+                        .frame(height: isPaused ? 170 : 76,
+                               alignment: .bottomLeading)
                     if !request.subtitleLine.isEmpty {
                         Text(request.subtitleLine)
                             .font(.readex(size: 24, weight: .semibold))
@@ -3232,6 +3397,8 @@ struct PlayerView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 90).padding(.bottom, PlayerChromeLayout.skipBottomPaddingVisible)
                 .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+                .animation(.easeOut(duration: 0.25),
+                           value: isPaused)
                 .allowsHitTesting(false)
             }
             if engine == .native, durationSeconds > 0,
@@ -3285,7 +3452,7 @@ struct PlayerView: View {
         }
         .background(Color.black)
         // Back (build 44, item 9): an open menu / panel /
-        // tools closes, once; otherwise one press exits
+        // picker closes, once; otherwise one press exits
         // directly, bar visible or not. No player-wide
         // onMoveCommand:
         // it competed with transport focus movement; showing
@@ -3316,21 +3483,14 @@ struct PlayerView: View {
             if menuOpen {
                 clearMenuOpen()
                 if controlsVisible { showControls() }
+                // Blocker closed: a manual pill that
+                // appeared under the menu steals now
+                // (build 45, item 1).
+                focusSkipButtonSoon()
                 return
             }
             if showSubtitlePanel {
                 closeSubtitlePanel(refocus: true)
-            } else if showTools {
-                showTools = false
-                // Focus was inside the panel; land back
-                // on the viewer's bar position (remux).
-                // Native focus is AVKit's, untouched.
-                if engine == .remux {
-                    playerFocus = book.lastBarFocus
-                        .flatMap { (0...9).contains($0)
-                            ? $0 : nil } ?? 0
-                }
-                showControls()
             } else {
                 // Mid-episode: exit directly on one press,
                 // regardless of bar visibility.
@@ -3348,14 +3508,12 @@ struct PlayerView: View {
             }
         }
         .onChange(of: activeSkipSegment?.kind) { kind in
-            // Build 43, items 6+10: the pill takes focus
-            // only when it cannot yank the viewer out of
-            // bar navigation — chrome hidden, hidden
-            // anchor focused, focus nowhere, or the
-            // untouched initial landing (no arrow yet).
-            // Blockers (tools/menu/panel) defer the
-            // decision to their close, re-evaluated then
-            // under the same rules; no pending flag.
+            // Build 45, item 1: a manual pill ALWAYS
+            // takes focus when it appears — navigation,
+            // focus position, chrome visibility and
+            // engine do not block it. Only an open
+            // menu / subtitle panel / picker or exiting
+            // defers the steal to that blocker's close.
             cancelSkipFocusSteal()
             guard kind != nil else {
                 // Pill hid: restore the pre-pill focus
@@ -3372,13 +3530,12 @@ struct PlayerView: View {
                 book.preSkipFocus = nil
                 return
             }
-            if showTools || menuOpen || showSubtitlePanel {
+            if menuOpen || showSubtitlePanel
+                || subtitlePickerSnapshot != nil
+                || subtitlePickerPending {
                 return
             }
             focusSkipButtonSoon()
-        }
-        .onChange(of: showTools) { open in
-            if !open { focusSkipButtonSoon() }
         }
         .onChange(of: showSubtitlePanel) { open in
             if !open { focusSkipButtonSoon() }
@@ -3662,7 +3819,6 @@ struct PlayerView: View {
         subtitleToastTask?.cancel()
         clearMenuOpen()
         flushProgressWrite()
-        showTools = false
         showSubtitlePanel = false
         controlsVisible = false
         pausePlayback()
@@ -3721,8 +3877,9 @@ struct PlayerView: View {
                     // spot, not the bar (item 10).
                     if activeSkipSegment != nil,
                        skipPillIsManual(activeSkipSegment!),
-                       !showTools, !menuOpen,
-                       !showSubtitlePanel {
+                       !menuOpen, !showSubtitlePanel,
+                       subtitlePickerSnapshot == nil,
+                       !subtitlePickerPending {
                         takeSkipFocus()
                     } else {
                         playerFocus = restore ?? 0
@@ -3730,15 +3887,17 @@ struct PlayerView: View {
                 }
             }
             // Fresh stats value on chrome open (item 8).
-            if engine == .native, showStats || showTools {
+            // Publishing stats never shows chrome itself
+            // (build 45, item 5 audit).
+            if engine == .native, showStats {
                 nativeController.publishStatsNow()
             }
         }
         book.controlsHideTask?.cancel()
-        // No hide timer at all while a menu (or the
-        // subtitle-file panel / tools) is open — that
-        // guard is the anti-flicker pin (item 8).
-        guard !menuOpen, !showSubtitlePanel, !showTools
+        // No hide timer at all while a menu or the
+        // subtitle-file panel is open — that guard is
+        // the anti-flicker pin (item 8).
+        guard !menuOpen, !showSubtitlePanel
         else { return }
         book.controlsHideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -3746,9 +3905,9 @@ struct PlayerView: View {
             // timer INCLUDING while paused, and any
             // press brings it back (press observer /
             // hidden anchor / play-pause). Only an open
-            // menu/panel/tools or the both-failed retry
+            // menu/panel or the both-failed retry
             // surface pins it.
-            guard !Task.isCancelled, !showTools,
+            guard !Task.isCancelled,
                   !menuOpen, !showSubtitlePanel,
                   !bothEnginesFailed else { return }
             hideControls()
@@ -3756,8 +3915,8 @@ struct PlayerView: View {
     }
 
     /// Menu-open state. Opening is inferred: focus left a
-    /// menu anchor (reported by RemuxPlayerView / the
-    /// tools subtitle-file menu) shortly after a Select
+    /// menu anchor (reported by RemuxPlayerView)
+    /// shortly after a Select
     /// press, while chrome is visible. Anything else
     /// (arrow focus moves, chrome hiding, skip-pill focus
     /// landing — focus value 10, reported as a landing,
@@ -3835,33 +3994,30 @@ struct PlayerView: View {
                     if controlsVisible, !isExiting {
                         showControls()
                     }
+                    focusSkipButtonSoon()
                     return
                 }
             }
         }
     }
 
-    /// May a timer move focus to the skip pill right now?
-    /// Only when it cannot yank the viewer out of bar
-    /// navigation (build 43, item 10): chrome hidden, the
-    /// hidden anchor focused, focus nowhere, or the
-    /// untouched initial landing (timeline default, no
-    /// arrow pressed since chrome appeared). Fast engine:
-    /// AVKit owns focus while its transport is up and the
-    /// host cannot see where it sits, so the pill only
-    /// takes focus while chrome is hidden / anchor-held —
-    /// conservative, never hiding AVKit's transport.
+    /// May a timer move focus to the skip pill right
+    /// now? Build 45, item 1: ALWAYS, when a manual
+    /// pill is showing — bar navigation, current focus,
+    /// chrome visibility and engine (native included;
+    /// AVKit's transport is never hidden for this, the
+    /// pill is a host button above it) no longer block
+    /// the steal. The only blockers are an open menu /
+    /// subtitle panel / picker and exiting; when one
+    /// closes, its close path re-steals.
     private var skipStealAllowed: Bool {
         guard let segment = activeSkipSegment,
               skipPillIsManual(segment),
-              !showTools, !menuOpen, !showSubtitlePanel,
+              !menuOpen, !showSubtitlePanel,
+              subtitlePickerSnapshot == nil,
+              !subtitlePickerPending,
               !isExiting else { return false }
-        if !controlsVisible { return true }
-        if playerFocus == 11 || playerFocus == nil {
-            return true
-        }
-        if engine == .native { return false }
-        return playerFocus == 0 && !book.userNavigatedBar
+        return true
     }
 
     /// Take skip-pill focus now, remembering where focus
@@ -3879,9 +4035,11 @@ struct PlayerView: View {
     /// Focus the skip pill shortly after it appears /
     /// chrome wakes / a blocker closes, IF the steal
     /// rules still allow it when the timer lands. One
-    /// cancellable task (the old uncancellable 180/520 ms
-    /// pair is gone): any arrow press cancels it, and
-    /// the generation guard drops stale landings.
+    /// cancellable task; an arrow press does NOT cancel
+    /// it (build 45, item 1) — only a newer steal, the
+    /// segment ending, chrome hiding onto the pill
+    /// itself, exit or disappear supersede it, and the
+    /// generation guard drops stale landings.
     private func focusSkipButtonSoon() {
         cancelSkipFocusSteal()
         guard skipStealAllowed else { return }
@@ -3909,7 +4067,6 @@ struct PlayerView: View {
             closeSubtitlePanel(refocus: true)
             return
         }
-        showTools = false
         showSubtitlePanel = true
         book.controlsHideTask?.cancel()
         if !controlsVisible {
@@ -4065,9 +4222,6 @@ struct PlayerView: View {
         guard !menuOpen else { return }
         book.controlsHideTask?.cancel()
         cancelSkipFocusSteal()
-        // Next wake is a fresh landing: the pill may
-        // take focus again until the viewer arrows.
-        book.userNavigatedBar = false
         // Relocate focus BEFORE the chrome fades: the
         // container is never disabled while holding
         // focus (item 6), and the saved bar position
@@ -4082,7 +4236,6 @@ struct PlayerView: View {
         }
         withAnimation(.easeOut(duration: 0.25)) {
             controlsVisible = false
-            showTools = false
             showSubtitlePanel = false
         }
     }
@@ -4390,7 +4543,7 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var skipSegmentOverlay: some View {
-        if !showTools, let segment = activeSkipSegment {
+        if let segment = activeSkipSegment {
             if !skipPillIsManual(segment) {
                 Color.clear
                     .id(segment.kind)
@@ -4457,10 +4610,20 @@ struct PlayerView: View {
     /// manual path is reached ONLY by the focused pill's
     /// native button activation — one press, one skip,
     /// no interception, no de-duplication, no shield.
-    /// Auto-skip is unchanged. A skip asked for before
+    /// Build 45, item 1: a manual recap press CHAINS
+    /// through a sequential intro whose window starts
+    /// at/near the recap target (<= +3 s) in the same
+    /// press — recap 0-87->90 then intro 90-172->175
+    /// used to land at the intro start and replay it
+    /// until a second press. Automatic recap does NOT
+    /// chain (conservative): it lands at the intro
+    /// start, where an automatic intro skips itself or
+    /// the manual intro pill steals focus. Outro /
+    /// force-next is unchanged. A skip asked for before
     /// the engine's first progress is stored and applied
     /// at first progress (recordProgress), never seeking
-    /// a not-yet-ready engine.
+    /// a not-yet-ready engine; chaining is computed at
+    /// application time, so the stored path chains too.
     private func applySkip(_ segment: SkipSegment,
                            automatic: Bool,
                            forceNextEpisode: Bool = false) {
@@ -4479,27 +4642,52 @@ struct PlayerView: View {
         // Outro -> next episode exits smoothly (fade +
         // teardown); showing the chrome first would flash
         // it over the fade, so only in-episode skips do.
+        // Build 45, item 5 audit: an AUTOMATIC skip is
+        // not a press and must not resurrect a hidden
+        // bar; a manual press already woke it via the
+        // press observer, showControls only re-arms.
         let exitsToNext = segment.kind == .outro
             && (automatic || forceNextEpisode)
             && request.hasNextEpisode
             && store.settings.showNextEpisode
             && onNextEpisode != nil
-        if !exitsToNext { showControls() }
+        if !exitsToNext, !automatic { showControls() }
         if exitsToNext, let onNextEpisode {
             if !automatic { learnSkip(segment) }
             exitPlayer(onNextEpisode, advancingToNext: true)
             return
         }
-        if !automatic { learnSkip(segment) }
+        // Chained intro (manual recap only, see above):
+        // sequential segments guarantee the intro window
+        // starts at/after the recap target; chain only
+        // when it starts within +3 s of it, so a recap
+        // ending well before a later intro never jumps
+        // over real episode content between them.
+        var chainedIntro: SkipSegment? = nil
+        if !automatic, segment.kind == .recap,
+           let intro = resolvedSkipSegments.first(
+               where: { $0.kind == .intro }),
+           intro.windowStart <= segment.targetSeconds + 3,
+           intro.targetSeconds > segment.targetSeconds + 0.5,
+           !dismissedSegments.contains(.intro),
+           !autoSkippedSegments.contains(.intro) {
+            chainedIntro = intro
+        }
+        let target = chainedIntro?.targetSeconds
+            ?? segment.targetSeconds
+        if !automatic {
+            learnSkip(segment)
+            if let chainedIntro { learnSkip(chainedIntro) }
+        }
         // A skip NEVER seeks backwards: if the target is
         // already behind the playhead (stale segment after
         // a seek landed past it), seeking there would
         // restart the segment. The segment's own window
         // check retires the pill, and focus restores.
-        guard segment.targetSeconds > currentSeconds + 0.5
+        guard target > currentSeconds + 0.5
         else { return }
-        seekPlayback(to: segment.targetSeconds)
-        noteDiagSkipSeek(target: segment.targetSeconds)
+        seekPlayback(to: target)
+        noteDiagSkipSeek(target: target)
     }
 
     /// First-progress application of a skip stored before
@@ -4713,6 +4901,17 @@ struct PlayerView: View {
         }
     }
 
+    /// Remember the last chosen/tested subtitle entry
+    /// (build 45, item 6) so the picker cursor stands
+    /// on it when nothing is currently active.
+    private func noteLastTestedSubtitle(
+        url: String?, label: String?) {
+        if let url { book.lastTestedSubtitleURL = url }
+        if let label {
+            book.lastTestedSubtitleLabel = label
+        }
+    }
+
     /// Automatic subtitle synchronization on playback
     /// start, and manual re-sync from the player subtitle
     /// menu. Two-stage honest message (build 43, item 9):
@@ -4774,6 +4973,9 @@ struct PlayerView: View {
                                 explicitEmbeddedLabel)
                         activeSubtitleLabel =
                             explicitEmbeddedLabel
+                        noteLastTestedSubtitle(
+                            url: nil,
+                            label: explicitEmbeddedLabel)
                     } else {
                         resetSubtitleOffsetToZero()
                     }
@@ -4811,6 +5013,10 @@ struct PlayerView: View {
                 embeddedLabel: explicitEmbeddedLabel)
             let active = await waitForActiveSubtitle(
                 matching: explicitEmbeddedLabel)
+            if active {
+                noteLastTestedSubtitle(
+                    url: nil, label: explicitEmbeddedLabel)
+            }
             // Embedded = same release as the video, but
             // nothing was measured (item 7a): announce
             // embedded/no-sync-needed, never "synced".
@@ -4890,6 +5096,7 @@ struct PlayerView: View {
             subtitleSelectionNonce += 1
             if await waitForActiveSubtitle(matching: plain) {
                 resetSubtitleOffset(embeddedLabel: plain)
+                noteLastTestedSubtitle(url: nil, label: plain)
                 return .embedded
             }
             // Embedded selection did not take: fall
@@ -4921,6 +5128,8 @@ struct PlayerView: View {
                 if active {
                     resetSubtitleOffset(
                         embeddedLabel: fallback)
+                    noteLastTestedSubtitle(
+                        url: nil, label: fallback)
                 }
                 return active ? .embedded : .unverified
             }
@@ -4930,6 +5139,8 @@ struct PlayerView: View {
                                     preferred: language) {
                 resetSubtitleOffset(
                     embeddedLabel: activeSubtitleLabel)
+                noteLastTestedSubtitle(
+                    url: nil, label: activeSubtitleLabel)
                 return .embedded
             }
             return .unverified
@@ -5231,6 +5442,11 @@ struct PlayerView: View {
         // in strongInfo.
         subtitleDriftRate = info.driftRate
         subtitleDriftAnchorSeconds = playhead
+        // Verification succeeded for this exact file:
+        // it is the last tested entry (item 6).
+        noteLastTestedSubtitle(
+            url: winner.subtitle.url,
+            label: winner.subtitle.trackName)
         if manualSubtitleOffsetAdjusted {
             // Manual stamp stands; verified drift still
             // helps hold it. Auto-sync does not fight it.
@@ -5471,6 +5687,8 @@ struct PlayerView: View {
         let embeddedLabels = embeddedSubtitleLabels
         let activeLabel = activeSubtitleLabel
         let chosenURL = chosenSubtitleURL
+        let lastTestedURL = book.lastTestedSubtitleURL
+        let lastTestedLabel = book.lastTestedSubtitleLabel
         let manuallyOff = subtitleManuallyOff
         let arabicUI = store.settings.language == .arabic
         let learned = SubtitleLearningStore.learning(
@@ -5487,6 +5705,8 @@ struct PlayerView: View {
                     learned: learned,
                     activeLabel: activeLabel,
                     chosenURL: chosenURL,
+                    lastTestedURL: lastTestedURL,
+                    lastTestedLabel: lastTestedLabel,
                     manuallyOff: manuallyOff,
                     arabicUI: arabicUI, labels: labels)
             guard nonce == subtitlePickerOpenNonce else {
@@ -5527,6 +5747,12 @@ struct PlayerView: View {
             }
         }
         if controlsVisible, !isExiting { showControls() }
+        // Blocker closed (build 45, item 1): re-steal
+        // for a manual pill that appeared under the
+        // picker. Returning to the panel keeps the
+        // panel blocker, so this no-ops there and the
+        // panel's own close re-steals instead.
+        focusSkipButtonSoon()
     }
 
     private func selectSubtitlePickerEntry(
@@ -5597,6 +5823,8 @@ struct PlayerView: View {
                 metaID: request.metaID, stream: request.stream),
             subtitle: subtitle, offsetMs: nil)
         chosenSubtitleURL = subtitle.url
+        noteLastTestedSubtitle(url: subtitle.url,
+                               label: subtitle.trackName)
         subtitleSelectionName = subtitle.trackName
         subtitleSelectionNonce += 1
         resetSubtitleOffset(external: subtitle)
@@ -5610,6 +5838,7 @@ struct PlayerView: View {
     private func chooseEmbeddedSubtitle(_ label: String) {
         subtitleManuallyOff = false
         chosenSubtitleURL = nil
+        noteLastTestedSubtitle(url: nil, label: label)
         resetSubtitleOffset(embeddedLabel: label)
         // Verified through syncSubtitles (engine must
         // report the track active); announced honestly
@@ -5920,7 +6149,27 @@ struct PlayerView: View {
                         smallStep: 100) { delta in
                             adjustSubtitleOffset(delta)
                         }
+                    // Build 45, item 7: audio offset
+                    // moved here from the deleted
+                    // player-tools panel.
+                    offsetRow(
+                        title: store.tr("إزاحة الصوت",
+                                        "Audio Offset"),
+                        valueMs: audioOffsetMs) { delta in
+                            audioOffsetMs = min(
+                                max(audioOffsetMs + delta,
+                                    -5000), 5000)
+                            persistOffsets()
+                        }
                     subtitleMenuRows
+                    if engine == .native {
+                        Text(store.tr(
+                            "ملاحظة: ملفات الترجمة الخارجية وإزاحة الصوت/الترجمة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس، وهنا تُختار الترجمة المدمجة. السرعة ومؤقت النوم يشتغلان في الاثنين.",
+                            "Note: external subtitle files and audio/subtitle offsets are unavailable in the fast Apple player — they work in the remux player; here the embedded subtitle is selected. Speed and sleep timer work in both."))
+                            .font(.readex(size: 23))
+                            .foregroundColor(
+                                .white.opacity(0.75))
+                    }
                 }
                 .font(.readex(size: 26))
                 .foregroundColor(.white)
@@ -5948,14 +6197,23 @@ struct PlayerView: View {
                  + PlayerChromeLayout.belowRowSpacing + 12)
     }
 
-    private var toolsOverlay: some View {
+    /// Top chrome row (build 45, item 7): the
+    /// player-tools menu is DELETED. Speed and sleep
+    /// timer are compact cycle buttons here (both
+    /// engines); audio offset moved into the
+    /// subtitle-file panel; cinema mode and playback
+    /// stats are Settings-driven (cinemaModeEnabled /
+    /// showPlaybackStats seed the session in onAppear).
+    /// Native prev/next episode and the native
+    /// subtitle-file button stay in this row.
+    private var topChromeOverlay: some View {
         VStack(alignment: .trailing, spacing: 16) {
             HStack(spacing: 18) {
                 // Native (AVKit) path has no custom transport
                 // bar, so episode controls live here in the
                 // chrome; the remux bar carries its own. RTL:
                 // previous episode is first (physical right in
-                // Arabic), tools at the trailing edge.
+                // Arabic), speed/sleep at the trailing edge.
                 if engine == .native, request.type == "series" {
                     episodeChromeButton(
                         title: store.tr("الحلقة السابقة",
@@ -5995,32 +6253,8 @@ struct PlayerView: View {
                         "ملف الترجمة وموازنتها",
                         "Subtitle file and balance"))
                 }
-                Button {
-                    showTools.toggle()
-                    // Open panel pins the chrome; closing restarts
-                    // the auto-hide timer.
-                    if showTools {
-                        showSubtitlePanel = false
-                        book.controlsHideTask?.cancel()
-                    } else {
-                        showControls()
-                    }
-                } label: {
-                    Label(store.tr("أدوات المشغّل", "Player Tools"),
-                          systemImage: "slider.horizontal.3")
-                        .font(.readex(size: 27, weight: .semibold))
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 12)
-                        .playerSolid(cornerRadius: 14)
-                }
-                .buttonStyle(PlayerFocusButtonStyle(
-                    cornerRadius: 14, scale: 1.06))
-                .foregroundColor(.white)
-                .opacity(store.cinemaModeActive && !showTools
-                         ? 0.25 : 1)
-            }
-            if showTools {
-                toolsPanel
+                speedCycleButton
+                sleepCycleButton
             }
             Spacer()
         }
@@ -6028,6 +6262,81 @@ struct PlayerView: View {
                      store.settings.language.layoutDirection)
         .padding(.horizontal, 90)
         .padding(.top, 130)
+    }
+
+    /// Speed cycle (build 45, item 7): one press steps
+    /// 0.5 -> 0.75 -> 1 -> 1.25 -> 1.5 -> 1.75 -> 2 ->
+    /// 0.5, driving the same `speed` var the remux
+    /// engine observes and nativeController for AVKit.
+    /// The current value is the button's label.
+    private var speedCycleButton: some View {
+        Button {
+            let steps = [0.5, 0.75, 1.0, 1.25, 1.5,
+                         1.75, 2.0]
+            let index = steps.firstIndex {
+                abs($0 - speed) < 0.01
+            } ?? 2
+            speed = wamdaClamped(
+                steps[(index + 1) % steps.count],
+                0.5, 2, fallback: 1)
+            nativeController.setRate(speed)
+            showControls()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "speedometer")
+                Text(speed == 1
+                     ? "1x"
+                     : String(format: "%.2gx", speed))
+                    .font(.readex(size: 24,
+                                  weight: .semibold))
+            }
+            .font(.system(size: 26, weight: .semibold))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .playerSolid(cornerRadius: 14)
+        }
+        .buttonStyle(PlayerFocusButtonStyle(
+            cornerRadius: 14, scale: 1.18))
+        .foregroundColor(.white)
+        .accessibilityLabel(store.tr(
+            "السرعة", "Speed"))
+    }
+
+    /// Sleep-timer cycle (build 45, item 7): one press
+    /// steps off -> 15 -> 30 -> 45 -> 60 -> 90 ->
+    /// end-of-episode -> off, same sleepOption /
+    /// sleepDeadline the watchdog and end handling
+    /// already drive. Label shows the armed value.
+    private var sleepCycleButton: some View {
+        Button {
+            sleepOption = sleepOption.next
+            if case .minutes(let minutes) = sleepOption {
+                sleepDeadline = Date().addingTimeInterval(
+                    Double(minutes) * 60)
+            } else {
+                sleepDeadline = nil
+            }
+            showControls()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: sleepOption == .off
+                      ? "moon" : "moon.fill")
+                if sleepOption != .off {
+                    Text(sleepLabel)
+                        .font(.readex(size: 24,
+                                      weight: .semibold))
+                }
+            }
+            .font(.system(size: 26, weight: .semibold))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .playerSolid(cornerRadius: 14)
+        }
+        .buttonStyle(PlayerFocusButtonStyle(
+            cornerRadius: 14, scale: 1.18))
+        .foregroundColor(.white)
+        .accessibilityLabel(store.tr(
+            "مؤقت النوم", "Sleep Timer"))
     }
 
     private func episodeChromeButton(
@@ -6049,100 +6358,6 @@ struct PlayerView: View {
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
         .accessibilityLabel(title)
-    }
-
-    private var toolsPanel: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 18) {
-                Text(store.tr("السرعة", "Speed"))
-                    .frame(width: 260, alignment: .leading)
-                ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
-                        id: \.self) { value in
-                    Button((speed == value ? "✓ " : "")
-                           + String(format: "%.2gx", value)) {
-                        speed = wamdaClamped(value, 0.5, 2,
-                                             fallback: 1)
-                        nativeController.setRate(speed)
-                    }
-                    .foregroundColor(.white)
-                }
-            }
-            HStack(spacing: 18) {
-                Text(store.tr("مؤقت النوم", "Sleep Timer"))
-                    .frame(width: 260, alignment: .leading)
-                Button(sleepLabel) {
-                    sleepOption = sleepOption.next
-                    if case .minutes(let minutes) = sleepOption {
-                        sleepDeadline = Date().addingTimeInterval(
-                            Double(minutes) * 60)
-                    } else {
-                        sleepDeadline = nil
-                    }
-                }
-                .foregroundColor(Color.white)
-                if let sleepDeadline {
-                    Text(store.tr(
-                        "يوقف بعد \(max(0, Int(sleepDeadline.timeIntervalSinceNow / 60))) دقيقة",
-                        "Pauses in \(max(0, Int(sleepDeadline.timeIntervalSinceNow / 60))) min"))
-                        .foregroundColor(.white.opacity(0.75))
-                }
-            }
-            offsetRow(
-                title: store.tr("إزاحة الصوت", "Audio Offset"),
-                valueMs: audioOffsetMs) { delta in
-                    audioOffsetMs = min(max(audioOffsetMs + delta,
-                                            -5000), 5000)
-                    persistOffsets()
-                }
-            HStack(spacing: 18) {
-                Text(store.tr("وضع السينما", "Cinema Mode"))
-                    .frame(width: 260, alignment: .leading)
-                Button(store.cinemaModeActive
-                       ? store.tr("مفعّل — إيقاف", "On — Turn Off")
-                       : store.tr("تفعيل", "Turn On")) {
-                    store.cinemaModeActive.toggle()
-                    if store.cinemaModeActive { showStats = false }
-                }
-                .foregroundColor(Color.white)
-                Text(store.tr(
-                    "بافر عميق، بدون ساعة/إحصائيات، واجهة خافتة — ويرجع كل شي بعد الخروج",
-                    "Deep buffer, no clock/stats, dimmed chrome — restored after"))
-                    .font(.readex(size: 23))
-                    .foregroundColor(.white.opacity(0.7))
-            }
-            HStack(spacing: 18) {
-                Text(store.tr("إحصائيات التشغيل", "Playback Stats"))
-                    .frame(width: 260, alignment: .leading)
-                Button(showStats
-                       ? store.tr("إخفاء", "Hide")
-                       : store.tr("إظهار", "Show")) {
-                    showStats.toggle()
-                }
-                .foregroundColor(Color.white)
-            }
-            if showStats {
-                Text(compactStats)
-                    .font(.readex(size: 23, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.85))
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-            if engine == .native {
-                Text(store.tr(
-                    "ملاحظة: ملفات الترجمة الخارجية وإزاحة الصوت/الترجمة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس، وهنا تُختار الترجمة المدمجة. السرعة ومؤقت النوم يشتغلان في الاثنين.",
-                    "Note: external subtitle files and audio/subtitle offsets are unavailable in the fast Apple player — they work in the remux player; here the embedded subtitle is selected. Speed and sleep timer work in both."))
-                    .font(.readex(size: 23))
-                    .foregroundColor(.white.opacity(0.75))
-                    .frame(maxWidth: 1050, alignment: .leading)
-            }
-        }
-        .font(.readex(size: 27))
-        .foregroundColor(.white)
-        .padding(30)
-        .playerSolid(cornerRadius: 22)
-        // Items 5/8: the single snowy-glass focus ring for
-        // every button in the panel; labels draw none.
-        .buttonStyle(PlayerFocusButtonStyle(
-            cornerRadius: 12, scale: 1.06))
     }
 
     private var sleepLabel: String {
@@ -6183,16 +6398,6 @@ struct PlayerView: View {
         store.setOffsets(videoID: request.videoID,
                          subtitleMs: subtitleOffsetMs,
                          audioMs: audioOffsetMs)
-    }
-
-    private var compactStats: String {
-        var parts = [stats.resolutionLabel, stats.hdrLabel,
-                     stats.dvDetailLabel, stats.codecLabel]
-            .filter { !$0.isEmpty }
-        if let rate = stats.bitrateMbps, rate.isFinite, rate > 0 {
-            parts.append(String(format: "%.1f Mbps", rate))
-        }
-        return parts.isEmpty ? "—" : parts.joined(separator: " • ")
     }
 
     private var statsOverlay: some View {
@@ -7035,18 +7240,20 @@ struct BelowBarMenuRow: View, Equatable {
         }
         .font(.readex(size: 22, weight: .semibold))
         .foregroundColor(.white)
+        // Build 45, item 11: below-bar icons focus at
+        // 1.38 (skip pill stays 1.18).
         .buttonStyle(PlayerFocusButtonStyle(
-            cornerRadius: 999, scale: 1.18))
+            cornerRadius: 999, scale: 1.38))
     }
 
     private func pill(_ title: String,
                       symbol: String) -> some View {
         // Transparent, icons only (approved mockup).
         Image(systemName: symbol)
-            .font(.system(size: 30))
+            .font(.system(size: 34))
             .foregroundColor(.white)
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
             .shadow(color: .black.opacity(0.8), radius: 6, y: 1)
             .accessibilityLabel(title)
     }
@@ -7149,7 +7356,7 @@ struct RemuxPlayerView: View {
     /// Session clearlogo owned by the host (item 7).
     var logoImage: UIImage? = nil
     /// Stats publishing gate (item 8): publish only
-    /// while chrome + stats/tools are actually visible.
+    /// while chrome + stats are actually visible.
     var statsVisible: Bool = false
     var onInteraction: () -> Void = {}
     /// Host-driven seek (skip segments): set target, bump nonce.
@@ -7258,6 +7465,11 @@ struct RemuxPlayerView: View {
     /// manual audio/subtitle switch (incl. subtitles off).
     @State private var lastAppliedSubtitleNonce = -1
     @State private var didApplyAudioPreference = false
+    /// Original-audio pick (build 45, item 12):
+    /// one-shot per load, and a manual audio-menu
+    /// choice for this episode is never fought.
+    @State private var didApplyOriginalAudio = false
+    @State private var manualAudioChoice = false
     @State private var didApplySubtitleFormatPreference = false
     /// Hang watchdog bookkeeping (see loadWatchdog).
     @State private var loadStartedAt = Date()
@@ -7650,10 +7862,18 @@ struct RemuxPlayerView: View {
                 } else if control != nil {
                     onMenuOpenChange(false)
                 }
-                // Focus ARRIVING somewhere is a remote press;
-                // focus clearing is chrome hiding, not a press
-                // (counting it would instantly re-show the bar).
-                if control != nil { onInteraction() }
+                // Build 45, item 5 (bar-flash root): only
+                // a USER focus arrival on a bar control
+                // (0...9) while chrome is visible is
+                // activity. Programmatic focus — skip
+                // pill 10, hidden anchor 11, nil — is set
+                // BY hideControls / the steal, and
+                // counting it called showControls, which
+                // resurrected the bar on a 4 s loop.
+                if let control, (0...9).contains(control),
+                   controlsVisible {
+                    onInteraction()
+                }
                 if control != 0, scanLevel != 0 { commitScrub() }
             }
             .onChange(of: controlsVisible) { visible in
@@ -8181,7 +8401,22 @@ struct RemuxPlayerView: View {
         // dub must not beat the original track when the
         // preferred language is absent. Subtitles keep English
         // as second choice. "original" sets no preference.
-        if settings.preferredAudioLanguage != "original" {
+        // Build 45, item 12: with original-audio preferred
+        // and the original language known, it is the load
+        // pick; applyAudioPreference then only corrects a
+        // non-original landing. A manual choice already
+        // made this episode (recovery reload) keeps the
+        // current behaviour instead of re-forcing original.
+        if !manualAudioChoice,
+           settings.originalAudioPreferred,
+           let original = request.originalLanguageCode?
+               .trimmingCharacters(
+                   in: .whitespacesAndNewlines)
+               .lowercased(),
+           !original.isEmpty, original != "original" {
+            options.preferredAudioLanguages = [original]
+        } else if settings.preferredAudioLanguage
+                    != "original" {
             options.preferredAudioLanguages = [
                 settings.preferredAudioLanguage]
         }
@@ -8279,25 +8514,133 @@ struct RemuxPlayerView: View {
             // the track that just wedged the session.
             suppressAudioPreferenceOnce = false
             didApplyAudioPreference = true
+            didApplyOriginalAudio = true
         } else {
-            didApplyAudioPreference = false
+            // Re-apply on a fresh load unless the viewer
+            // already chose audio manually this episode:
+            // neither original nor codec preference may
+            // fight that choice on a recovery reload.
+            didApplyAudioPreference = manualAudioChoice
+            didApplyOriginalAudio = manualAudioChoice
             applyAudioPreference(engine, tracks: engine.audioTracks)
         }
         applySubtitleFormatPreference(
             engine, tracks: engine.subtitleTracks)
     }
 
-    /// Preferred audio codec, within the preferred language:
-    /// codec must never pull in a wrong-language track over a
-    /// preferred-language one. One-shot, and retried when the
-    /// track list first arrives after load.
+    /// Original-language track test (build 45,
+    /// item 12): the language field decides when it is
+    /// known; the track name is only a fallback for
+    /// missing/und language metadata, so a name token
+    /// can never override a stated language.
+    private func isOriginalAudioTrack(
+        _ track: TrackInfo, code: String) -> Bool {
+        let language = (track.language ?? "")
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        if !language.isEmpty, language != "und",
+           language != "unknown" {
+            return wamdaLanguageMatches(
+                track.language, preferred: code)
+        }
+        return wamdaLanguageMatches(
+            track.name, preferred: code)
+    }
+
+    /// Original code when the setting is on and the
+    /// code is known, regardless of manual choice:
+    /// drives menu ordering (item 12).
+    private var knownOriginalAudioCode: String? {
+        guard store.settings.originalAudioPreferred,
+              let raw = request.originalLanguageCode?
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                .lowercased(),
+              !raw.isEmpty, raw != "original"
+        else { return nil }
+        return raw
+    }
+
+    /// Original code to AUTO-select: known code plus
+    /// no manual audio choice this episode.
+    private var originalAudioCode: String? {
+        manualAudioChoice ? nil : knownOriginalAudioCode
+    }
+
+    /// Codec quality rank for choosing among
+    /// original-language tracks (higher = better);
+    /// unknown codecs rank last, ties keep list order.
+    private func audioCodecRank(_ track: TrackInfo)
+        -> Int {
+        let text = ((track.codec ?? "") + " "
+                    + (track.profile ?? "")).lowercased()
+        if text.contains("truehd") || text.contains("mlp") {
+            return 5
+        }
+        if text.contains("dts") || text.contains("dca") {
+            return 4
+        }
+        if text.contains("eac3") || text.contains("e-ac-3")
+            || text.contains("ec-3") {
+            return 3
+        }
+        if text.contains("ac3") || text.contains("ac-3") {
+            return 2
+        }
+        if text.contains("aac") || text.contains("opus")
+            || text.contains("flac") {
+            return 1
+        }
+        return 0
+    }
+
+    /// Audio preference at load (build 45, item 12 +
+    /// codec preference): original dialogue language
+    /// first when preferred and known — keep the
+    /// engine's pick if it already landed on original,
+    /// else switch once to the best-codec original
+    /// track. Then preferred codec, within the
+    /// effective language (original when it applies,
+    /// else the preferred language): codec must never
+    /// pull in a wrong-language track. Each step is
+    /// one-shot per load, retried when the track list
+    /// first arrives, and neither fights a manual
+    /// audio-menu choice.
     private func applyAudioPreference(_ engine: AetherEngine,
                                       tracks: [TrackInfo]) {
-        guard !didApplyAudioPreference, !tracks.isEmpty else {
-            return
-        }
-        didApplyAudioPreference = true
+        guard !tracks.isEmpty else { return }
         let settings = store.settings
+        if !didApplyOriginalAudio {
+            didApplyOriginalAudio = true
+            if let code = originalAudioCode {
+                let originals = tracks.filter {
+                    isOriginalAudioTrack($0, code: code)
+                }
+                let activeIsOriginal = tracks.first {
+                    $0.id == engine.activeAudioTrackIndex
+                }.map {
+                    isOriginalAudioTrack($0, code: code)
+                } ?? false
+                if !activeIsOriginal,
+                   let pick = originals.max(by: {
+                       audioCodecRank($0)
+                           < audioCodecRank($1)
+                   }) {
+                    // One switch only: the codec step
+                    // must not immediately re-switch.
+                    didApplyAudioPreference = true
+                    requestAudioSwitch(
+                        engine, trackID: pick.id)
+                    return
+                }
+                // Already original (keep engine pick) or
+                // no original track exists: fall through
+                // to the codec step within the original
+                // language / current behaviour.
+            }
+        }
+        guard !didApplyAudioPreference else { return }
+        didApplyAudioPreference = true
         guard settings.preferredAudioCodec != .auto else { return }
         let wanted: [String]
         switch settings.preferredAudioCodec {
@@ -8313,7 +8656,11 @@ struct RemuxPlayerView: View {
                 codec.contains($0) || profile.contains($0)
             }
         }
-        let language = settings.preferredAudioLanguage
+        // Codec preference stays inside the original
+        // language while original-audio applies, so it
+        // can never pull a dubbed track back in.
+        let language = originalAudioCode
+            ?? settings.preferredAudioLanguage
         let activeLanguage = tracks.first {
             $0.id == engine.activeAudioTrackIndex
         }?.language
@@ -8397,10 +8744,11 @@ struct RemuxPlayerView: View {
                 onClose()
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 40))
+                    .font(.system(size: 44))
                     .padding(6)
             }
-            .buttonStyle(PlayerFocusButtonStyle(cornerRadius: 26, scale: 1.18))
+            // Build 45, item 11: close X focuses at 1.38.
+            .buttonStyle(PlayerFocusButtonStyle(cornerRadius: 26, scale: 1.38))
             .foregroundColor(.white)
             .shadow(color: .black.opacity(0.8),
                     radius: 6, y: 1)
@@ -8717,23 +9065,23 @@ struct RemuxPlayerView: View {
     private var transportBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Title above the time bar, episode line under it.
-            // Paused (item 4): the work's clearlogo large
-            // above the episode line / seek bar, Stremio-style,
-            // with title-text fallback inside the logo view.
-            if isPausedState {
-                PlayerClearLogoView(
-                    image: logoImage,
-                    title: request.title,
-                    maxWidth: 780, maxHeight: 128,
-                    titleFontSize: 58)
-            } else {
-                Text(request.title)
-                    .font(.readex(size: 44, weight: .heavy))
-                    .foregroundColor(.white)
-                    .lineLimit(1).minimumScaleFactor(0.7)
-                    .shadow(color: .black.opacity(0.8),
-                            radius: 8, y: 2)
-            }
+            // Build 45, item 4: ALWAYS the clearlogo —
+            // paused large, playing smaller-but-logo —
+            // with title text only inside the logo view
+            // when no logo is loaded. Same view identity
+            // in both states plus a reserved height, so
+            // pause/play and a late logo load never swap
+            // text<->logo or jump the bar's contents; the
+            // fixed bar frame height below animates with
+            // isPausedState as before.
+            PlayerClearLogoView(
+                image: logoImage,
+                title: request.title,
+                maxWidth: isPausedState ? 780 : 520,
+                maxHeight: isPausedState ? 128 : 56,
+                titleFontSize: isPausedState ? 58 : 44)
+                .frame(height: isPausedState ? 128 : 56,
+                       alignment: .bottomLeading)
             if !request.subtitleLine.isEmpty {
                 Text(request.subtitleLine)
                     .font(.readex(size: 24, weight: .semibold))
@@ -8788,10 +9136,12 @@ struct RemuxPlayerView: View {
                     }
                 }
             }
-            .font(.readex(size: 26))
+            .font(.readex(size: 30))
             .foregroundColor(.white)
+            // Build 45, item 11: transport icons focus
+            // at 1.38, no outline/colour/fill added.
             .buttonStyle(PlayerFocusButtonStyle(
-                cornerRadius: 14, scale: 1.18))
+                cornerRadius: 14, scale: 1.38))
             .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         }
@@ -8860,8 +9210,27 @@ struct RemuxPlayerView: View {
             .filter { !$0.isEmpty }.joined(separator: " ")
         let audioFallback = store.tr("الصوت", "Audio")
         let subtitleFallback = store.tr("الترجمة", "Subtitles")
+        // Build 45, item 12: original-language audio
+        // tracks first in the menu (stable within each
+        // group) while original-audio is preferred and
+        // known; otherwise the engine's order stands.
+        // Ordering only — selection rules are in
+        // applyAudioPreference, and a manual pick below
+        // is never fought.
+        let orderedAudioTracks: [TrackInfo]
+        if let code = knownOriginalAudioCode {
+            orderedAudioTracks =
+                audioTracks.filter {
+                    isOriginalAudioTrack($0, code: code)
+                }
+                + audioTracks.filter {
+                    !isOriginalAudioTrack($0, code: code)
+                }
+        } else {
+            orderedAudioTracks = audioTracks
+        }
         return BelowBarMenuRow(
-            audioItems: audioTracks.map { track in
+            audioItems: orderedAudioTracks.map { track in
                 MenuTrackItem(
                     id: track.id,
                     label: trackLabel([track],
@@ -8916,6 +9285,11 @@ struct RemuxPlayerView: View {
                 "Subtitle file and balance"),
             focusedControl: playerFocus,
             onSelectAudio: { trackID in
+                // Manual choice persists for the episode
+                // (item 12): auto original/codec picks
+                // never fight it, recovery included.
+                manualAudioChoice = true
+                didApplyOriginalAudio = true
                 onMenuOpenChange(false)
                 onInteraction()
                 if let engine {

@@ -87,6 +87,14 @@ struct StreamInfo: Hashable {
     var hasOriginalLanguageHint: Bool = false
     /// Dubbed dialogue stated (dubbed/dub/مدبلج/Latino/VF…).
     var isDubbed: Bool = false
+    /// Build 45: an explicit season-pack marker was stated
+    /// ("complete season" / "season pack" / "S01 complete" /
+    /// «الموسم كامل» …) with NO episode marker beside it
+    /// (SxxExx / E01 / "episode N" — see StreamParser).
+    /// The marker alone is not the verdict: whether it
+    /// counts is `isSeasonPack(episodeRuntimeMinutes:)`,
+    /// because a movie is never a season pack.
+    var hasSeasonPackMarker: Bool = false
 
     var hasArabicSubtitles: Bool {
         subtitleLanguageCodes.contains("ar")
@@ -225,6 +233,63 @@ struct StreamInfo: Hashable {
             || !subtitleLanguageCodes.isEmpty
             || isMultiSubtitles
         return embeddedStated ? 2 : 1
+    }
+
+    /// Build 45: is this source a whole-season pack rather
+    /// than the requested episode? Rakan's rule: a pack
+    /// is marked 🎁 beside its size and demoted to the
+    /// very end (below even dubbed) — a real episode
+    /// always has priority; nothing is hidden.
+    ///
+    /// `episodeRuntimeMinutes` is the episode context:
+    /// nil means "not an episode" (a movie, or a caller
+    /// that does not know) and NEVER counts as a pack.
+    /// A non-nil value means an episode was requested;
+    /// 0 means its runtime is unknown, so only the title
+    /// marker (a) can decide. Two signals:
+    ///   (a) an explicit pack marker with no episode
+    ///       marker (`hasSeasonPackMarker`, parsed);
+    ///   (b) a size impossible for one episode: an
+    ///       explicitly NON-remux source (WEB-DL / WEBRip
+    ///       / HDTV / BluRay encode …) whose implied
+    ///       bitrate for the episode runtime is far above
+    ///       anything that source delivers (e.g. WEB-DL
+    ///       80.5 GB for a 53-minute episode ≈ 202 Mbps).
+    /// A genuine remux episode is NEVER marked by size —
+    /// an 80 GB remux episode is real — and neither is a
+    /// source whose type is unstated, since it could be
+    /// an unlabelled remux; only a marker can catch
+    /// those. Thresholds sit ~2.5x above each source's
+    /// plausible episode bitrate, so a double-length
+    /// finale measured against the typical-episode
+    /// runtime still stays a real episode.
+    func isSeasonPack(episodeRuntimeMinutes: Int?) -> Bool {
+        guard let episodeRuntimeMinutes else { return false }
+        if hasSeasonPackMarker { return true }
+        // Size signal needs a sane runtime and size.
+        guard episodeRuntimeMinutes >= 15,
+              let sizeGB, sizeGB >= 4 else { return false }
+        // Explicit non-remux source only (see above).
+        let encodeSources = ["WEB-DL", "WEBRip", "HDTV",
+                             "BluRay", "BRRip", "BDRip",
+                             "DVDRip", "HDRip"]
+        guard !isRemux,
+              encodeSources.contains(sourceLabel)
+        else { return false }
+        let isBluRayEncode = ["BluRay", "BRRip", "BDRip"]
+            .contains(sourceLabel)
+        // Implied Mbps if this size were one episode.
+        let impliedMbps = sizeGB * 8_000
+            / Double(episodeRuntimeMinutes * 60)
+        let ceilingMbps: Double
+        switch qualityRank {
+        case 4: ceilingMbps = isBluRayEncode ? 110 : 80
+        case 3: ceilingMbps = isBluRayEncode ? 70 : 45
+        case 2: ceilingMbps = isBluRayEncode ? 45 : 30
+        case 1: ceilingMbps = 25
+        default: ceilingMbps = 60
+        }
+        return impliedMbps > ceilingMbps
     }
 
     var isCachedHint: Bool = false
@@ -688,6 +753,122 @@ enum StreamParser {
         if languages.isMultiAudio || languages.isDualAudio {
             info.languageHints.append("multi")
         }
+
+        // Season-pack marker (build 45): an explicit pack
+        // statement ("complete season" / "season pack" /
+        // "full season" / "entire season" / "S01 complete"
+        // / "S01 pack" / «الموسم كامل») with NO episode
+        // marker anywhere (SxxExx, E01, "episode N", 1x05,
+        // «الحلقة»): a stream that names its episode is a
+        // real episode however it is packaged, and only
+        // the impossible-size signal in
+        // StreamInfo.isSeasonPack may still demote it.
+        // Token checks, not substrings, so "Packard" or a
+        // title word never counts.
+        func isDigits(_ value: Substring) -> Bool {
+            !value.isEmpty && value.allSatisfy(\.isNumber)
+        }
+        // "s01" / "s1" season token (not "s01e05").
+        func isSeasonToken(_ token: String) -> Bool {
+            token.hasPrefix("s") && token.count <= 3
+                && isDigits(token.dropFirst())
+        }
+        func hasEpisodeMarker(_ token: String) -> Bool {
+            // SxxExx (incl. ranges: s01e01e02 / s01e01-02).
+            if token.hasPrefix("s"),
+               let eIndex = token.dropFirst()
+                   .firstIndex(of: "e") {
+                let season = token[token.index(
+                    after: token.startIndex)..<eIndex]
+                let rest = token[token.index(
+                    after: eIndex)...]
+                if isDigits(season), season.count <= 2,
+                   let first = rest.first, first.isNumber {
+                    return true
+                }
+            }
+            // 1x05 form.
+            if let xIndex = token.firstIndex(of: "x") {
+                let before = token[..<xIndex]
+                let after = token[token.index(
+                    after: xIndex)...]
+                if isDigits(before), before.count <= 2,
+                   isDigits(after), after.count <= 3 {
+                    return true
+                }
+            }
+            // Bare E01 / EP01 episode token.
+            if token.hasPrefix("ep"),
+               isDigits(token.dropFirst(2)),
+               token.count <= 5 {
+                return true
+            }
+            if token.hasPrefix("e"),
+               isDigits(token.dropFirst()),
+               token.count <= 4 {
+                return true
+            }
+            return false
+        }
+        var episodeStated = tokens.contains {
+            hasEpisodeMarker($0) || $0 == "الحلقة"
+        }
+        if !episodeStated {
+            // "episode 5" / "ep 5" phrase form.
+            for (index, token) in tokens.enumerated()
+            where token == "episode" || token == "ep" {
+                let next = index + 1 < tokens.count
+                    ? tokens[index + 1] : ""
+                if isDigits(Substring(next)) {
+                    episodeStated = true
+                    break
+                }
+            }
+        }
+        var packStated = has([
+            "complete season", "season pack", "full season",
+            "entire season", "season complete",
+            "complete series", "full series",
+            "entire series", "seasonpack",
+            "الموسم كامل", "الموسم الكامل", "كامل الموسم",
+            "حزمة الموسم", "المسلسل كامل",
+        ])
+        if !packStated {
+            // "S01 complete" / "S01 pack" / "complete S01" /
+            // "season 1 complete" / "S01PACK" forms.
+            let packWords = ["complete", "pack", "full"]
+            for (index, token) in tokens.enumerated() {
+                if token.hasPrefix("s"),
+                   token.hasSuffix("pack"),
+                   isDigits(token.dropFirst()
+                       .dropLast(4)) {
+                    packStated = true
+                    break
+                }
+                let next = index + 1 < tokens.count
+                    ? tokens[index + 1] : ""
+                if isSeasonToken(token),
+                   packWords.contains(next) {
+                    packStated = true
+                    break
+                }
+                if packWords.contains(token),
+                   isSeasonToken(next) {
+                    packStated = true
+                    break
+                }
+                if token == "season",
+                   isDigits(Substring(next)) {
+                    let after = index + 2 < tokens.count
+                        ? tokens[index + 2] : ""
+                    if packWords.contains(after) {
+                        packStated = true
+                        break
+                    }
+                }
+            }
+        }
+        info.hasSeasonPackMarker = packStated && !episodeStated
         return info
     }
 
@@ -1240,9 +1421,17 @@ enum StreamRanker {
     /// (0…4) plus language plus that spread. Auto-select
     /// (best/bestIgnoringFilters) reads this same score,
     /// so it follows the same order; nothing is hidden.
+    /// Build 45: a season pack (see
+    /// StreamInfo.isSeasonPack) sits in its own band
+    /// BELOW dubbed-last (-1000000, under every category
+    /// band), so auto-select never picks a pack while a
+    /// real episode exists; packs keep their relative
+    /// order among themselves. `episodeRuntimeMinutes`
+    /// nil (movie / unknown context) demotes nothing.
     static func score(info: StreamInfo, stream: AddonStream,
                       settings: CustomizationSettings,
-                      originalLanguage: String? = nil)
+                      originalLanguage: String? = nil,
+                      episodeRuntimeMinutes: Int? = nil)
         -> Double {
         guard stream.isPlayable
                 || (stream.isDebridResolvable
@@ -1356,7 +1545,12 @@ enum StreamRanker {
         // penalty; ordinary preference scores sit far
         // inside ±900, so their order is unchanged.
         let preference = min(max(score, -900), 900)
-        return -Double(info.sourceCategory(
+        // Season-pack band below dubbed-last (see above).
+        let packBand = info.isSeasonPack(
+            episodeRuntimeMinutes: episodeRuntimeMinutes)
+            ? -1_000_000.0 : 0.0
+        return packBand
+            - Double(info.sourceCategory(
                     originalLanguage: originalLanguage))
                 * 100_000
             + Double(info.qualityRank) * 20_000
@@ -1375,7 +1569,8 @@ enum StreamRanker {
     static func rank(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
         settings: CustomizationSettings,
-        originalLanguage: String? = nil
+        originalLanguage: String? = nil,
+        episodeRuntimeMinutes: Int? = nil
     ) -> [RankedStream] {
         var ranked: [RankedStream] = []
         var seen: Set<String> = []
@@ -1395,7 +1590,9 @@ enum StreamRanker {
                     score: score(
                         info: info, stream: stream,
                         settings: settings,
-                        originalLanguage: originalLanguage),
+                        originalLanguage: originalLanguage,
+                        episodeRuntimeMinutes:
+                            episodeRuntimeMinutes),
                     signature: signature(
                         addonName: group.addon.manifest.name,
                         info: info)))
@@ -1421,24 +1618,42 @@ enum StreamRanker {
     /// instead of returning raw add-on order. `.smart`
     /// reaches the same order through the banded score,
     /// with preferences breaking ties inside a tier. An
-    /// explicitly chosen `.size` order is EXEMPT (the
-    /// user's choice wins): size first, quality/language
-    /// only break size ties.
+    /// explicitly chosen `.size` order is otherwise
+    /// EXEMPT (the user's choice wins): size first,
+    /// quality/language only break size ties. Build 45
+    /// exception to that exemption: a season pack stays
+    /// LAST in every order, size included — Rakan's
+    /// priority is a real episode, and a pack's huge
+    /// size is exactly what would otherwise float it to
+    /// the top of a size sort. Packs order among
+    /// themselves by the chosen order's own keys.
     static func sorted(_ ranked: [RankedStream],
                        order: StreamSortOrder,
-                       originalLanguage: String? = nil)
+                       originalLanguage: String? = nil,
+                       episodeRuntimeMinutes: Int? = nil)
         -> [RankedStream] {
+        // 1 = real episode (or movie), 0 = season pack.
+        func realFirst(_ ranked: RankedStream) -> Int {
+            ranked.info.isSeasonPack(
+                episodeRuntimeMinutes: episodeRuntimeMinutes)
+                ? 0 : 1
+        }
         switch order {
         case .smart:
-            return ranked.sorted { $0.score > $1.score }
+            return ranked.sorted {
+                (realFirst($0), $0.score)
+                    > (realFirst($1), $1.score)
+            }
         case .quality, .addonOrder:
             return ranked.sorted {
-                (-$0.info.sourceCategory(
+                (realFirst($0),
+                 -$0.info.sourceCategory(
                     originalLanguage: originalLanguage),
                  $0.info.qualityRank,
                  $0.info.languageTier(
                     originalLanguage: originalLanguage))
-                    > (-$1.info.sourceCategory(
+                    > (realFirst($1),
+                       -$1.info.sourceCategory(
                         originalLanguage: originalLanguage),
                        $1.info.qualityRank,
                        $1.info.languageTier(
@@ -1446,11 +1661,13 @@ enum StreamRanker {
             }
         case .size:
             return ranked.sorted {
-                (($0.info.sizeGB ?? -1),
+                (realFirst($0),
+                 ($0.info.sizeGB ?? -1),
                  Double($0.info.qualityRank),
                  Double($0.info.languageTier(
                     originalLanguage: originalLanguage)))
-                    > (($1.info.sizeGB ?? -1),
+                    > (realFirst($1),
+                       ($1.info.sizeGB ?? -1),
                        Double($1.info.qualityRank),
                        Double($1.info.languageTier(
                         originalLanguage: originalLanguage)))
@@ -1499,10 +1716,15 @@ enum StreamRanker {
     static func best(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
         settings: CustomizationSettings,
-        originalLanguage: String? = nil
+        originalLanguage: String? = nil,
+        episodeRuntimeMinutes: Int? = nil
     ) -> RankedStream? {
+        // The pack band in score() keeps a season pack
+        // from ever being the pick while a real episode
+        // passes the same filters.
         rank(groups: groups, settings: settings,
-             originalLanguage: originalLanguage)
+             originalLanguage: originalLanguage,
+             episodeRuntimeMinutes: episodeRuntimeMinutes)
             .filter {
                 isAutoCandidate(stream: $0.stream,
                                 settings: settings)
@@ -1519,10 +1741,12 @@ enum StreamRanker {
     static func bestIgnoringFilters(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
         settings: CustomizationSettings,
-        originalLanguage: String? = nil
+        originalLanguage: String? = nil,
+        episodeRuntimeMinutes: Int? = nil
     ) -> RankedStream? {
         rank(groups: groups, settings: settings,
-             originalLanguage: originalLanguage)
+             originalLanguage: originalLanguage,
+             episodeRuntimeMinutes: episodeRuntimeMinutes)
             .filter {
                 isAutoCandidate(stream: $0.stream,
                                 settings: settings)

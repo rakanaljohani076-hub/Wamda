@@ -2026,6 +2026,12 @@ struct SettingsView: View {
                      description: ("مسار الصوت اللي يُختار تلقائيًا إذا توفر بأكثر من لغة.",
                                    "Audio track picked automatically when several languages exist."),
                      popup: .audioLanguage)
+            row("صوت العمل الأصلي", "Original Audio",
+                description: ("عند التفعيل، يختار المشغّل صوت العمل الأصلي تلقائيًا عند بدء التشغيل إذا توفر في الملف. إذا أغلقته، تُستخدم لغة الصوت المفضلة فوق.",
+                              "When on, the player automatically selects the work's original-language audio at playback start when the file carries it. When off, the preferred audio language above is used.")) {
+                Toggle("", isOn: bind(\.originalAudioPreferred))
+                    .labelsHidden()
+            }
             popupRow("لغة الترجمة المفضلة", "Preferred Subtitles",
                      value: languageCodeLabel(
                         store.settings.preferredSubtitleLanguage),

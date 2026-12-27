@@ -150,6 +150,11 @@ struct DetailView: View {
     /// Nil = unknown (no token / no mapping): source
     /// ordering then punishes no stated language.
     @State private var originalLanguageCode: String?
+    /// Build 45: TMDB keyword says this work is a
+    /// spin-off («مسلسل مشتق» beside the status line).
+    /// Set only from the explicit keyword in loadCountry
+    /// — never guessed from title/franchise.
+    @State private var isSpinoff = false
     /// «☰ مشابه» overlay panel (build 42).
     @State private var showSimilar = false
     @FocusState private var similarCloseFocused: Bool
@@ -288,6 +293,19 @@ struct DetailView: View {
 
     private var rankedStreams: [RankedStream] { cachedRanked }
 
+    /// Episode context for season-pack detection
+    /// (build 45, StreamInfo.isSeasonPack): the typical
+    /// episode runtime from meta for a series — 0 when
+    /// the runtime is unknown, so the title marker alone
+    /// decides — and nil for a movie, which is never a
+    /// season pack. Threaded through rank/sorted and
+    /// the auto picks so a pack is 🎁-marked, demoted
+    /// to the end of the list (size sort included), and
+    /// never auto-selected while a real episode exists.
+    private var episodeRuntimeMinutes: Int? {
+        isEpisodicTitle ? (parsedRuntimeMinutes ?? 0) : nil
+    }
+
     /// Recompute the parsed/scored cache when the groups or a
     /// ranking-relevant setting changed (called on stream
     /// arrival and on appear after returning from Settings).
@@ -328,6 +346,9 @@ struct DetailView: View {
         // when it arrives (TMDB country fetch) the sources
         // re-rank/re-sort with the real original first.
         hasher.combine(originalLanguageCode)
+        // Episode runtime likewise: when detail lands
+        // with the runtime, season packs re-rank last.
+        hasher.combine(episodeRuntimeMinutes)
         let signature = hasher.finalize()
         if force || signature != rankedSignature {
             rankedSignature = signature
@@ -339,7 +360,8 @@ struct DetailView: View {
             var seenIDs = Set<String>()
             cachedRanked = StreamRanker.rank(
                 groups: streamGroups, settings: settings,
-                originalLanguage: originalLanguageCode)
+                originalLanguage: originalLanguageCode,
+                episodeRuntimeMinutes: episodeRuntimeMinutes)
                 .filter { seenIDs.insert($0.id).inserted }
         }
         refreshDisplayedCache()
@@ -351,7 +373,8 @@ struct DetailView: View {
         cachedDisplayed = StreamRanker.sorted(
             rankedStreams.filter(passesChipFilters),
             order: sortOrder,
-            originalLanguage: originalLanguageCode)
+            originalLanguage: originalLanguageCode,
+            episodeRuntimeMinutes: episodeRuntimeMinutes)
         cachedBest = computeBestStream()
         cachedMySettings = computeMySettingsStream()
     }
@@ -398,13 +421,26 @@ struct DetailView: View {
         // must itself be auto-playable and pass the
         // chip/auto filters (the old binge shortcut
         // checked neither).
-        let eligible = rankedStreams.filter { ranked in
+        let allEligible = rankedStreams.filter { ranked in
             StreamRanker.isAutoCandidate(
                 stream: ranked.stream, settings: store.settings)
                 && passesChipFilters(ranked)
                 && StreamRanker.passesAutoFilters(
                     info: ranked.info, settings: store.settings)
         }
+        // Build 45: a season pack is never the auto pick
+        // while a real episode is eligible. The score
+        // band alone cannot guarantee that here — the
+        // top-quality/continuity steps below filter by
+        // quality first, so a 4K pack could beat every
+        // 1080p real episode through continuity. Packs
+        // stay eligible only when nothing real exists.
+        let realEligible = allEligible.filter { ranked in
+            !ranked.info.isSeasonPack(
+                episodeRuntimeMinutes: episodeRuntimeMinutes)
+        }
+        let eligible = realEligible.isEmpty
+            ? allEligible : realEligible
         guard let topQuality = eligible
             .map(\.info.qualityRank).max() else { return nil }
         func continuityPick(
@@ -1231,6 +1267,7 @@ struct DetailView: View {
             extractedWorkColorURL = nil
             countryName = nil
             originalLanguageCode = nil
+            isSpinoff = false
             showSimilar = false
             refreshDefaultEpisode()
         }
@@ -1765,7 +1802,13 @@ struct DetailView: View {
     /// model has neither field): origin_country first,
     /// else the first production country; and
     /// `original_language` (build 43) for source ordering
-    /// — same response, previously discarded. Uses the
+    /// — same response, previously discarded. Build 45
+    /// appends `keywords` to the same fetch for the
+    /// spin-off label («مسلسل مشتق»): only an explicit
+    /// TMDB "spin-off" keyword counts, never a guess —
+    /// so the label needs a TMDB token and keyword
+    /// coverage is incomplete (many spin-offs carry no
+    /// such keyword and simply show no label). Uses the
     /// existing token helpers; no token / no mapping =
     /// country row stays hidden and the original language
     /// stays unknown (no stated language is punished).
@@ -1789,8 +1832,27 @@ struct DetailView: View {
         }
         guard let tmdbID,
               let json = await DiscoveryService.tmdbGET(
-                path: "/\(kind)/\(tmdbID)", token: token),
+                path: "/\(kind)/\(tmdbID)"
+                    + "?append_to_response=keywords",
+                token: token),
               !Task.isCancelled else { return }
+        // Spin-off keyword (build 45): TV keywords arrive
+        // as keywords.results[], movie keywords as
+        // keywords.keywords[]. Exact keyword only
+        // ("spin-off" / "spinoff" / "spin off").
+        let keywordBox = json["keywords"]
+            as? [String: Any] ?? [:]
+        let keywordList = (keywordBox["results"]
+            as? [[String: Any]])
+            ?? (keywordBox["keywords"]
+                as? [[String: Any]]) ?? []
+        isSpinoff = keywordList.contains { keyword in
+            let name = (keyword["name"] as? String ?? "")
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: " ", with: "")
+            return name == "spinoff"
+        }
         // Original language first: when it lands, the
         // ranked-cache signature changes and the sources
         // re-sort original-first inside each quality.
@@ -1999,8 +2061,19 @@ struct DetailView: View {
         return nil
     }
 
-    /// Director / status / certification when the add-on sent
-    /// them (country/awards are not in the add-on model).
+    /// Director / status / spin-off / certification when
+    /// the data exists (country/awards are not in the
+    /// add-on model). Build 45: the raw English status
+    /// («Returning Series») is mapped to Arabic; an
+    /// unmapped English status is hidden in the Arabic
+    /// UI rather than shown raw (the English UI still
+    /// shows it), and an already-Arabic status passes
+    /// through. «مسلسل مشتق» joins the same line for a
+    /// series TMDB explicitly keywords as a spin-off
+    /// (loadCountry), or whose own description says so
+    /// explicitly — no guessing from franchise/title.
+    /// Both labels can show together:
+    /// «مسلسل مستمر • مسلسل مشتق».
     private var secondaryMetaLine: String? {
         var parts: [String] = []
         if let directors = detail?.director?.values,
@@ -2009,8 +2082,14 @@ struct DetailView: View {
                          + directors.prefix(2)
                             .joined(separator: "، "))
         }
-        if let status = detail?.status, !status.isEmpty {
-            parts.append(status)
+        if let status = detail?.status,
+           !status.trimmingCharacters(
+               in: .whitespaces).isEmpty,
+           let label = statusLabel(status) {
+            parts.append(label)
+        }
+        if isEpisodicTitle, isSpinoffLabel {
+            parts.append(store.tr("مسلسل مشتق", "Spin-off"))
         }
         if let certification = meta.certification,
            !certification.isEmpty {
@@ -2018,6 +2097,73 @@ struct DetailView: View {
         }
         return parts.isEmpty
             ? nil : parts.joined(separator: "  •  ")
+    }
+
+    /// Arabic label for an add-on/TMDB status string;
+    /// nil hides it (unmapped English in the Arabic UI).
+    private func statusLabel(_ status: String) -> String? {
+        let trimmed = status.trimmingCharacters(
+            in: .whitespaces)
+        // Already Arabic: the add-on's own words stand.
+        if trimmed.unicodeScalars.contains(where: {
+            $0.value >= 0x0600 && $0.value <= 0x06FF
+        }) {
+            return trimmed
+        }
+        let arabic: String?
+        switch trimmed.lowercased() {
+        case "returning series", "running", "continuing":
+            arabic = "مسلسل مستمر"
+        case "ended":
+            arabic = "مسلسل منتهي"
+        case "canceled", "cancelled":
+            arabic = "مسلسل ملغي"
+        case "in production":
+            arabic = "قيد الإنتاج"
+        case "planned":
+            arabic = "قيد التخطيط"
+        case "pilot":
+            arabic = "حلقة تجريبية"
+        case "rumored", "rumoured":
+            arabic = "غير مؤكد"
+        case "in development":
+            arabic = "قيد التطوير"
+        case "to be determined":
+            arabic = "غير محدد بعد"
+        case "released":
+            arabic = "صدر"
+        case "post production":
+            arabic = "في مرحلة ما بعد الإنتاج"
+        default:
+            arabic = nil
+        }
+        guard let arabic else {
+            // Unmapped: hide the English in the Arabic
+            // UI; the English UI keeps the raw status.
+            return store.settings.language == .arabic
+                ? nil : trimmed
+        }
+        return store.tr(arabic, trimmed)
+    }
+
+    /// Explicit spin-off evidence only: the TMDB keyword
+    /// (loadCountry) or the work's own description
+    /// stating it («spin-off» / «مسلسل مشتق»), with a
+    /// plain negation excluded.
+    private var isSpinoffLabel: Bool {
+        if isSpinoff { return true }
+        let text = (detail?.description
+            ?? preview.description ?? "").lowercased()
+        if text.contains("مسلسل مشتق") { return true }
+        guard text.contains("spin-off")
+                || text.contains("spinoff")
+                || text.contains("spin off")
+        else { return false }
+        return !text.contains("not a spin-off")
+            && !text.contains("not a spinoff")
+            && !text.contains("not a spin off")
+            && !text.contains("isn't a spin")
+            && !text.contains("is not a spin")
     }
 
     private var titleBlock: some View {
@@ -3023,7 +3169,8 @@ struct DetailView: View {
             videoID: preview.id + "-trailer",
             metaID: preview.id, poster: meta.poster,
             logo: meta.logo, backdrop: meta.background,
-            isTrailer: true)
+            isTrailer: true,
+            originalLanguageCode: originalLanguageCode)
     }
 
     private func stopTrailerPreview() {
@@ -3947,13 +4094,22 @@ struct DetailView: View {
     private func computeMySettingsStream() -> RankedStream? {
         // Candidates must pass the Settings auto filters and be
         // auto-playable; the chips below narrow them further.
-        let candidates = rankedStreams.filter { ranked in
+        let allCandidates = rankedStreams.filter { ranked in
             StreamRanker.isAutoCandidate(
                 stream: ranked.stream, settings: store.settings)
                 && StreamRanker.passesAutoFilters(
                     info: ranked.info, settings: store.settings)
                 && passesChipFilters(ranked)
         }
+        // Season pack never the «إعداداتي» pick while a
+        // real episode matches (build 45; same rule as
+        // computeBestStream).
+        let realCandidates = allCandidates.filter { ranked in
+            !ranked.info.isSeasonPack(
+                episodeRuntimeMinutes: episodeRuntimeMinutes)
+        }
+        let candidates = realCandidates.isEmpty
+            ? allCandidates : realCandidates
         // Server memory wins inside the matching set (same rule
         // as bestStream), else the highest-ranked match.
         if let best = bestStream,
@@ -4490,7 +4646,12 @@ struct DetailView: View {
                     // episode: only this episode's chosen file.
                     preferredSubtitleURL: preferredSubtitle?.url,
                     preferredSubtitleTrackName:
-                        preferredSubtitle?.trackName)
+                        preferredSubtitle?.trackName,
+                    // Build 45: the work's original
+                    // language, for «صوت العمل الأصلي»
+                    // auto-selection in the player.
+                    originalLanguageCode:
+                        originalLanguageCode)
                 rememberAfterSuccess()
             }
         }
@@ -4737,10 +4898,22 @@ struct DetailView: View {
             }
             lines.append("🔊 " + audio.joined(separator: " | "))
         }
+        // Season pack (build 45): a small 🎁 beside the
+        // size on the SAME line, replacing 💾 — icon
+        // only, never the words «حزمة موسم». A pack with
+        // no stated size gets the 🎁 on its own line in
+        // the size line's place, so the mark never
+        // disappears just because the add-on omitted
+        // the size.
+        let isPack = info.isSeasonPack(
+            episodeRuntimeMinutes: episodeRuntimeMinutes)
         if let sizeGB = info.sizeGB {
             let size = String(format: "%.1f GB", sizeGB)
-            lines.append("💾 " + store.tr("الحجم: \(en(size))",
-                                         "Size: \(size)"))
+            lines.append((isPack ? "🎁 " : "💾 ")
+                + store.tr("الحجم: \(en(size))",
+                           "Size: \(size)"))
+        } else if isPack {
+            lines.append("🎁")
         }
         // Dialogue language + embedded subtitles, always
         // shown under «الحجم»: «غير معروف» when the add-on

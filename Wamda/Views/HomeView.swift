@@ -3574,6 +3574,13 @@ struct HomeView: View {
             // does not parse pinned rotationPaused.
             guard Self.isDirectPreviewTrailer(trailer)
             else { return }
+            // Build 45, item 13: quality floor — a
+            // low-res / iTunes preview clip is never
+            // upscaled across the full banner; the
+            // static backdrop stays instead.
+            guard DiscoveryService
+                .isBannerQualityPreview(trailer)
+            else { return }
             withAnimation {
                 previewItem = item
                 previewTrailer = trailer

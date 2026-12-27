@@ -836,6 +836,15 @@ struct CustomizationSettings: Codable, Hashable {
     var contentHDRFilter: String = ""
     var contentRemuxOnly: Bool = false
     var preferredAudioLanguage: String = "ar"
+    /// Build 45 («صوت العمل الأصلي»): at playback start,
+    /// auto-select the work's original-language audio
+    /// track when the file carries one, ahead of
+    /// `preferredAudioLanguage`. Default ON; older saves
+    /// without the key decode to ON (tolerant decoder
+    /// below). Encoding/CodingKeys are synthesized for
+    /// this struct, so the stored property is persisted
+    /// automatically.
+    var originalAudioPreferred: Bool = true
     var preferredSubtitleLanguage: String = "ar"
 
     // Remux playback (4K UHD remux / Dolby Vision / HDR priority)
@@ -1047,6 +1056,7 @@ struct CustomizationSettings: Codable, Hashable {
         contentHDRFilter = c.tolerant(String.self, forKey: .contentHDRFilter, default: d.contentHDRFilter)
         contentRemuxOnly = c.tolerant(Bool.self, forKey: .contentRemuxOnly, default: d.contentRemuxOnly)
         preferredAudioLanguage = c.tolerant(String.self, forKey: .preferredAudioLanguage, default: d.preferredAudioLanguage)
+        originalAudioPreferred = c.tolerant(Bool.self, forKey: .originalAudioPreferred, default: d.originalAudioPreferred)
         preferredSubtitleLanguage = c.tolerant(String.self, forKey: .preferredSubtitleLanguage, default: d.preferredSubtitleLanguage)
         bufferSize = c.tolerant(BufferSizeChoice.self, forKey: .bufferSize, default: d.bufferSize)
         audioOutput = c.tolerant(AudioOutputPreference.self, forKey: .audioOutput, default: d.audioOutput)

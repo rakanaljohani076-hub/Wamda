@@ -675,6 +675,16 @@ enum DiscoveryService {
             if metaYear == nil { metaYear = year }
             for stream in streams {
                 let rank = Self.trailerLabelRank(stream)
+                // Build 45, item 13: a labelled clip /
+                // featurette / spot / promo is a trivial
+                // scene, not a preview — never play it on
+                // poster/banner. Explicit <=480p is below
+                // the quality floor too. Official trailer /
+                // trailer / teaser only; nothing beats a
+                // trivial low-quality clip.
+                guard rank <= 2,
+                      Self.trailerQualityRank(stream) != 1
+                else { continue }
                 guard let current = addonBest else {
                     addonBest = (stream, rank)
                     continue
@@ -715,7 +725,7 @@ enum DiscoveryService {
                 found = await TrailerService.iTunesPreview(
                     titles: titles,
                     year: preview.yearValue ?? metaYear,
-                    type: preview.type)
+                    type: preview.type, forPreview: true)
                 source = "itunes"
                 if found == nil {
                     failCode = "fail=itunesnomatch"
@@ -786,17 +796,38 @@ enum DiscoveryService {
     private static func trailerQualityRank(
         _ stream: AddonStream) -> Int {
         let text = ((stream.title ?? "") + " "
-            + (stream.name ?? "")).lowercased()
+            + (stream.name ?? "") + " "
+            + (stream.url ?? "")).lowercased()
         if text.contains("2160") || text.contains("4k") {
             return 5
         }
         if text.contains("1440") { return 4 }
         if text.contains("1080") { return 3 }
         if text.contains("720") { return 2 }
-        if text.contains("480") || text.contains("360") {
+        if text.contains("576") || text.contains("540")
+            || text.contains("480") || text.contains("360")
+            || text.contains("240") {
             return 1
         }
         return 0
+    }
+
+    /// Build 45, item 13 quality floor for the
+    /// full-screen banner: never upscale a low-res clip
+    /// across 1920pt. The iTunes 30-second preview
+    /// (low resolution by construction) and explicit
+    /// sub-720p links stay off the banner — the static
+    /// backdrop shows instead. An unlabelled add-on
+    /// direct trailer (CDN link, no resolution token)
+    /// is allowed: unknown is not proof of low quality,
+    /// and official trailers from add-ons are the
+    /// preferred source. Poster-card preview (smaller
+    /// rect) keeps the iTunes movie preview contained.
+    static func isBannerQualityPreview(
+        _ stream: AddonStream) -> Bool {
+        if stream.name == "Apple" { return false }
+        let quality = trailerQualityRank(stream)
+        return quality == 0 || quality >= 2
     }
 
     // MARK: TMDB plumbing (user token, Keychain only)
@@ -2759,8 +2790,22 @@ enum TrailerService {
     /// same-named different work's clip never plays.
     @MainActor
     static func iTunesPreview(
-        titles: [String], year: Int?, type: String
+        titles: [String], year: Int?, type: String,
+        forPreview: Bool = false
     ) async -> AddonStream? {
+        // Build 45, item 13: for a series the iTunes
+        // "preview" is a 30-second scene cut from an
+        // episode (a character walking through an
+        // office) at low resolution — trivial and
+        // useless as a poster/banner preview. Show
+        // nothing instead. The detail-page explicit
+        // trailer press keeps its last-resort fallback.
+        if forPreview,
+           AddonResource.canonicalType(type) == "series" {
+            logDiagnostic(
+                "itunes-preview: series episode scene rejected for preview")
+            return nil
+        }
         // Caller order is the priority (build 44: meta
         // English, TMDB English/original, display last);
         // Arabic spellings sink below non-Arabic ones

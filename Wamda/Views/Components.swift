@@ -550,7 +550,22 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .focusEffectDisabled()
-                .overlay(alignment: .top) {
+                // Build 45: NO fixed poster-size frame on
+                // the ring. The old ring was pinned to
+                // WamdaMetrics.posterWidth/Height, so when
+                // the trailer preview expanded the card
+                // wide the video grew but this border
+                // stayed base-size in the middle of it —
+                // three stuck-together rectangles. An
+                // unframed overlay shape is proposed the
+                // label's actual bounds, so the ring now
+                // follows the card at rest AND expanded,
+                // exactly like WamdaScaleFocusButtonStyle
+                // (Home rows) already did. Every call
+                // site's label is a bare PosterCard
+                // (poster only, no title below), so label
+                // bounds == poster rect.
+                .overlay {
                     RoundedRectangle(
                         cornerRadius: store.palette.cardCornerRadius,
                         style: .continuous)
@@ -571,11 +586,6 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing),
                             lineWidth: isFocused ? 3 : 0)
-                        .frame(
-                            width: WamdaMetrics.posterWidth(
-                                store.settings),
-                            height: WamdaMetrics.posterHeight(
-                                store.settings))
                 }
                 // Build 43: no coloured focus shadow.
                 .scaleEffect(configuration.isPressed
@@ -1224,46 +1234,31 @@ struct PosterCard: View {
                                      cornerRadius: store.palette.cardCornerRadius)
                 }
             }
-            // Unfocused edge only. The focused cursor (ring +
-            // scale + glow) is drawn by the ONE poster button
-            // style (WamdaPosterFocusButtonStyle) exactly on
-            // this card's bounds — the card drawing its own
-            // focused border/shadow on a different animation
-            // curve made the ring lag/detach from the card
-            // (cursor not tracking) and double up in grids.
+            // Unfocused edge only, and it now also hides
+            // while focused (build 45): the focused cursor
+            // (ring + scale) is drawn by the ONE button
+            // style on this card's actual bounds — poster
+            // style and Home's scale style both ring the
+            // label rect, which IS the expanded rect while
+            // the preview plays. The card used to draw a
+            // second expanded ring of its own on top of
+            // the button ring (plus this edge underneath),
+            // which read as stacked/stuck borders around
+            // the widened video. One border, on the wide
+            // rect, from the button style alone. Clip,
+            // shine and badges above are all framed by
+            // currentWidth, so they expand with it.
             .overlay(
                 RoundedRectangle(
                     cornerRadius: store.palette.cardCornerRadius,
                     style: .continuous)
                     .strokeBorder(
-                        Color.white.opacity(cardBorderOpacity),
+                        Color.white.opacity(
+                            isFocused ? 0 : cardBorderOpacity),
                         lineWidth: 1))
             .overlay(alignment: .topLeading) {
                 badges
                     .padding(10)
-            }
-            // Expanded focus ring on the WIDE rect (the
-            // poster button style rings the base poster
-            // size, which the expanded card outgrows).
-            .overlay {
-                if isExpanded {
-                    RoundedRectangle(
-                        cornerRadius:
-                            store.palette.cardCornerRadius,
-                        style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.95),
-                                    Color(red: 233 / 255,
-                                          green: 196 / 255,
-                                          blue: 106 / 255)
-                                        .opacity(0.90)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
-                            lineWidth: 3)
-                        .allowsHitTesting(false)
-                }
             }
             .shadow(color: .black.opacity(cardShadowOpacity),
                     radius: cardShadowRadius, y: 8)
@@ -1302,16 +1297,32 @@ struct PosterCard: View {
                 }
             }
         }
+        // Build 45: the card's LAYOUT size is explicitly
+        // the current (possibly expanded) rect, so in a
+        // horizontal row the widened card pushes its
+        // neighbours aside with the row's own spacing
+        // instead of painting over them, and the button
+        // style's ring (label bounds) lands exactly on
+        // the expanded border. In fixed-column grids the
+        // column cannot grow, so there the expanded card
+        // still overlaps its neighbours briefly — zIndex
+        // keeps it (and its ring) on top, and collapsing
+        // on focus-move restores the grid untouched.
+        .frame(width: currentWidth, height: height,
+               alignment: .topLeading)
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
         // Expansion animates the frame width in place;
-        // the expanded card paints above its neighbours
-        // (rows push them aside, grids overlap briefly)
-        // and focus geometry follows the animated frame.
+        // focus geometry follows the animated frame.
+        // Build 45: ONE duration (0.4) for the card, the
+        // preview appearing and the neighbours being
+        // pushed — mismatched curves (0.45 card / 0.35
+        // neighbours / 0.2 collapse) made borders and
+        // neighbours drift apart mid-expansion.
         .zIndex(isExpanded ? 2 : 0)
         .animation(reduceMotion ? nil
-                   : .easeInOut(duration: 0.45),
+                   : .easeInOut(duration: 0.4),
                    value: isExpanded)
         // Report this poster's global frame so the قائمتي
         // add/remove animation can start from the actual card.
@@ -1423,7 +1434,7 @@ struct PosterCard: View {
             guard !Task.isCancelled, isFocused,
                   meta.typeScopedID == target.typeScopedID
             else { return }
-            withAnimation(.easeInOut(duration: 0.35)) {
+            withAnimation(.easeInOut(duration: 0.4)) {
                 previewTrailer = trailer
             }
         }
@@ -1433,7 +1444,7 @@ struct PosterCard: View {
         previewTask?.cancel()
         previewTask = nil
         if previewTrailer != nil {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.easeInOut(duration: 0.4)) {
                 previewTrailer = nil
             }
         }
@@ -1818,18 +1829,27 @@ struct EmptyStateView: View {
 
 struct ClockCapsuleView: View {
     @EnvironmentObject private var store: AppStore
+    /// Build 45: size multiplier for the small clock
+    /// under the top-bar profile picture. Default 1 is
+    /// byte-for-byte the old capsule (screensaver and
+    /// the sidebar/minimal placements are unchanged);
+    /// only font/padding/height scale — the glass fill
+    /// and gold→white border are identical at any size.
+    var sizeScale: CGFloat = 1
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             Text(context.date, format: .dateTime.hour().minute())
                 .font(WamdaTypography.displayFont(
-                    store.settings, size: 30, weight: .semibold))
+                    store.settings, size: 30 * sizeScale,
+                    weight: .semibold))
                 .monospacedDigit()
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 28)
-                .frame(minHeight: WamdaMetrics.chipMinHeight)
+                .padding(.horizontal, 28 * sizeScale)
+                .frame(minHeight: WamdaMetrics.chipMinHeight
+                       * sizeScale)
                 .background(
                     Capsule(style: .continuous)
                         .fill(.ultraThinMaterial.opacity(0.72)))
