@@ -500,13 +500,12 @@ final class AppStore: ObservableObject {
         self.profiles = loadedProfiles.map {
             Self.prunedProfile($0)
         }
-        // Build 48: قائمتي is ONE list across every
-        // account/profile. Union every profile's existing
-        // library + watchlist into each profile (merged,
-        // deduped, nothing lost), so whichever account he
-        // enters, the same list is there.
-        self.profiles = Self.unifiedMyListProfiles(
-            self.profiles)
+        // Build 49: قائمتي is PER ACCOUNT again (Rakan
+        // reversed build 48's unification). No migration:
+        // every profile keeps exactly what it already has
+        // (build 48 may have merged copies into each —
+        // nothing is deleted here), and from now reads/
+        // writes touch the active profile only.
         if let active = self.profiles.first(where: {
             $0.id == active.id
         }) {
@@ -738,11 +737,9 @@ final class AppStore: ObservableObject {
         // Auto-assign the next unused built-in avatar (صور تلقائية).
         let used = Set(profiles.map { $0.avatarID })
         let avatar = ProfileAvatars.nextUnused(usedIDs: used)
-        var fresh = Profile(name: trimmed, avatarID: avatar.id)
-        // Build 48: a new account starts with the unified
-        // قائمتي, not an empty one.
-        fresh.library = activeProfile.library
-        fresh.watchlist = activeProfile.watchlist
+        // Build 49: a new account starts with its OWN
+        // empty قائمتي (per-account lists).
+        let fresh = Profile(name: trimmed, avatarID: avatar.id)
         profiles.append(fresh)
         flushPersistence(forceRotation: true)
     }
@@ -986,26 +983,18 @@ final class AppStore: ObservableObject {
     // MARK: Library & watched state (active profile)
 
     func isInLibrary(metaID: String) -> Bool {
-        // Build 48: unified across accounts/profiles.
-        profiles.contains { profile in
-            profile.library.contains { $0.metaID == metaID }
-        }
+        // Build 49: active account only.
+        activeProfile.library.contains { $0.metaID == metaID }
     }
 
     func toggleLibrary(_ item: MediaCollection.Item) {
         guard !isGuestMode else { return }
-        // Build 48: one قائمتي everywhere — the toggle
-        // applies to every account/profile at once. The
-        // add/remove decision is taken once from the
-        // unified state so profiles can never diverge.
-        let removing = isInLibrary(metaID: item.metaID)
-            && profiles.contains { profile in
-                profile.library.contains {
-                    $0.metaID == item.metaID
-                        && $0.type == item.type
-                }
-            }
-        updateAllProfiles { profile in
+        // Build 49: toggle applies to the active account
+        // only; other accounts' lists are untouched.
+        let removing = activeProfile.library.contains {
+            $0.metaID == item.metaID && $0.type == item.type
+        }
+        updateActiveProfile { profile in
             if removing {
                 profile.library.removeAll {
                     $0.metaID == item.metaID
@@ -1562,9 +1551,8 @@ final class AppStore: ObservableObject {
     // MARK: Watchlist (أبغى أشوفه, Trakt-synced)
 
     func isInWatchlist(metaID: String) -> Bool {
-        profiles.contains { profile in
-            profile.watchlist.contains { $0.metaID == metaID }
-        }
+        // Build 49: active account only.
+        activeProfile.watchlist.contains { $0.metaID == metaID }
     }
 
     /// قائمتي is unified: local library + Trakt watchlist are one list.
@@ -1574,18 +1562,17 @@ final class AppStore: ObservableObject {
 
     func toggleMyList(_ item: MediaCollection.Item) {
         guard !isGuestMode else { return }
-        let adding = !profiles.contains { profile in
-            profile.library.contains {
-                $0.metaID == item.metaID && $0.type == item.type
-            } || profile.watchlist.contains {
-                $0.metaID == item.metaID && $0.type == item.type
-            }
+        // Build 49: decision from the active account only.
+        let adding = !activeProfile.library.contains {
+            $0.metaID == item.metaID && $0.type == item.type
+        } && !activeProfile.watchlist.contains {
+            $0.metaID == item.metaID && $0.type == item.type
         }
         var stamped = item
         if stamped.addedAt == nil {
             stamped.addedAt = Date().timeIntervalSince1970
         }
-        updateAllProfiles { profile in
+        updateActiveProfile { profile in
             if adding {
                 if !profile.library.contains(where: {
                     $0.metaID == item.metaID && $0.type == item.type
@@ -1629,7 +1616,8 @@ final class AppStore: ObservableObject {
     var myListItems: [MediaCollection.Item] {
         var order: [String] = []
         var byKey: [String: MediaCollection.Item] = [:]
-        for item in profiles.flatMap({ $0.library + $0.watchlist }) {
+        // Build 49: active account's list only.
+        for item in activeProfile.library + activeProfile.watchlist {
             let key = item.type + "|" + item.metaID
             if let existing = byKey[key] {
                 byKey[key] = Self.mergedListItem(
@@ -1746,9 +1734,9 @@ final class AppStore: ObservableObject {
 
     func toggleWatchlist(_ item: MediaCollection.Item) {
         guard !isGuestMode else { return }
-        // Build 48: unified قائمتي — every profile.
+        // Build 49: active account only.
         let adding = !isInWatchlist(metaID: item.metaID)
-        updateAllProfiles { profile in
+        updateActiveProfile { profile in
             if adding {
                 if !profile.watchlist.contains(where: {
                     $0.metaID == item.metaID
@@ -1839,17 +1827,8 @@ final class AppStore: ObservableObject {
             profile.watchlist = Self.cappedItems(
                 profile.watchlist, limit: 1000)
         }
-        // Build 48: Trakt merge result is the unified
-        // watchlist — copy it to every profile so a
-        // remote removal cannot resurrect from another
-        // account's stale copy in the union read.
-        if let merged = profiles.first(where: {
-            $0.id == targetID
-        })?.watchlist {
-            updateAllProfiles { profile in
-                profile.watchlist = merged
-            }
-        }
+        // Build 49: Trakt merge lands in its own profile
+        // only — never copied to other accounts.
         return unsynced
     }
 
@@ -2338,64 +2317,6 @@ final class AppStore: ObservableObject {
             return date.timeIntervalSince1970
         }
         return isoPlain.date(from: text)?.timeIntervalSince1970
-    }
-
-    /// Build 48: mutate every profile in one publish
-    /// (unified قائمتي writes). Settings mirror handling
-    /// matches updateProfile for the active profile.
-    private func updateAllProfiles(
-        _ mutate: (inout Profile) -> Void) {
-        var updated = profiles
-        for index in updated.indices {
-            mutate(&updated[index])
-        }
-        guard updated != profiles else { return }
-        profiles = updated
-        if let active = updated.first(where: {
-            $0.id == activeProfileID
-        }), active.settings != settings {
-            isSwitchingProfile = true
-            settings = active.settings
-            isSwitchingProfile = false
-        }
-    }
-
-    /// Build 48 migration: union of every profile's
-    /// library and watchlist (merged copies, earliest
-    /// addedAt kept, deduped by type|metaID) written back
-    /// into EACH profile. Nothing any account had is
-    /// lost; from here toggleMyList/toggleLibrary write
-    /// all profiles together and Trakt sync still runs
-    /// on the active profile, with the union read
-    /// (myListItems/isInMyList) covering every account.
-    private static func unifiedMyListProfiles(
-        _ profiles: [Profile]) -> [Profile] {
-        guard profiles.count > 1 else { return profiles }
-        func union(
-            _ lists: [[MediaCollection.Item]]
-        ) -> [MediaCollection.Item] {
-            var order: [String] = []
-            var byKey: [String: MediaCollection.Item] = [:]
-            for item in lists.flatMap({ $0 }) {
-                let key = item.type + "|" + item.metaID
-                if let existing = byKey[key] {
-                    byKey[key] = mergedListItem(
-                        existing, item, preferArabic: true)
-                } else {
-                    order.append(key)
-                    byKey[key] = item
-                }
-            }
-            return order.compactMap { byKey[$0] }
-        }
-        let library = union(profiles.map(\.library))
-        let watchlist = union(profiles.map(\.watchlist))
-        return profiles.map { profile in
-            var copy = profile
-            copy.library = library
-            copy.watchlist = watchlist
-            return copy
-        }
     }
 
     private func updateActiveProfile(

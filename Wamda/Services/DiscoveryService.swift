@@ -541,6 +541,49 @@ enum DiscoveryService {
         return 1
     }
 
+    /// Build 49 strict trailer identity: an add-on meta's
+    /// trailerStreams are trusted ONLY when the returned
+    /// meta IS the requested work — exact id echo, or the
+    /// same IMDb id. A meta answering a different work
+    /// (Breaking Bad focus played a comedy series'
+    /// trailer) is rejected whole: its streams AND its
+    /// name/year never feed the iTunes spelling list.
+    /// Id-less answers must match name exactly and year
+    /// within one. Anything unproven = no trailer, never
+    /// another work's trailer.
+    static func trailerMetaMatches(
+        _ detail: MetaDetail, requestedID: String,
+        expectedIMDbID: String?, expectedName: String,
+        expectedYear: Int?
+    ) -> Bool {
+        if !requestedID.isEmpty, detail.id == requestedID {
+            return true
+        }
+        if let returned = detail.resolvedIMDbID,
+           let expected = expectedIMDbID {
+            return returned == expected
+        }
+        guard detail.id.isEmpty else { return false }
+        func normalized(_ text: String) -> String {
+            text.folding(
+                    options: [.diacriticInsensitive,
+                              .caseInsensitive],
+                    locale: Locale(identifier: "en_US"))
+                .components(separatedBy:
+                    CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+        guard normalized(detail.name)
+                == normalized(expectedName),
+              !normalized(expectedName).isEmpty
+        else { return false }
+        if let expectedYear, let year = detail.year?.value {
+            return abs(year - expectedYear) <= 1
+        }
+        return true
+    }
+
     /// Where a focus preview will play (build 46).
     /// The surface decides the quality floor: build 45
     /// applied the banner floor to the shared lookup,
@@ -599,7 +642,7 @@ enum DiscoveryService {
             // quality-floor miss must never block the
             // contained poster preview (build 46).
             + "|surface:\(surface)"
-            + "|title:\(preview.name)"
+            + "|title:\(preview.name)|strict49"
         if let cached = trailerCache[key] {
             let ttl: TimeInterval = cached.stream == nil
                 ? 300 : 1_800
@@ -666,9 +709,20 @@ enum DiscoveryService {
                     // Lightweight single-request meta: the
                     // full Arabic-retry chain outlived the
                     // dwell delay (see AddonClient).
-                    let detail = await client.trailerMeta(
+                    let fetched = await client.trailerMeta(
                         addon: candidate.addon,
                         type: preview.type, id: candidate.id)
+                    // Build 49: identity gate — a meta for
+                    // a different work contributes nothing.
+                    let detail = fetched.flatMap { meta in
+                        Self.trailerMetaMatches(
+                            meta, requestedID: candidate.id,
+                            expectedIMDbID:
+                                preview.resolvedIMDbID,
+                            expectedName: preview.name,
+                            expectedYear: preview.yearValue)
+                            ? meta : nil
+                    }
                     let streams = detail?.trailerStreams ?? []
                     let direct = streams
                         .filter { Self.isDirectTrailer($0) }
@@ -2576,7 +2630,7 @@ enum TrailerService {
     static func trailer(for detail: MetaDetail) async
         -> TrailerInfo? {
         let key = "\(detail.type):\(detail.id)"
-            + "|\(detail.resolvedIMDbID ?? "")"
+            + "|\(detail.resolvedIMDbID ?? "")|strict49"
         if let cached = cache[key] {
             // Hits 30 min, misses 5 min (build 44).
             let ttl: TimeInterval =
@@ -2713,7 +2767,7 @@ enum TrailerService {
             .map { String(format: "%02x", $0) }.joined()
         let key = "\(type):\(excludingID)|"
             + ordered.joined(separator: "|")
-            + "|\(year ?? 0)|\(fingerprint)"
+            + "|\(year ?? 0)|\(fingerprint)|strict49"
         if let cached = standaloneCache[key] {
             // Hits 30 min, misses 5 min (build 44).
             let ttl: TimeInterval =
@@ -2754,11 +2808,25 @@ enum TrailerService {
                     group in
                     for addon in metaAddons {
                         group.addTask {
-                            let detail = await client.trailerMeta(
+                            let fetched = await client.trailerMeta(
                                 addon: addon,
                                 type: candidateType,
                                 id: candidateID)
-                            return detail?.trailerStreams ?? []
+                            // Build 49 identity gate.
+                            guard let detail = fetched,
+                                  DiscoveryService
+                                    .trailerMetaMatches(
+                                        detail,
+                                        requestedID: candidateID,
+                                        expectedIMDbID:
+                                            candidate
+                                                .resolvedIMDbID,
+                                        expectedName:
+                                            candidate.name,
+                                        expectedYear:
+                                            candidate.yearValue)
+                            else { return [] }
+                            return detail.trailerStreams ?? []
                         }
                     }
                     var all: [AddonStream] = []
@@ -2863,6 +2931,26 @@ enum TrailerService {
                       Set($0).isSubset(of: itemSet)
                   })
             else { continue }
+            // Build 49 strict: a different year's work is
+            // a different work, and every token beyond the
+            // title must be trailer vocabulary (or a
+            // number) — "Breaking Bad Comedy Trailer" and
+            // friends never qualify.
+            if let year, let itemYear = item.yearValue,
+               abs(itemYear - year) > 1 {
+                continue
+            }
+            let allowedExtra: Set<String> = [
+                "trailer", "teaser", "official", "final",
+                "season", "part", "إعلان", "اعلان", "تريلر",
+            ]
+            let extra = itemTokens.filter {
+                !base.contains($0)
+            }
+            guard extra.allSatisfy({
+                allowedExtra.contains($0)
+                    || Int($0) != nil
+            }) else { continue }
             var score: Int
             if itemTokens == base + ["trailer"] {
                 score = 0
@@ -2875,8 +2963,9 @@ enum TrailerService {
             } else {
                 score = 3
             }
-            if let year, let itemYear = item.yearValue {
-                score += itemYear == year ? 0 : 5
+            if let year, let itemYear = item.yearValue,
+               itemYear != year {
+                score += 2
             }
             scored.append((score, item))
         }
@@ -2956,7 +3045,7 @@ enum TrailerService {
         }
         // Key carries every title spelling tried.
         let key = "\(type)|" + ordered.joined(separator: "|")
-            + "|\(year ?? 0)"
+            + "|\(year ?? 0)|strict49"
         if let cached = iTunesCache[key] {
             // Hits a day (stable catalog), misses only
             // 5 min (build 44: a 24 h negative cache kept
@@ -3050,14 +3139,18 @@ enum TrailerService {
                     || host.hasSuffix(".mzstatic.com")
                     || host.hasSuffix(".apple.com")
             else { continue }
-            // Movies match on trackName; TV episodes carry
-            // the show in collectionName (trackName is the
-            // episode). Exact title, or title + season suffix
-            // ("… , Season 1"). Anything looser risks playing
-            // a different work's clip.
-            let names = [entry["collectionName"] as? String,
-                         entry["trackName"] as? String]
-                .compactMap { $0 }
+            // Build 49 strict: series match ONLY on
+            // collectionName (the show) — an episode title
+            // (trackName) matching the search term is a
+            // different work's episode, never proof. Movies
+            // match trackName. Exact title, or title +
+            // season suffix ("… , Season 1").
+            let names = isSeries
+                ? [entry["collectionName"] as? String]
+                    .compactMap { $0 }
+                : [entry["trackName"] as? String,
+                   entry["collectionName"] as? String]
+                    .compactMap { $0 }
             guard let name = names.first else { continue }
             var score: Int?
             for candidateName in names {
@@ -3084,19 +3177,30 @@ enum TrailerService {
                     as? NSNumber)?.intValue ?? 1
                 score += min(max(season - 1, 0), 3)
                 if track > 1 { score += 1 }
+                // Build 49 hard year gate: an episode
+                // predating the show, or a season-1 episode
+                // years after it (same-named remake), is a
+                // different work — rejected, not penalised.
+                // Later seasons legitimately postdate the
+                // show's first year.
                 if let year,
                    let release = entry["releaseDate"]
                        as? String,
-                   let entryYear = Int(release.prefix(4)),
-                   entryYear < year - 1 {
-                    score += 5
+                   let entryYear = Int(release.prefix(4)) {
+                    if entryYear < year - 1 { continue }
+                    if season <= 1, entryYear > year + 1 {
+                        continue
+                    }
                 }
             } else if let year,
                       let release = entry["releaseDate"]
                           as? String,
-                      let entryYear = Int(release.prefix(4)),
-                      entryYear != year {
-                score += 5
+                      let entryYear = Int(release.prefix(4)) {
+                // Build 49: same title, different year =
+                // different film (one year of festival/
+                // release drift tolerated).
+                if abs(entryYear - year) > 1 { continue }
+                if entryYear != year { score += 2 }
             }
             let stream = AddonStream(
                 name: "Apple",
@@ -3106,13 +3210,8 @@ enum TrailerService {
                 best = (score, stream)
             }
         }
-        // A year-mismatched exact title is a different work
-        // until proven otherwise: only accept it when no year
-        // was known to check against.
-        if let best,
-           year == nil || best.score < (isSeries ? 6 : 5) {
-            return best.stream
-        }
-        return nil
+        // Year mismatches were hard-rejected above
+        // (build 49); the best exact-title survivor wins.
+        return best?.stream
     }
 }

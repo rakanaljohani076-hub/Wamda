@@ -397,6 +397,15 @@ private struct HoldToScrollObserver: UIViewRepresentable {
         private var holdStartedAt: Date?
         private var repeatWork: DispatchWorkItem?
         private var unchangedSteps = 0
+        /// Build 49: last view known to hold focus, so a
+        /// vertical step still has a geometric origin
+        /// while the focus system briefly reports nil
+        /// mid-scroll (diag S1) instead of dying.
+        private weak var lastFocusedView: UIView?
+        /// Scroll assists since focus last actually moved
+        /// (bounded: assist instantiates lazy rows, it
+        /// must never become runaway scrolling).
+        private var assistsSinceMove = 0
 
         init(enabled: Bool) { self.enabled = enabled }
 
@@ -449,6 +458,10 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 heldDirection = type
                 holdStartedAt = Date()
                 unchangedSteps = 0
+                assistsSinceMove = 0
+                if let focused = currentFocusedView() {
+                    lastFocusedView = focused
+                }
                 // Past the system's own first step: only a
                 // genuine hold reaches the first repeat.
                 scheduleStep(after: 0.45)
@@ -492,9 +505,29 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 stopRepeating()
                 return
             }
-            if Self.moveFocus(
+            if moveFocus(
                 direction,
                 confinedToPresented: confinedToPresented) {
+                unchangedSteps = 0
+                assistsSinceMove = 0
+            } else if (direction == .upArrow
+                        || direction == .downArrow),
+                      assistsSinceMove < 4,
+                      scrollAssist(direction) {
+                // Build 49 root cause of vertical hold
+                // dying after ~2 rows while horizontal
+                // worked: rows below the fold live in a
+                // LazyVStack and do not EXIST in the view
+                // tree until scrolled near, so the
+                // geometric step found no candidate
+                // (S9), nothing scrolled, the row never
+                // instantiated — deadlock. Each manual
+                // press broke it via the system's own
+                // focus+scroll. The assist scrolls the
+                // vertical container one row pitch so
+                // the next row instantiates, then the
+                // next tick steps focus into it.
+                assistsSinceMove += 1
                 unchangedSteps = 0
             } else {
                 unchangedSteps += 1
@@ -509,7 +542,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 // Horizontal keeps the old limit exactly.
                 let isVertical = direction == .upArrow
                     || direction == .downArrow
-                if unchangedSteps >= (isVertical ? 8 : 2) {
+                if unchangedSteps >= (isVertical ? 20 : 2) {
                     stopRepeating()
                     return
                 }
@@ -540,9 +573,88 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             defaults.set(code, forKey: "wamdaDiagScroll")
         }
 
+        private func currentFocusedView() -> UIView? {
+            guard let window = recognizer?.view else {
+                return nil
+            }
+            return UIFocusSystem.focusSystem(for: window)?
+                .focusedItem as? UIView
+        }
+
+        /// Build 49: scroll the focused item's vertical
+        /// scroll container one row pitch in the held
+        /// direction so lazy rows below/above the fold
+        /// instantiate and the next geometric step has a
+        /// candidate. Bounded by assistsSinceMove and by
+        /// the content edges (no offset change = false).
+        /// Never inside the player/text fields or behind
+        /// a modal — same confinement as moveFocus.
+        private func scrollAssist(
+            _ direction: UIPress.PressType
+        ) -> Bool {
+            guard let origin = currentFocusedView()
+                    ?? lastFocusedView,
+                  let window = origin.window else {
+                return false
+            }
+            var ancestor: UIView? = origin
+            var scrollView: UIScrollView?
+            while let view = ancestor {
+                if view is UITextField || view is UITextView
+                    || String(describing: type(of: view))
+                        .contains("Player") {
+                    return false
+                }
+                if scrollView == nil,
+                   let candidate = view as? UIScrollView,
+                   candidate.bounds.height
+                       > window.bounds.height * 0.5,
+                   candidate.contentSize.height
+                       > candidate.bounds.height + 10 {
+                    scrollView = candidate
+                }
+                ancestor = view.superview
+            }
+            if let presented = window.rootViewController?
+                .presentedViewController {
+                guard origin.isDescendant(
+                    of: presented.view) else { return false }
+                if String(describing: type(of: presented))
+                    .contains("Player") {
+                    return false
+                }
+            } else if confinedToPresented {
+                return false
+            }
+            guard let scrollView else { return false }
+            let pitch: CGFloat = 560
+            let minOffset = -scrollView
+                .adjustedContentInset.top
+            let maxOffset = max(
+                minOffset,
+                scrollView.contentSize.height
+                    + scrollView.adjustedContentInset.bottom
+                    - scrollView.bounds.height)
+            let current = scrollView.contentOffset.y
+            let target = min(
+                maxOffset,
+                max(minOffset,
+                    current + (direction == .downArrow
+                               ? pitch : -pitch)))
+            guard abs(target - current) > 8 else {
+                return false
+            }
+            scrollView.setContentOffset(
+                CGPoint(x: scrollView.contentOffset.x,
+                        y: target),
+                animated: false)
+            Self.noteDiagScroll("S11 scrollAssist")
+            return true
+        }
+
         /// One geometric focus step in the held direction.
         /// Returns false when there is nowhere safe to go.
-        private static func moveFocus(
+        private func moveFocus(
             _ direction: UIPress.PressType,
             confinedToPresented: Bool = false
         ) -> Bool {
@@ -552,10 +664,24 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 .first { $0.isKeyWindow }
             guard let window,
                   let focusSystem = UIFocusSystem
-                    .focusSystem(for: window),
-                  let focused = focusSystem.focusedItem
-                    as? UIView else {
-                noteDiagScroll("S1 nofocus")
+                    .focusSystem(for: window) else {
+                Self.noteDiagScroll("S1 nofocus")
+                return false
+            }
+            // Build 49: mid-scroll the focus system can
+            // briefly report nil (S1); step from the last
+            // known focused view instead of dying, as
+            // long as it is still in this window.
+            let focused: UIView
+            if let current = focusSystem.focusedItem
+                as? UIView {
+                focused = current
+                lastFocusedView = current
+            } else if let last = lastFocusedView,
+                      last.window === window {
+                focused = last
+            } else {
+                Self.noteDiagScroll("S1 nofocus")
                 return false
             }
             let focusedFrame = focused.convert(
@@ -567,7 +693,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                     < window.bounds.width * 0.95
                     || focusedFrame.height
                     < window.bounds.height * 0.95 else {
-                noteDiagScroll("S2 fullscreen")
+                Self.noteDiagScroll("S2 fullscreen")
                 return false
             }
             // Banner left/right switches titles; holding
@@ -575,7 +701,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             if direction == .leftArrow
                 || direction == .rightArrow,
                focusedFrame.width > window.bounds.width * 0.7 {
-                noteDiagScroll("S3 bannerH")
+                Self.noteDiagScroll("S3 bannerH")
                 return false
             }
             // Never repeat inside the player or a text
@@ -585,7 +711,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 if view is UITextField || view is UITextView
                     || String(describing: type(of: view))
                         .contains("Player") {
-                    noteDiagScroll("S4 playerOrText")
+                    Self.noteDiagScroll("S4 playerOrText")
                     return false
                 }
                 ancestor = view.superview
@@ -594,7 +720,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 .presentedViewController,
                String(describing: type(of: presented))
                 .contains("Player") {
-                noteDiagScroll("S5 presentedPlayer")
+                Self.noteDiagScroll("S5 presentedPlayer")
                 return false
             }
             // Tonight confinement: the step's whole world is
@@ -613,18 +739,18 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                     .presentedViewController?.view {
                 guard focused.isDescendant(of: presented)
                 else {
-                    noteDiagScroll("S6 focusOutsideModal")
+                    Self.noteDiagScroll("S6 focusOutsideModal")
                     return false
                 }
                 searchRoot = presented
             } else if confinedToPresented {
-                noteDiagScroll("S7 confinedNoModal")
+                Self.noteDiagScroll("S7 confinedNoModal")
                 return false
             } else {
                 searchRoot = window
             }
             var candidates: [UIView] = []
-            collectFocusable(in: searchRoot, into: &candidates)
+            Self.collectFocusable(in: searchRoot, into: &candidates)
             // Leaf focusables only: containers, scroll
             // views and relatives of the focused view are
             // never step targets.
@@ -681,26 +807,26 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 switch direction {
                 case .leftArrow:
                     primary = -dx
-                    cross = rangeGap(
+                    cross = Self.rangeGap(
                         focusedFrame.minY, focusedFrame.maxY,
                         frame.minY, frame.maxY)
                 case .rightArrow:
                     primary = dx
-                    cross = rangeGap(
+                    cross = Self.rangeGap(
                         focusedFrame.minY, focusedFrame.maxY,
                         frame.minY, frame.maxY)
                 case .upArrow:
                     primary = -dy
-                    cross = rangeGap(
+                    cross = Self.rangeGap(
                         focusedFrame.minX, focusedFrame.maxX,
                         frame.minX, frame.maxX)
                 case .downArrow:
                     primary = dy
-                    cross = rangeGap(
+                    cross = Self.rangeGap(
                         focusedFrame.minX, focusedFrame.maxX,
                         frame.minX, frame.maxX)
                 default:
-                    noteDiagScroll("S8 baddir")
+                    Self.noteDiagScroll("S8 baddir")
                     return false
                 }
                 guard primary > 4 else { continue }
@@ -731,7 +857,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 scored.append((score: score, view: candidate))
             }
             guard !scored.isEmpty else {
-                noteDiagScroll("S9 nocandidate")
+                Self.noteDiagScroll("S9 nocandidate")
                 return false
             }
             scored.sort { $0.score < $1.score }
@@ -751,15 +877,16 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 focusSystem.requestFocusUpdate(
                     to: attempt.view)
                 focusSystem.updateFocusIfNeeded()
-                if (focusSystem.focusedItem as? UIView)
-                    !== focused {
+                if let moved = focusSystem.focusedItem
+                    as? UIView, moved !== focused {
+                    lastFocusedView = moved
                     noteDiagScroll(index == 0
                                    ? "S0 moved"
                                    : "S0 movedRetry\(index + 1)")
                     return true
                 }
             }
-            noteDiagScroll("S10 focusRejected")
+            Self.noteDiagScroll("S10 focusRejected")
             return false
         }
 
@@ -2959,14 +3086,17 @@ struct NavPillLabel: View {
     var body: some View {
         // Build 47 design 14 (approved): SF Symbol icon
         // + word inline on one line, no background.
-        // Selected/focused item is gold with a gold
-        // underline; others snow-white. The underline
+        // Build 49: gold + gold underline follow the
+        // CURSOR only — the open section is bold white,
+        // never a second gold mark beside the focused
+        // item. The underline
         // stays an OVERLAY (build 46 root cause: as a
         // VStack sibling the flexible Capsule stretched
         // every pill to an equal share of the bar and
         // scattered the words). 10pt bottom padding
         // reserves the underline geometry.
         let active = isSelected || isFocused
+        let gold = isFocused
         HStack(spacing: 7) {
             Image(systemName: symbol)
                 .font(.system(size: fontSize * 0.82,
@@ -2981,19 +3111,19 @@ struct NavPillLabel: View {
         }
         .overlay(alignment: .bottom) {
             Capsule(style: .continuous)
-                .fill(Self.gold.opacity(active ? 0.95 : 0))
+                .fill(Self.gold.opacity(gold ? 0.95 : 0))
                 .frame(height: 3)
-                .shadow(color: active
+                .shadow(color: gold
                         ? Self.gold.opacity(0.45)
                         : .clear,
                         radius: 8, y: 2)
-                .scaleEffect(x: active ? 1 : 0.55)
+                .scaleEffect(x: gold ? 1 : 0.55)
                 .offset(y: 10)
         }
         .padding(.bottom, 10)
-        .foregroundColor(active
+        .foregroundColor(gold
                          ? Self.gold
-                         : .white.opacity(0.85))
+                         : .white.opacity(active ? 1 : 0.85))
         .shadow(color: .black.opacity(0.55),
                 radius: 8, y: 2)
         .padding(.horizontal, 4)

@@ -3265,6 +3265,9 @@ struct DetailView: View {
         }
         candidates = Array(candidates.prefix(8))
         let type = preview.type
+        let expectedIMDbID = preview.resolvedIMDbID
+        let expectedName = preview.name
+        let expectedYear = preview.yearValue
         let collected: [AddonStream] = await withTaskGroup(
             of: [AddonStream].self
         ) { group in
@@ -3274,10 +3277,20 @@ struct DetailView: View {
                     // Arabic-retry meta() chain (up to four
                     // requests per add-on) is for the detail
                     // page, not a trailer lookup.
-                    let detail = await client.trailerMeta(
+                    let fetched = await client.trailerMeta(
                         addon: candidate.addon, type: type,
                         id: candidate.id)
-                    return detail?.trailerStreams ?? []
+                    // Build 49 identity gate: only the
+                    // requested work's own trailerStreams.
+                    guard let detail = fetched,
+                          DiscoveryService.trailerMetaMatches(
+                            detail,
+                            requestedID: candidate.id,
+                            expectedIMDbID: expectedIMDbID,
+                            expectedName: expectedName,
+                            expectedYear: expectedYear)
+                    else { return [] }
+                    return detail.trailerStreams ?? []
                 }
             }
             var all: [AddonStream] = []
