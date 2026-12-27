@@ -88,6 +88,14 @@ struct SettingsView: View {
     @State private var torBoxKeyInput = ""
     @State private var debridStatus: [String: String] = [:]
     @State private var debridBusyProvider: DebridProvider?
+    /// Focus ID of the Debrid key-entry button that opened
+    /// the entry popup, restored on close/save.
+    @State private var debridKeyReturnFocusID: String?
+    /// QR phone entry inside the Debrid key popup (same
+    /// local-network server as search «اكتب من الجوال»).
+    @StateObject private var debridPhoneEntry =
+        PhoneSearchServer()
+    @State private var debridQRVisible = false
     @State private var activePopup: SettingsPopup?
     @State private var exportStatus: String?
     @State private var isImportingAddon = false
@@ -2267,9 +2275,10 @@ struct SettingsView: View {
     private var debridSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             subheader("خدمات Debrid", "Debrid Services")
-            note("Debrid يحوّل روابط التورنت (infoHash) من إضافاتك إلى روابط مباشرة سريعة بمفتاح API الخاص فيك. المفاتيح تنحفظ في Keychain فقط، وما في أي مفتاح مدمج بالتطبيق.",
-                 "Debrid turns torrent (infoHash) streams from your add-ons into fast direct links using your own API key. Keys live in the Keychain only; no key is bundled with the app.")
-            popupRow("خدمة Debrid المستخدمة", "Debrid Provider",
+            note("Debrid يحوّل روابط التورنت (infoHash) من إضافاتك إلى روابط مباشرة سريعة بمفتاح API الخاص فيك. الخدمتان تقدر تشتغل مع بعض: كل مفتاح محفوظ مفعّل، والتحويل يجرّب المفضلة أولاً وإذا فشلت أو الملف مو مخزّن عندها يرجع للثانية. المفاتيح تنحفظ في Keychain فقط، وما في أي مفتاح مدمج بالتطبيق.",
+                 "Debrid turns torrent (infoHash) streams from your add-ons into fast direct links using your own API key. Both services can be active together: every saved key is enabled, conversion tries the preferred one first and falls back to the other on failure or an uncached file. Keys live in the Keychain only; no key is bundled with the app.")
+            popupRow("خدمة Debrid المفضلة أولاً",
+                     "Preferred Debrid Provider",
                      value: store.settings.debridProvider == .none
                          ? store.tr("بدون خدمة", "None")
                          : store.settings.debridProvider.label,
@@ -2303,47 +2312,57 @@ struct SettingsView: View {
                 Spacer()
             }
             HStack(spacing: 24) {
-                SecureField(store.tr("مفتاح API الخاص فيك", "Your API key"),
-                            text: keyInput)
-                    .frame(maxWidth: .infinity)
-                    .focused($contentFocus,
-                             equals: "accounts.debrid.\(provider.rawValue).field")
-                    .id("accounts.debrid.\(provider.rawValue).field")
-                // Explicit OK/confirm (item 3): saves to Keychain,
-                // makes this the active Debrid service, then tests
-                // the connection and reports the result inline.
-                Button(debridBusyProvider == provider
-                       ? store.tr("جارٍ التأكيد والاختبار…",
-                                  "Confirming & testing…")
-                       : store.tr("OK — تأكيد وحفظ المفتاح",
-                                  "OK — Confirm & Save Key")) {
-                    let key = keyInput.wrappedValue
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                    guard !key.isEmpty else { return }
-                    DebridService.saveKey(key, for: provider)
-                    keyInput.wrappedValue = ""
-                    accountRefreshTick += 1
-                    debridStatus[provider.rawValue] = store.tr(
-                        "تم حفظ المفتاح في Keychain — جارٍ اختبار الاتصال فعليًا مع \(provider.label)…",
-                        "Key saved to Keychain — testing the real connection with \(provider.label)…")
-                    // OK disables itself once the field clears;
-                    // hand focus to Test (now enabled) first.
-                    claimContentFocus("accounts.debrid.\(provider.rawValue).test")
-                    // Become the active service only after the
-                    // real API test passes: a bad key used to
-                    // activate anyway and every playback failed
-                    // later with no explanation here.
-                    Task {
-                        if await testDebrid(provider) {
-                            store.settings.debridProvider = provider
-                            accountRefreshTick += 1
-                        }
+                // Entry button, not an inline SecureField:
+                // tvOS focus skipped straight past the inline
+                // field (same defect fixed for OMDb/TMDB), so
+                // the key could never be entered — the field
+                // looked locked. This button is focusable
+                // regardless of the preferred provider and
+                // opens the key-entry popup (keyboard + QR).
+                Button {
+                    DispatchQueue.main.async {
+                        debridKeyReturnFocusID =
+                            "accounts.debrid.\(provider.rawValue).field"
+                        debridQRVisible = false
+                        activePopup = provider == .realDebrid
+                            ? .realDebridKeyEntry
+                            : .torBoxKeyEntry
                     }
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName:
+                            DebridService.hasKey(for: provider)
+                                ? "checkmark.circle.fill"
+                                : "key.fill")
+                            .font(.system(size: 26))
+                        Text(DebridService.hasKey(for: provider)
+                             ? store.tr("تغيير المفتاح",
+                                        "Change Key")
+                             : store.tr("إدخال المفتاح",
+                                        "Enter Key"))
+                            .font(scaledFont(
+                                SettingsMetrics.valueSize,
+                                weight: .semibold))
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundColor(store.palette.primaryText)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .frame(minHeight:
+                        SettingsMetrics.chipMinHeight)
+                    .modifier(initialCard(
+                        cornerRadius: SettingsMetrics.chipRadius))
                 }
-                .disabled(keyInput.wrappedValue.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty
-                    || debridBusyProvider != nil)
+                .buttonStyle(SettingsGlassFocusButtonStyle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    scale: 1.03))
+                .focused($contentFocus,
+                         equals: "accounts.debrid.\(provider.rawValue).field")
+                .id("accounts.debrid.\(provider.rawValue).field")
                 Button(store.tr("اختبار الاتصال", "Test Connection")) {
                     Task { await testDebrid(provider) }
                 }
@@ -3617,6 +3636,7 @@ enum SettingsPopup: String, Identifiable {
     case playbackSpeed, skipIntroMode, skipRecapMode, skipOutroMode
     case autoMinQuality, autoMaxQuality, autoHDR, kidsCertification
     case omdbKeyEntry, tmdbKeyEntry
+    case realDebridKeyEntry, torBoxKeyEntry
     var id: String { rawValue }
 }
 
@@ -4088,6 +4108,9 @@ extension SettingsView {
                         if popup == .omdbKeyEntry
                             || popup == .tmdbKeyEntry {
                             closeRatingKeyEntry()
+                        } else if popup == .realDebridKeyEntry
+                            || popup == .torBoxKeyEntry {
+                            closeDebridKeyEntry()
                         } else {
                             DispatchQueue.main.async {
                                 activePopup = nil
@@ -4527,20 +4550,32 @@ extension SettingsView {
             })
         case .debridProvider:
             return AnyView(Group {
-                choicePopup("خدمة Debrid", "Debrid Provider", [
+                choicePopup("خدمة Debrid المفضلة أولاً",
+                            "Preferred Debrid Provider", [
                     SettingsChoice(
-                        title: store.tr("بدون خدمة", "None"),
+                        title: store.tr("بدون خدمة — إيقاف الكل",
+                                        "None — disable both"),
                         selected: store.settings.debridProvider == .none) {
                         store.settings.debridProvider = .none
                     },
                     SettingsChoice(
-                        title: "Real-Debrid",
+                        title: store.tr(
+                            "Real-Debrid أولاً ثم TorBox",
+                            "Real-Debrid first, then TorBox"),
+                        detail: store.tr(
+                            "الخدمتان مفعّلتان مع بعض إذا حفظت مفتاحيهما؛ ذا ترتيب المحاولة بس.",
+                            "Both stay active when both keys are saved; this is only the try order."),
                         selected: store.settings.debridProvider
                             == .realDebrid) {
                         store.settings.debridProvider = .realDebrid
                     },
                     SettingsChoice(
-                        title: "TorBox",
+                        title: store.tr(
+                            "TorBox أولاً ثم Real-Debrid",
+                            "TorBox first, then Real-Debrid"),
+                        detail: store.tr(
+                            "الخدمتان مفعّلتان مع بعض إذا حفظت مفتاحيهما؛ ذا ترتيب المحاولة بس.",
+                            "Both stay active when both keys are saved; this is only the try order."),
                         selected: store.settings.debridProvider
                             == .torBox) {
                         store.settings.debridProvider = .torBox
@@ -4677,6 +4712,12 @@ extension SettingsView {
         case .omdbKeyEntry, .tmdbKeyEntry:
             return AnyView(Group {
                 ratingKeyEntryPopup(popup)
+            })
+        case .realDebridKeyEntry, .torBoxKeyEntry:
+            return AnyView(Group {
+                debridKeyEntryPopup(
+                    popup == .realDebridKeyEntry
+                        ? .realDebrid : .torBox)
             })
         case .nuvioExplanation:
             return AnyView(Group {
@@ -4829,6 +4870,161 @@ extension SettingsView {
         .disabled((isOMDb ? omdbKeyInput : ratingTMDBInput)
             .trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// Text entry for a Debrid API key, opened from the
+    /// focusable entry button on the provider card (the
+    /// inline SecureField was skipped by tvOS focus and
+    /// looked locked). Keyboard entry via the field, or
+    /// QR phone typing on the same local network. The key
+    /// is never displayed back, logged, or put in status
+    /// text; it goes straight to the Keychain on confirm.
+    @ViewBuilder
+    func debridKeyEntryPopup(
+        _ provider: DebridProvider) -> some View {
+        popupTitle("مفتاح \(provider.label) API",
+                   "\(provider.label) API Key")
+        Text(store.tr(
+            "اضغط على الحقل لفتح لوحة المفاتيح والصق أو اكتب المفتاح، أو اكتبه من جوالك بالرمز تحت. ينحفظ في Keychain على جهازك فقط، والخدمتان تقدر تشتغل مع بعض.",
+            "Press the field to open the keyboard and paste or type the key, or type it from your phone with the code below. It is stored only in the Keychain on this device, and both services can be active together."))
+            .font(scaledFont(SettingsMetrics.bodySize))
+            .foregroundColor(store.palette.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+        SecureField(store.tr("مفتاح API الخاص فيك",
+                             "Your API key"),
+                    text: provider == .realDebrid
+                        ? $realDebridKeyInput
+                        : $torBoxKeyInput)
+            .frame(maxWidth: .infinity)
+            .prefersDefaultFocus(true, in: popupFocusScope)
+            .onSubmit { saveDebridKey(provider) }
+        Button {
+            debridQRVisible.toggle()
+        } label: {
+            Label(store.tr("اكتب من الجوال",
+                           "Type from Phone"),
+                  systemImage: "qrcode")
+                .font(scaledFont(SettingsMetrics.valueSize,
+                                 weight: .semibold))
+        }
+        if debridQRVisible {
+            VStack(spacing: 20) {
+                if let url = debridPhoneEntry.url {
+                    if let qr = PhoneSearchServer
+                        .qrImage(for: url) {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 360, height: 360)
+                            .background(Color.white)
+                            .cornerRadius(24)
+                    }
+                    Text(url)
+                        .font(.system(size: 26,
+                                      design: .monospaced))
+                        .foregroundColor(
+                            store.palette.secondaryText)
+                } else {
+                    ProgressView()
+                    Text(store.tr(
+                        "جارٍ تجهيز الرابط… إذا ما ظهر، تأكد من سماح الشبكة المحلية للتطبيق.",
+                        "Preparing the link… If it never appears, allow Local Network access for the app."))
+                        .font(scaledFont(
+                            SettingsMetrics.captionSize))
+                        .foregroundColor(
+                            store.palette.secondaryText)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+                Text(store.tr(
+                    "لازم الجوال والتلفزيون على نفس الشبكة، ولا تمسح الرمز إلا بجوالك. النص يوصل للحقل فوق مباشرة وانت تكتب، وبعدها اضغط تأكيد.",
+                    "Phone and TV must be on the same network, and only scan the code with your own phone. Text lands in the field above as you type; then press Confirm."))
+                    .font(scaledFont(
+                        SettingsMetrics.captionSize))
+                    .foregroundColor(
+                        store.palette.secondaryText)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .onAppear {
+                debridPhoneEntry.onText = { text in
+                    let value = String(text.prefix(200))
+                    if provider == .realDebrid {
+                        realDebridKeyInput = value
+                    } else {
+                        torBoxKeyInput = value
+                    }
+                }
+                debridPhoneEntry.start()
+            }
+            .onDisappear { debridPhoneEntry.stop() }
+        }
+        Button(store.tr("OK — تأكيد وحفظ المفتاح",
+                        "OK — Confirm & Save Key")) {
+            saveDebridKey(provider)
+        }
+        .disabled((provider == .realDebrid
+                   ? realDebridKeyInput
+                   : torBoxKeyInput)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+            || debridBusyProvider != nil)
+    }
+
+    /// Save a Debrid key from the entry popup to the
+    /// Keychain, then run the real connection test. Both
+    /// providers stay active together: saving a second key
+    /// does NOT flip the preferred order — it only becomes
+    /// the preference when none was chosen yet.
+    @MainActor
+    private func saveDebridKey(_ provider: DebridProvider) {
+        let key = (provider == .realDebrid
+                   ? realDebridKeyInput
+                   : torBoxKeyInput)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        DebridService.saveKey(key, for: provider)
+        if provider == .realDebrid {
+            realDebridKeyInput = ""
+        } else {
+            torBoxKeyInput = ""
+        }
+        accountRefreshTick += 1
+        debridStatus[provider.rawValue] = store.tr(
+            "تم حفظ المفتاح في Keychain — جارٍ اختبار الاتصال فعليًا مع \(provider.label)…",
+            "Key saved to Keychain — testing the real connection with \(provider.label)…")
+        closeDebridKeyEntry()
+        Task {
+            if await testDebrid(provider),
+               store.settings.debridProvider == .none {
+                store.settings.debridProvider = provider
+                accountRefreshTick += 1
+            }
+        }
+    }
+
+    /// Close the Debrid key-entry popup, stop the QR
+    /// server, and hand focus back to the entry button
+    /// that opened it (deferred past sheet dismissal,
+    /// same as closeRatingKeyEntry).
+    @MainActor
+    private func closeDebridKeyEntry() {
+        debridPhoneEntry.stop()
+        debridQRVisible = false
+        activePopup = nil
+        let target = debridKeyReturnFocusID
+        debridKeyReturnFocusID = nil
+        guard let target else { return }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) {
+            guard activePopup == nil,
+                  target.hasPrefix(
+                    selectedSection.rawValue + ".")
+            else { return }
+            claimContentFocus(target)
+        }
     }
 
     func popupTitle(_ arabic: String, _ english: String) -> some View {

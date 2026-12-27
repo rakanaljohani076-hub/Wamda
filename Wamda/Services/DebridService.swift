@@ -222,16 +222,63 @@ enum DebridService {
         return url
     }
 
-    /// Convenience using the user's settings (provider + auto flag
-    /// is the caller's decision; this only checks the provider).
+    /// Providers that can resolve right now, in try order:
+    /// the preferred provider first, then the other one.
+    /// BOTH saved keys are active together — the settings
+    /// selector is a preference order, not an exclusive
+    /// lock. `.none` disables both. A provider without a
+    /// saved key is skipped.
+    static func activeProviders(
+        preferred: DebridProvider) -> [DebridProvider] {
+        guard preferred != .none else { return [] }
+        let order: [DebridProvider] =
+            preferred == .realDebrid
+                ? [.realDebrid, .torBox]
+                : [.torBox, .realDebrid]
+        return order.filter { hasKey(for: $0) }
+    }
+
+    /// Convenience using the user's settings. Tries the
+    /// preferred provider first and falls back to the
+    /// other active provider on ANY failure — including
+    /// "not cached there", since the file may be cached
+    /// at the second service. Only when every active
+    /// provider reports uncached does the confirmation
+    /// error surface (press again to add it, preferred
+    /// first). Keys are never logged or put in errors.
     static func resolve(settings: CustomizationSettings,
                         infoHash: String,
                         fileIdx: Int?,
                         allowUncachedAdd: Bool = false)
         async throws -> URL {
-        try await resolve(provider: settings.debridProvider,
-                          infoHash: infoHash, fileIdx: fileIdx,
-                          allowUncachedAdd: allowUncachedAdd)
+        let providers = activeProviders(
+            preferred: settings.debridProvider)
+        guard !providers.isEmpty else {
+            throw settings.debridProvider == .none
+                ? DebridError.noProvider
+                : DebridError.noKey(settings.debridProvider)
+        }
+        var firstError: Error?
+        var uncachedError: Error?
+        for provider in providers {
+            do {
+                return try await resolve(
+                    provider: provider,
+                    infoHash: infoHash, fileIdx: fileIdx,
+                    allowUncachedAdd: allowUncachedAdd)
+            } catch {
+                if firstError == nil { firstError = error }
+                if isUncachedConfirmation(error) {
+                    uncachedError = error
+                }
+            }
+        }
+        // Uncached everywhere (and not yet confirmed):
+        // surface the confirmation state, not a hard error.
+        if let uncachedError, !allowUncachedAdd {
+            throw uncachedError
+        }
+        throw firstError ?? DebridError.noProvider
     }
 
     static func magnet(infoHash: String) -> String {

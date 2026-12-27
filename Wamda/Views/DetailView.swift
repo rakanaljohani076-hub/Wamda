@@ -43,6 +43,15 @@ struct DetailView: View {
     @State private var qualityFilter: Int? = nil   // qualityRank
     @State private var hdrFilter: HDRKind? = nil
     @State private var remuxOnlyFilter = false
+    /// Add-on source filter (build 46): empty = «الكل»
+    /// (every add-on, current behaviour). One id = that
+    /// add-on's sources only; several = merged into one
+    /// list, still ordered by the existing preference
+    /// sort (original+Arabic first, quality inside the
+    /// category, dubbed/season-pack last). Per-title,
+    /// like the other chips; pruned when its add-on is
+    /// no longer in the results (episode change).
+    @State private var selectedAddonIDs: Set<String> = []
     @State private var filtersLoaded = false
     /// True once the user taps a filter chip on THIS title:
     /// global «جودة المحتوى» changes then stop overriding the
@@ -380,6 +389,14 @@ struct DetailView: View {
     /// Recompute displayed/best/«إعداداتي» once per change
     /// instead of per render.
     private func refreshDisplayedCache() {
+        // Drop add-on selections whose add-on left the
+        // results (new episode / reload): a stale id
+        // would silently empty the list.
+        let presentAddonIDs = Set(
+            streamGroups.map { $0.addon.id })
+        if !selectedAddonIDs.isSubset(of: presentAddonIDs) {
+            selectedAddonIDs.formIntersection(presentAddonIDs)
+        }
         cachedDisplayed = StreamRanker.sorted(
             rankedStreams.filter(passesChipFilters),
             order: sortOrder,
@@ -408,6 +425,10 @@ struct DetailView: View {
             if !matches { return false }
         }
         if remuxOnlyFilter, !ranked.info.isRemux {
+            return false
+        }
+        if !selectedAddonIDs.isEmpty,
+           !selectedAddonIDs.contains(ranked.addonID) {
             return false
         }
         return true
@@ -3994,6 +4015,7 @@ struct DetailView: View {
                         .foregroundColor(store.palette.secondaryText)
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
+                addonFilterBar
                 if displayed.isEmpty {
                     Text(store.tr(
                         "ما في روابط تطابق الفلترة الحالية.",
@@ -4314,6 +4336,64 @@ struct DetailView: View {
         }
     }
 
+    /// Add-on filter bar (build 46), under «قياس سرعة
+    /// هذا الرابط», same card style as the source
+    /// cards/controls: «الكل» + one chip per add-on
+    /// present in the results, with its source count.
+    /// Multi-select: pressing chips toggles add-ons in
+    /// or out of the merged list; «الكل» (or toggling
+    /// the last one off) restores every add-on. The
+    /// list itself keeps the existing preference order
+    /// via displayedStreams/StreamRanker.sorted.
+    private var addonFilterBar: some View {
+        let groups = streamGroups.filter {
+            !$0.streams.isEmpty
+        }
+        let counts = Dictionary(
+            grouping: rankedStreams,
+            by: { $0.addonID }).mapValues { $0.count }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(store.tr("فلتر الإضافات", "Add-on Filter"))
+                .font(.readex(size: 25, weight: .bold))
+                .foregroundColor(store.palette.secondaryText)
+                .lineLimit(1)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    filterChip(
+                        store.tr("الكل", "All")
+                            + " (\(rankedStreams.count))",
+                        selected: selectedAddonIDs.isEmpty) {
+                        selectedAddonIDs = []
+                        refreshDisplayedCache()
+                    }
+                    ForEach(groups, id: \.addon.id) { group in
+                        filterChip(
+                            group.addon.manifest.name
+                                + " (\(counts[group.addon.id] ?? group.streams.count))",
+                            selected: selectedAddonIDs
+                                .contains(group.addon.id)) {
+                            if selectedAddonIDs
+                                .contains(group.addon.id) {
+                                selectedAddonIDs
+                                    .remove(group.addon.id)
+                            } else {
+                                selectedAddonIDs
+                                    .insert(group.addon.id)
+                            }
+                            refreshDisplayedCache()
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 4)
+            }
+            .focusSection()
+        }
+        .padding(24)
+        .frostedGlass(cornerRadius: 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     /// Sort / quality / HDR as press-to-apply chip rows.
     /// The old tvOS Pickers changed value on left/right arrow
     /// navigation (4K -> Dolby -> 1080 wrap bug, item 23): here
@@ -4445,16 +4525,20 @@ struct DetailView: View {
         guard stream.isDebridResolvable,
               let infoHash = stream.infoHash else { return nil }
         let provider = store.settings.debridProvider
+        // Both saved keys are active together; the selector
+        // is only the try order (preferred, then fallback).
+        let providers = DebridService.activeProviders(
+            preferred: provider)
         guard provider != .none else {
             debridStatus = store.tr(
                 "هذا رابط تورنت (infoHash) ويحتاج خدمة Debrid عشان يتحوّل لرابط مباشر. اختر Real-Debrid أو TorBox والصق مفتاحك من الإعدادات ← الحسابات ← Debrid.",
                 "This is a torrent (infoHash) stream and needs a Debrid service to become a direct link. Pick Real-Debrid or TorBox and paste your key in Settings → Accounts → Debrid.")
             return nil
         }
-        guard DebridService.hasKey(for: provider) else {
+        guard !providers.isEmpty else {
             debridStatus = store.tr(
-                "ما في مفتاح API محفوظ لخدمة \(provider.label). الصقه من الإعدادات ← الحسابات ← Debrid.",
-                "No API key saved for \(provider.label). Paste it in Settings → Accounts → Debrid.")
+                "ما في مفتاح API محفوظ لأي خدمة Debrid. الصقه من الإعدادات ← الحسابات ← Debrid.",
+                "No API key saved for any Debrid service. Paste one in Settings → Accounts → Debrid.")
             return nil
         }
         guard !debridResolving else { return nil }
@@ -4462,15 +4546,20 @@ struct DetailView: View {
         // episode/profile context. Confirming one file can
         // never authorise adding a different one.
         let confirmKey = [
-            "\(provider)", infoHash.lowercased(),
+            providers.map(\.rawValue).joined(separator: "+"),
+            infoHash.lowercased(),
             stream.fileIdx.map(String.init) ?? "-",
             contextID ?? activeVideoID,
             store.activeProfileID,
         ].joined(separator: "|")
         debridResolving = true
         debridStatus = store.tr(
-            "جارٍ تحويل رابط التورنت عبر \(provider.label)… ممكن ياخذ ثواني إذا كان مخزّنًا عندهم.",
-            "Converting the torrent stream via \(provider.label)… a few seconds if it is cached with them.")
+            providers.count > 1
+                ? "جارٍ تحويل رابط التورنت عبر \(providers[0].label) ثم \(providers[1].label) إذا احتاج… ممكن ياخذ ثواني إذا كان مخزّنًا عندهم."
+                : "جارٍ تحويل رابط التورنت عبر \(providers[0].label)… ممكن ياخذ ثواني إذا كان مخزّنًا عندهم.",
+            providers.count > 1
+                ? "Converting the torrent stream via \(providers[0].label), then \(providers[1].label) if needed… a few seconds if it is cached with them."
+                : "Converting the torrent stream via \(providers[0].label)… a few seconds if it is cached with them.")
         defer { debridResolving = false }
         do {
             let url = try await DebridService.resolve(

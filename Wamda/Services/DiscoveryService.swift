@@ -2774,21 +2774,21 @@ enum TrailerService {
             streams += groups.flatMap(\.streams).filter {
                 mentionsTrailer($0)
             }
-            if let direct = streams
-                .filter {
-                    DiscoveryService.isDirectTrailer($0)
-                        && DiscoveryService
-                            .trailerLabelRank($0) <= 2
-                }
-                .min(by: {
-                    let rank0 = DiscoveryService
-                        .trailerLabelRank($0)
-                    let rank1 = DiscoveryService
-                        .trailerLabelRank($1)
-                    if rank0 != rank1 { return rank0 < rank1 }
-                    return StreamParser.parse($0).qualityRank
-                        > StreamParser.parse($1).qualityRank
-                }) {
+            let directCandidates = streams.filter { stream in
+                DiscoveryService.isDirectTrailer(stream)
+                    && DiscoveryService
+                        .trailerLabelRank(stream) <= 2
+            }
+            let direct = directCandidates.min(by: { lhs, rhs in
+                let rank0 = DiscoveryService
+                    .trailerLabelRank(lhs)
+                let rank1 = DiscoveryService
+                    .trailerLabelRank(rhs)
+                if rank0 != rank1 { return rank0 < rank1 }
+                return StreamParser.parse(lhs).qualityRank
+                    > StreamParser.parse(rhs).qualityRank
+            })
+            if let direct {
                 result.direct = direct
                 break
             }
