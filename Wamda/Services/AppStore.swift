@@ -1073,6 +1073,10 @@ final class AppStore: ObservableObject {
                     profile.progress.removeValue(forKey: alias)
                     profile.progressUpdatedAt.removeValue(
                         forKey: alias)
+                    profile.progressSeconds.removeValue(
+                        forKey: alias)
+                    profile.progressDurations.removeValue(
+                        forKey: alias)
                 }
             } else {
                 profile.watchedVideoIDs.removeAll {
@@ -1195,6 +1199,8 @@ final class AppStore: ObservableObject {
         var profileID: String
         var videoID: String
         var fraction: Double
+        var seconds: Double
+        var duration: Double
         var metaID: String?
         var type: String
         var name: String?
@@ -1204,11 +1210,36 @@ final class AppStore: ObservableObject {
     private var pendingProgress: PendingProgress?
     private var pendingProgressTask: Task<Void, Never>?
 
+    /// Build 44 (item 3): `seconds`/`duration` are the
+    /// absolute position and length of the file actually
+    /// played, stored alongside the fraction so resume
+    /// no longer depends on the meta runtime matching
+    /// the file. Default 0 = unknown (legacy callers,
+    /// Trakt-shaped writes): resume then falls back to
+    /// fraction x runtime, and any stale stored seconds
+    /// for the title are dropped rather than paired
+    /// with the new fraction.
     func setProgress(videoID: String, fraction: Double,
+                     seconds: Double = 0,
+                     duration: Double = 0,
                      metaID: String? = nil, type: String = "movie",
                      name: String? = nil, poster: String? = nil) {
         guard !isGuestMode, fraction.isFinite else { return }
         let clamped = min(max(fraction, 0), 1)
+        let cleanDuration = duration.isFinite
+            && duration > 0
+            ? min(duration, 86_400) : 0
+        var cleanSeconds = seconds.isFinite && seconds > 0
+            ? min(seconds, 86_400) : 0
+        if cleanSeconds == 0, cleanDuration > 0,
+           clamped > 0, clamped < 0.95 {
+            // Duration known, position not passed: the
+            // fraction of THIS file is still exact.
+            cleanSeconds = clamped * cleanDuration
+        }
+        if cleanDuration > 0 {
+            cleanSeconds = min(cleanSeconds, cleanDuration)
+        }
         let now = Date().timeIntervalSince1970
         // Ordinary tick while playing: coalesce. Finished/
         // reset and writes outside playback (exit flush,
@@ -1223,6 +1254,8 @@ final class AppStore: ObservableObject {
             pendingProgress = PendingProgress(
                 profileID: activeProfileID,
                 videoID: videoID, fraction: clamped,
+                seconds: cleanSeconds,
+                duration: cleanDuration,
                 metaID: metaID, type: type, name: name,
                 poster: poster, at: now)
             if firstTick {
@@ -1254,7 +1287,9 @@ final class AppStore: ObservableObject {
         }
         applyProgress(
             profileID: activeProfileID, videoID: videoID,
-            fraction: clamped, metaID: metaID, type: type,
+            fraction: clamped, seconds: cleanSeconds,
+            duration: cleanDuration,
+            metaID: metaID, type: type,
             name: name, poster: poster, at: now)
     }
 
@@ -1269,6 +1304,8 @@ final class AppStore: ObservableObject {
             profileID: pending.profileID,
             videoID: pending.videoID,
             fraction: pending.fraction,
+            seconds: pending.seconds,
+            duration: pending.duration,
             metaID: pending.metaID, type: pending.type,
             name: pending.name, poster: pending.poster,
             at: pending.at)
@@ -1276,7 +1313,9 @@ final class AppStore: ObservableObject {
 
     private func applyProgress(
         profileID: String, videoID: String,
-        fraction clamped: Double, metaID: String?,
+        fraction clamped: Double,
+        seconds: Double = 0, duration: Double = 0,
+        metaID: String?,
         type: String, name: String?, poster: String?,
         at now: Double) {
         let identity = TraktIdentity.parse(
@@ -1303,6 +1342,10 @@ final class AppStore: ObservableObject {
                     profile.progress.removeValue(forKey: alias)
                     profile.progressUpdatedAt.removeValue(
                         forKey: alias)
+                    profile.progressSeconds.removeValue(
+                        forKey: alias)
+                    profile.progressDurations.removeValue(
+                        forKey: alias)
                 }
                 profile.continueItems.removeAll {
                     aliases.contains($0.videoID)
@@ -1312,9 +1355,29 @@ final class AppStore: ObservableObject {
             for alias in aliases where alias != videoID {
                 profile.progress.removeValue(forKey: alias)
                 profile.progressUpdatedAt.removeValue(forKey: alias)
+                profile.progressSeconds.removeValue(
+                    forKey: alias)
+                profile.progressDurations.removeValue(
+                    forKey: alias)
             }
             profile.progress[videoID] = clamped
             profile.progressUpdatedAt[videoID] = now
+            // Seconds/duration land with the fraction or
+            // not at all: a seconds-less write must not
+            // leave an older position paired with this
+            // newer fraction.
+            if seconds > 0 {
+                profile.progressSeconds[videoID] = seconds
+            } else {
+                profile.progressSeconds.removeValue(
+                    forKey: videoID)
+            }
+            if duration > 0 {
+                profile.progressDurations[videoID] = duration
+            } else {
+                profile.progressDurations.removeValue(
+                    forKey: videoID)
+            }
             let existing = profile.continueItems.first {
                 aliases.contains($0.videoID)
             }
@@ -1339,6 +1402,81 @@ final class AppStore: ObservableObject {
             }
         }
         publishTopShelf()
+    }
+
+    // MARK: Stored progress / resume (build 44, item 3)
+
+    /// One title's stored position across its identity
+    /// aliases. `seconds`/`duration` are 0 when unknown
+    /// (legacy saves, Trakt-sourced entries).
+    struct StoredProgress {
+        var fraction: Double
+        var seconds: Double
+        var duration: Double
+        var updatedAt: Double
+    }
+
+    /// Most-recent write wins across aliases — NOT the
+    /// largest fraction: rewinding and stopping at 20%
+    /// after an older 90% under another alias spelling
+    /// must resume at 20%. Unstamped legacy entries
+    /// (updatedAt 0) keep the old furthest-wins
+    /// behaviour among themselves, and any stamped
+    /// entry outranks them.
+    func storedProgress(keys: [String]) -> StoredProgress? {
+        let profile = activeProfile
+        var best: StoredProgress?
+        for key in keys {
+            guard let fraction = profile.progress[key],
+                  fraction.isFinite else { continue }
+            let entry = StoredProgress(
+                fraction: min(max(fraction, 0), 1),
+                seconds: profile.progressSeconds[key] ?? 0,
+                duration: profile.progressDurations[key] ?? 0,
+                updatedAt: profile.progressUpdatedAt[key] ?? 0)
+            guard let current = best else {
+                best = entry
+                continue
+            }
+            if entry.updatedAt > current.updatedAt
+                || (entry.updatedAt == current.updatedAt
+                    && entry.fraction > current.fraction) {
+                best = entry
+            }
+        }
+        return best
+    }
+
+    /// Resume position in seconds for a title: stored
+    /// absolute seconds first (clamped to the stored
+    /// file duration when known, and never into the
+    /// finished zone), fraction x duration next, and
+    /// fraction x meta runtime only as the legacy/Trakt
+    /// fallback. 0 = start from the beginning (no
+    /// progress, or finished >= 95%).
+    func resumeSeconds(keys: [String],
+                       metaRuntimeMinutes: Int?) -> Double {
+        guard let stored = storedProgress(keys: keys),
+              stored.fraction > 0,
+              stored.fraction < 0.95 else { return 0 }
+        let duration = stored.duration.isFinite
+            && stored.duration > 0
+            ? min(stored.duration, 86_400) : 0
+        if stored.seconds.isFinite, stored.seconds > 0 {
+            var resume = min(stored.seconds, 86_400)
+            if duration > 0 {
+                resume = min(resume, duration * 0.95)
+            }
+            return resume
+        }
+        if duration > 0 {
+            return stored.fraction * duration
+        }
+        if let metaRuntimeMinutes, metaRuntimeMinutes > 0 {
+            return stored.fraction
+                * Double(metaRuntimeMinutes) * 60
+        }
+        return 0
     }
 
     // MARK: Watchlist (أبغى أشوفه, Trakt-synced)
@@ -1872,7 +2010,25 @@ final class AppStore: ObservableObject {
                 let localAt = aliases.compactMap {
                     profile.progressUpdatedAt[$0]
                 }.max() ?? 0
-                guard parsed.pausedAt >= localAt,
+                // Build 44 (item 3): STRICTLY newer wins.
+                // `>=` let a late pull stamped in the same
+                // second as a local write overwrite it,
+                // and a coalesced playback tick still
+                // sitting in pendingProgress (not yet in
+                // the profile, so invisible to localAt)
+                // lost to any pull that landed inside its
+                // 30 s window. Either way the newer local
+                // position — seconds included — stands.
+                let pendingAt: Double
+                if let pending = pendingProgress,
+                   pending.profileID == targetProfileID,
+                   aliases.contains(pending.videoID) {
+                    pendingAt = pending.at
+                } else {
+                    pendingAt = 0
+                }
+                guard parsed.pausedAt > localAt,
+                      parsed.pausedAt > pendingAt,
                       parsed.fraction > 0,
                       parsed.fraction < 0.95 else { continue }
                 for alias in aliases where alias != videoID {
@@ -1883,6 +2039,17 @@ final class AppStore: ObservableObject {
                 }
                 profile.progress[videoID] = parsed.fraction
                 profile.progressUpdatedAt[videoID] = parsed.pausedAt
+                // Trakt carries a percent only: drop any
+                // local seconds/duration so resume uses
+                // fraction x runtime for THIS entry
+                // instead of a stale absolute position
+                // from an older local session.
+                for alias in aliases {
+                    profile.progressSeconds.removeValue(
+                        forKey: alias)
+                    profile.progressDurations.removeValue(
+                        forKey: alias)
+                }
                 let poster = aliases.compactMap {
                     continueByVideoID[$0]?.poster
                 }.first
@@ -1928,6 +2095,10 @@ final class AppStore: ObservableObject {
                     for alias in aliases {
                         profile.progress.removeValue(forKey: alias)
                         profile.progressUpdatedAt.removeValue(
+                            forKey: alias)
+                        profile.progressSeconds.removeValue(
+                            forKey: alias)
+                        profile.progressDurations.removeValue(
                             forKey: alias)
                         continueByVideoID.removeValue(forKey: alias)
                     }
@@ -2366,6 +2537,23 @@ final class AppStore: ObservableObject {
             uniqueKeysWithValues: capped.map { ($0.0, $0.1) })
         profile.progressUpdatedAt = Dictionary(
             uniqueKeysWithValues: capped.map { ($0.0, $0.2) })
+        // Seconds/durations follow the same cap and
+        // plausibility rules; orphans (no surviving
+        // fraction) and absurd values are dropped so
+        // they can never pair with a future entry.
+        let keptIDs = Set(capped.map { $0.0 })
+        profile.progressSeconds = profile.progressSeconds
+            .filter {
+                keptIDs.contains($0.key)
+                    && $0.value.isFinite
+                    && $0.value > 0 && $0.value <= 86_400
+            }
+        profile.progressDurations = profile
+            .progressDurations.filter {
+                keptIDs.contains($0.key)
+                    && $0.value.isFinite
+                    && $0.value > 0 && $0.value <= 86_400
+            }
     }
 
     /// Full per-profile prune/dedupe, applied on load and to
@@ -3776,7 +3964,8 @@ final class AppStore: ObservableObject {
                 with: data) as? [Any] else { return data }
         let numberDicts: Set<String> = [
             "progress", "progressUpdatedAt", "personalRatings",
-            "subtitleOffsetsMs", "audioOffsetsMs"
+            "subtitleOffsetsMs", "audioOffsetsMs",
+            "progressSeconds", "progressDurations"
         ]
         let objectDicts: Set<String> = [
             "serverMemory", "skipMarks"

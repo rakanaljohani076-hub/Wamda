@@ -494,6 +494,21 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             scheduleStep(after: elapsed > 1.6 ? 0.11 : 0.17)
         }
 
+        /// Diagnostic exit code (build 44): records the
+        /// last moveFocus exit reason for the «تشخيص على
+        /// الشاشة» overlay, only while that toggle is on
+        /// and only when the code changes (no behaviour
+        /// change; the guards below are untouched).
+        private static var lastDiagScrollCode = ""
+        private static func noteDiagScroll(_ code: String) {
+            let defaults = UserDefaults.standard
+            guard defaults.bool(
+                forKey: "wamdaDiagnosticsOverlay"),
+                  code != lastDiagScrollCode else { return }
+            lastDiagScrollCode = code
+            defaults.set(code, forKey: "wamdaDiagScroll")
+        }
+
         /// One geometric focus step in the held direction.
         /// Returns false when there is nowhere safe to go.
         private static func moveFocus(
@@ -509,6 +524,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                     .focusSystem(for: window),
                   let focused = focusSystem.focusedItem
                     as? UIView else {
+                noteDiagScroll("S1 nofocus")
                 return false
             }
             let focusedFrame = focused.convert(
@@ -520,6 +536,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                     < window.bounds.width * 0.95
                     || focusedFrame.height
                     < window.bounds.height * 0.95 else {
+                noteDiagScroll("S2 fullscreen")
                 return false
             }
             // Banner left/right switches titles; holding
@@ -527,6 +544,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             if direction == .leftArrow
                 || direction == .rightArrow,
                focusedFrame.width > window.bounds.width * 0.7 {
+                noteDiagScroll("S3 bannerH")
                 return false
             }
             // Never repeat inside the player or a text
@@ -536,6 +554,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 if view is UITextField || view is UITextView
                     || String(describing: type(of: view))
                         .contains("Player") {
+                    noteDiagScroll("S4 playerOrText")
                     return false
                 }
                 ancestor = view.superview
@@ -544,6 +563,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 .presentedViewController,
                String(describing: type(of: presented))
                 .contains("Player") {
+                noteDiagScroll("S5 presentedPlayer")
                 return false
             }
             // Tonight confinement: the step's whole world is
@@ -561,9 +581,13 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             if let presented = window.rootViewController?
                     .presentedViewController?.view {
                 guard focused.isDescendant(of: presented)
-                else { return false }
+                else {
+                    noteDiagScroll("S6 focusOutsideModal")
+                    return false
+                }
                 searchRoot = presented
             } else if confinedToPresented {
+                noteDiagScroll("S7 confinedNoModal")
                 return false
             } else {
                 searchRoot = window
@@ -637,6 +661,7 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                         focusedFrame.minX, focusedFrame.maxX,
                         frame.minX, frame.maxX)
                 default:
+                    noteDiagScroll("S8 baddir")
                     return false
                 }
                 guard primary > 4 else { continue }
@@ -649,11 +674,17 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                     best = candidate
                 }
             }
-            guard let best else { return false }
+            guard let best else {
+                noteDiagScroll("S9 nocandidate")
+                return false
+            }
             focusSystem.requestFocusUpdate(to: best)
             focusSystem.updateFocusIfNeeded()
-            return (focusSystem.focusedItem as? UIView)
+            let moved = (focusSystem.focusedItem as? UIView)
                 !== focused
+            noteDiagScroll(moved ? "S0 moved"
+                                 : "S10 focusRejected")
+            return moved
         }
 
         /// Gap between two ranges on the cross axis
@@ -829,6 +860,17 @@ struct RootView: View {
     @State private var homeChromeFaded = false
     @State private var crashReport: String?
     @State private var crashChecked = false
+    /// «تشخيص على الشاشة» (build 44, Settings toggle,
+    /// off by default): small overlay with the last
+    /// continuous-scroll exit code and last trailer
+    /// attempt code, for Rakan to photograph. The player
+    /// reads the same toggle key for its own codes.
+    @AppStorage("wamdaDiagnosticsOverlay")
+    private var diagnosticsOverlay = false
+    @AppStorage("wamdaDiagScroll")
+    private var diagScrollCode = ""
+    @AppStorage("wamdaDiagTrailer")
+    private var diagTrailerCode = ""
     /// Title/detail page on screen: the clock hides there and
     /// ONLY there. A COUNT, not a Bool: similar titles stack
     /// a second DetailView over the first, and appear/
@@ -1072,6 +1114,22 @@ struct RootView: View {
                 crashChecked = true
                 crashReport = CrashBreadcrumb.beginLaunch()
             }
+            // Trailer gate unification (build 44): a legacy
+            // save can hold mode=مقاطع قصيرة (shown ON) with
+            // delay=إيقاف, which silently killed every
+            // preview. The mode is the on/off switch now
+            // (default short clips ON; إيقاف respected), the
+            // delay only the dwell — restore the default
+            // dwell so shown state and behaviour agree.
+            // Idempotent; the delay popup no longer offers
+            // إيقاف, so this state cannot be recreated.
+            if store.settings.focusPreviewMode != .off,
+               store.settings.trailerPreviewDelay == .off {
+                store.settings.trailerPreviewDelay
+                    = .threeSeconds
+                store.settings.trailerAutoplayOnFocus = true
+                store.settings.posterFocusPreviewEnabled = true
+            }
         }
         .onChange(of: section) { oldSection, newSection in
             // Any section change cancels a pending exit:
@@ -1153,6 +1211,32 @@ struct RootView: View {
                     .animation(.easeInOut(duration: 0.35),
                                value: chromeOpacity)
                     .allowsHitTesting(false)
+            }
+        }
+        // «تشخيص على الشاشة» overlay (build 44): last
+        // continuous-scroll exit code + last trailer
+        // attempt code, bottom-leading, tiny and
+        // non-interactive so it can never steal focus.
+        .overlay(alignment: .bottomLeading) {
+            if diagnosticsOverlay {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("scroll: "
+                        + (diagScrollCode.isEmpty
+                            ? "-" : diagScrollCode))
+                    Text("trailer: "
+                        + (diagTrailerCode.isEmpty
+                            ? "-" : diagTrailerCode))
+                }
+                .font(.system(size: 20, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.75))
+                .cornerRadius(8)
+                .padding(.leading, 40)
+                .padding(.bottom, 40)
+                .allowsHitTesting(false)
+                .environment(\.layoutDirection, .leftToRight)
             }
         }
         // Double-press-to-exit hint: small glassy capsule,

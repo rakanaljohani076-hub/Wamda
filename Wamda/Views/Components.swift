@@ -720,6 +720,86 @@ private enum ArtworkURLMemo {
     }
 }
 
+/// Clearlogo title artwork on the SHARED logo cache
+/// (build 44, item 2): LogoArtwork's one resolved URL
+/// (TMDB w780 / Metahub medium) + one decode size, the
+/// same key the detail warm and the player use, so a
+/// logo warmed on any surface renders everywhere with
+/// no second download. The body seeds synchronously
+/// from the memory cache — a warm logo shows on the
+/// first frame instead of flashing the fallback title
+/// text while an async load notices the hit (the old
+/// Home AsyncImage had its own unshared cache, and
+/// every surface started from nil). Fallback shows
+/// while loading, and permanently when there is no
+/// logo URL or the load fails.
+struct SharedClearLogoView<Fallback: View>: View {
+    let logoURLString: String?
+    let title: String
+    var maxWidth: CGFloat = 820
+    var maxHeight: CGFloat = 190
+    var alignment: Alignment = .leading
+    var shadowRadius: CGFloat = 14
+    var shadowY: CGFloat = 4
+    @ViewBuilder var fallback: () -> Fallback
+
+    @State private var image: UIImage?
+    @State private var loadedURL: String?
+    @State private var failedURL: String?
+
+    var body: some View {
+        let resolved = LogoArtwork.resolvedURL(logoURLString)
+        // Sync seed first, async result second: both are
+        // fenced to the CURRENT url, so a recycled view
+        // never shows the previous title's logo.
+        let shown = resolved.flatMap { url -> UIImage? in
+            if loadedURL == url, let image { return image }
+            return LogoArtwork.cachedImage(
+                logoURLString: url)
+        }
+        Group {
+            if let shown {
+                Image(uiImage: shown)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: maxWidth,
+                           maxHeight: maxHeight,
+                           alignment: alignment)
+                    .shadow(color: .black.opacity(0.55),
+                            radius: shadowRadius,
+                            y: shadowY)
+                    .accessibilityLabel(title)
+            } else {
+                fallback()
+            }
+        }
+        .task(id: resolved) {
+            guard let resolved, failedURL != resolved
+            else { return }
+            if LogoArtwork.cachedImage(
+                logoURLString: resolved) != nil {
+                return
+            }
+            let loaded = await LogoArtwork.image(
+                logoURLString: resolved,
+                priority: .visible)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                image = loaded
+                loadedURL = resolved
+            } else {
+                // Keep the fallback; do not retry this
+                // URL on every render (the cache
+                // negative-caches it anyway). A later
+                // player load bypasses that negative
+                // cache at .playerLogo priority.
+                failedURL = resolved
+                if loadedURL == resolved { image = nil }
+            }
+        }
+    }
+}
+
 struct PosterImage: View {
     @EnvironmentObject private var store: AppStore
     let urlString: String?

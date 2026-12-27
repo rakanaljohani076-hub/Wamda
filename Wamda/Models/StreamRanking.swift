@@ -161,6 +161,72 @@ struct StreamInfo: Hashable {
         languageTier(originalLanguage: nil)
     }
 
+    /// Build 44 source category — the FIRST ordering key,
+    /// ahead of quality (Rakan never watches dubbed, so a
+    /// dubbed source is last absolutely, whatever its
+    /// quality; this overrides quality-always for the
+    /// dubbed category only). Nothing is hidden: every
+    /// source stays in the list, only the order changes.
+    ///   0 = original-language dialogue with Arabic
+    ///       subtitles (stated original match, explicit
+    ///       original/subbed, or MULTI/dual carrying the
+    ///       original track; an Arabic-original work needs
+    ///       no Arabic-subtitle bonus to sit here);
+    ///   1 = add-on sources: non-dubbed, no embedded
+    ///       subtitles stated (subtitles come from the
+    ///       subtitle add-ons during playback);
+    ///   2 = embedded-subtitle sources, non-dubbed, that
+    ///       did not qualify for category 0;
+    ///   3 = dubbed, last regardless of quality. Explicit
+    ///       dubbing counts, and so does stated dialogue
+    ///       in another language WITHOUT a dubbing word —
+    ///       but only when confirmed against the work's
+    ///       real original_language: with the original
+    ///       unknown, a stated language is never punished
+    ///       as a dub. MULTI/dual/explicit-original with
+    ///       the original track is never dubbed-last, even
+    ///       beside a dubbing word.
+    /// Within a category: quality, then languageTier.
+    func sourceCategory(originalLanguage: String?) -> Int {
+        let original = StreamLanguage.normalize(originalLanguage)
+        let stated = audioLanguageCodes.compactMap {
+            StreamLanguage.normalize($0)
+        }
+        let hasOriginalTrack = hasOriginalLanguageHint
+            || isMultiAudio || isDualAudio
+        let statedOriginal = original != nil
+            && stated.contains(original!)
+        // Dubbed last, absolutely (see above). An explicit
+        // dubbing statement counts even when the dubbed
+        // language happens to match the original.
+        if isDubbed, !hasOriginalTrack { return 3 }
+        if !hasOriginalTrack, !statedOriginal,
+           original != nil, !stated.isEmpty {
+            // Stated dialogue confirmed not to be the
+            // original language: a dub in effect.
+            return 3
+        }
+        // Category 0: original dialogue + Arabic subtitles.
+        if statedOriginal || hasOriginalTrack {
+            if original == "ar" { return 0 }
+            if hasArabicSubtitles { return 0 }
+        }
+        if original == "ar", stated.isEmpty,
+           hasArabicSubtitles, !isDubbed {
+            // Bare stated «Arabic» on an Arabic work is
+            // stated Arabic dialogue (see languageTier).
+            return 0
+        }
+        // Embedded subtitles stated (a language list, a
+        // bare subs/hardsub hint, or multi-subs) put a
+        // non-dubbed source in category 2; no embedded
+        // statement is the add-on-subtitle category 1.
+        let embeddedStated = hasSubtitleHint
+            || !subtitleLanguageCodes.isEmpty
+            || isMultiSubtitles
+        return embeddedStated ? 2 : 1
+    }
+
     var isCachedHint: Bool = false
     /// ⌛/⏳ stated by the add-on (not cached yet) — the card's
     /// server line shows ⌛ instead of ⚡.
@@ -1160,16 +1226,20 @@ enum StreamRanker {
     ///
     /// Rakan's ranking rule is lexicographic, encoded as
     /// bands so no preference bonus can cross them:
-    /// quality tier first (a 1080p original+Arabic-subs
-    /// source never outranks a 4K one), then the language
-    /// tier inside that quality (original+Arabic subs >
-    /// original > unstated+Arabic subs > unstated >
-    /// stated-other > dubbed), then every preference
-    /// below (remux/HDR/audio/size/…) as the tiebreaker
-    /// inside one quality+language tier. Band widths:
-    /// language step 2000 > the clamped preference spread
-    /// (±900), quality step 20000 > the whole language
-    /// range (0…5) plus that spread.
+    /// source category first (build 44 — original+Arabic
+    /// subs, then add-on sources, then embedded-subtitle
+    /// sources, dubbed last absolutely regardless of
+    /// quality; see StreamInfo.sourceCategory), then
+    /// quality inside the category, then the language
+    /// tier inside that quality, then every preference
+    /// below (remux/HDR/audio/size/…) as the tiebreaker.
+    /// Band widths: language step 2000 > the clamped
+    /// preference spread (±900), quality step 20000 > the
+    /// whole language range (0…5) plus that spread,
+    /// category step 100000 > the whole quality range
+    /// (0…4) plus language plus that spread. Auto-select
+    /// (best/bestIgnoringFilters) reads this same score,
+    /// so it follows the same order; nothing is hidden.
     static func score(info: StreamInfo, stream: AddonStream,
                       settings: CustomizationSettings,
                       originalLanguage: String? = nil)
@@ -1280,14 +1350,16 @@ enum StreamRanker {
             score += 2
         }
         // Lexicographic bands (see the doc comment above):
-        // quality ALWAYS first, then language tier, then
-        // preferences. The clamp only binds on an absurd
-        // over-cap size penalty; ordinary preference
-        // scores sit far inside ±900, so their order is
-        // unchanged. Language tier range is 0…5, so the
-        // quality step (20000) still clears it whole.
+        // category first (dubbed last absolutely), then
+        // quality, then language tier, then preferences.
+        // The clamp only binds on an absurd over-cap size
+        // penalty; ordinary preference scores sit far
+        // inside ±900, so their order is unchanged.
         let preference = min(max(score, -900), 900)
-        return Double(info.qualityRank) * 20_000
+        return -Double(info.sourceCategory(
+                    originalLanguage: originalLanguage))
+                * 100_000
+            + Double(info.qualityRank) * 20_000
             + Double(info.languageTier(
                 originalLanguage: originalLanguage)) * 2_000
             + preference
@@ -1334,25 +1406,24 @@ enum StreamRanker {
 
     /// Applies the chosen sort order to the sources list.
     ///
-    /// Rakan's rule (build 42, original-language exact in
-    /// build 43): quality ALWAYS first, then inside one
-    /// quality the language tier (original dialogue +
-    /// Arabic subtitles first … stated-other below
-    /// unstated, dubbed last — see
-    /// StreamInfo.languageTier(originalLanguage:)). So of
-    /// five 4K sources the original+Arabic-subs one is
-    /// first, and no lower-quality source, release/binge
-    /// continuity or server memory outranks a higher
-    /// quality one. Nothing is hidden; every source
-    /// stays, ties keep add-on order (Swift's sort is
-    /// stable). This is the default list order: the
-    /// persisted default sort is `.addonOrder`, so that
-    /// case applies the rule instead of returning raw
-    /// add-on order. `.smart` reaches the same order
-    /// through the banded score, with preferences
-    /// breaking ties inside a tier. An explicitly chosen
-    /// `.size` order is EXEMPT (the user's choice wins):
-    /// size first, quality/language only break size ties.
+    /// Rakan's rule (build 44): source category first
+    /// (original+Arabic subs > add-on sources >
+    /// embedded-subtitle sources > dubbed last absolutely
+    /// regardless of quality — see
+    /// StreamInfo.sourceCategory(originalLanguage:)),
+    /// then quality inside the category, then the
+    /// language tier. No release/binge continuity or
+    /// server memory outranks that order. Nothing is
+    /// hidden; every source stays, ties keep add-on
+    /// order (Swift's sort is stable). This is the
+    /// default list order: the persisted default sort is
+    /// `.addonOrder`, so that case applies the rule
+    /// instead of returning raw add-on order. `.smart`
+    /// reaches the same order through the banded score,
+    /// with preferences breaking ties inside a tier. An
+    /// explicitly chosen `.size` order is EXEMPT (the
+    /// user's choice wins): size first, quality/language
+    /// only break size ties.
     static func sorted(_ ranked: [RankedStream],
                        order: StreamSortOrder,
                        originalLanguage: String? = nil)
@@ -1362,10 +1433,14 @@ enum StreamRanker {
             return ranked.sorted { $0.score > $1.score }
         case .quality, .addonOrder:
             return ranked.sorted {
-                ($0.info.qualityRank,
+                (-$0.info.sourceCategory(
+                    originalLanguage: originalLanguage),
+                 $0.info.qualityRank,
                  $0.info.languageTier(
                     originalLanguage: originalLanguage))
-                    > ($1.info.qualityRank,
+                    > (-$1.info.sourceCategory(
+                        originalLanguage: originalLanguage),
+                       $1.info.qualityRank,
                        $1.info.languageTier(
                         originalLanguage: originalLanguage))
             }

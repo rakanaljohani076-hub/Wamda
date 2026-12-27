@@ -61,6 +61,12 @@ struct SettingsView: View {
             initialValue: Self.rememberedRows)
     }
 
+    /// «تشخيص على الشاشة» (build 44): on-screen diagnostic
+    /// codes overlay. UserDefaults bool, off by default;
+    /// RootView (scroll/trailer codes) and the player read
+    /// the same key.
+    @AppStorage("wamdaDiagnosticsOverlay")
+    private var diagnosticsOverlay = false
     @State private var newProfileName = ""
     @State private var manifestURLInput = ""
     @State private var customAccentHex = ""
@@ -1094,9 +1100,17 @@ struct SettingsView: View {
         )
     }
 
-    /// Trailer preview delay (off / 1 / 3 / 5 s, default 3).
-    /// Keeps the two legacy bools in sync so older builds reading
-    /// the same save still honor an "off" choice.
+    /// Trailer preview delay (1 / 3 / 5 s, default 3).
+    /// Build 44 gate unification: `focusPreviewMode` is
+    /// the one on/off switch (مقاطع قصيرة default ON,
+    /// إيقاف respected); the delay is only the dwell.
+    /// The old delay=إيقاف beside mode=مقاطع قصيرة silently
+    /// killed the feature while Settings showed it on, so
+    /// the delay popup no longer offers إيقاف, and setting
+    /// .off here (legacy/imported saves) also turns the
+    /// mode off — shown state and behaviour always agree.
+    /// Keeps the two legacy bools in sync so older builds
+    /// reading the same save still honor an "off" choice.
     @MainActor
     private var trailerPreviewDelayBinding: Binding<TrailerPreviewDelay> {
         Binding(
@@ -1106,6 +1120,9 @@ struct SettingsView: View {
                     store.settings.trailerPreviewDelay = delay
                     store.settings.trailerAutoplayOnFocus = delay != .off
                     store.settings.posterFocusPreviewEnabled = delay != .off
+                    if delay == .off {
+                        store.settings.focusPreviewMode = .off
+                    }
                 }
             }
         )
@@ -2778,6 +2795,12 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showPlaybackStats))
                     .labelsHidden()
             }
+            row("تشخيص على الشاشة", "On-Screen Diagnostics",
+                description: ("يظهر رموز تشخيص صغيرة على الشاشة (التمرير والإعلانات والمشغّل). صوّر الرموز وأرسلها إذا طلبناها منك، وأوقفها بعدها.",
+                              "Shows small diagnostic codes on screen (scrolling, trailers, player). Photograph the codes and send them if we ask, then turn this off.")) {
+                Toggle("", isOn: $diagnosticsOverlay)
+                    .labelsHidden()
+            }
             popupRow("سرعة التشغيل الافتراضية",
                      "Default Playback Speed",
                      value: speedLabel(store.settings.defaultPlaybackSpeed),
@@ -4227,6 +4250,24 @@ extension SettingsView {
                             selected: store.settings
                                 .focusPreviewMode == mode) {
                             store.settings.focusPreviewMode = mode
+                            // Gate unification (build 44):
+                            // mode on + legacy delay off
+                            // must not silently kill the
+                            // preview — restore the default
+                            // dwell. Mode إيقاف is respected
+                            // as-is.
+                            if mode != .off,
+                               store.settings
+                                   .trailerPreviewDelay == .off {
+                                store.settings
+                                    .trailerPreviewDelay
+                                    = .threeSeconds
+                                store.settings
+                                    .trailerAutoplayOnFocus = true
+                                store.settings
+                                    .posterFocusPreviewEnabled
+                                    = true
+                            }
                         }
                     })
             })
@@ -4234,7 +4275,10 @@ extension SettingsView {
             return AnyView(Group {
                 choicePopup("تأخير بدء المعاينة",
                             "Preview Delay",
-                    TrailerPreviewDelay.allCases.map { delay in
+                    // No إيقاف here (build 44): the mode
+                    // row above is the on/off switch.
+                    TrailerPreviewDelay.allCases
+                        .filter { $0 != .off }.map { delay in
                         SettingsChoice(
                             title: store.tr(delay.labelArabic,
                                             delay.labelEnglish),

@@ -676,18 +676,24 @@ struct DetailView: View {
     }
 
     private func episodeProgress(_ video: MetaVideo) -> Double {
-        // Furthest position across identity aliases: returning
-        // the FIRST alias let a stale 20% under the add-on id
-        // shadow a 90% Trakt-canonical position (wrong resume
-        // and wrong default episode).
-        var best = 0.0
-        for key in episodeKeys(video) {
-            if let value = store.activeProfile.progress[key],
-               value.isFinite {
-                best = max(best, min(max(value, 0), 1))
-            }
-        }
-        return best
+        // Most-recent write across identity aliases
+        // (build 44, item 3): MAX let an older 90% under
+        // one alias shadow a newer rewind-and-stop at
+        // 20% under another (wrong resume, wrong default
+        // episode). Unstamped legacy entries still take
+        // the furthest among themselves (AppStore).
+        store.storedProgress(keys: episodeKeys(video))?
+            .fraction ?? 0
+    }
+
+    /// Absolute resume seconds for an episode: stored
+    /// file seconds first, fraction x meta runtime only
+    /// for legacy/Trakt entries (AppStore.resumeSeconds).
+    private func episodeResumeSeconds(
+        _ video: MetaVideo) -> Double {
+        store.resumeSeconds(
+            keys: episodeKeys(video),
+            metaRuntimeMinutes: parsedRuntimeMinutes)
     }
 
     /// Movie identity aliases: preview/detail ids, the IMDb
@@ -715,14 +721,14 @@ struct DetailView: View {
     }
 
     private func movieProgress() -> Double {
-        var best = 0.0
-        for key in movieKeys {
-            if let value = store.activeProfile.progress[key],
-               value.isFinite {
-                best = max(best, min(max(value, 0), 1))
-            }
-        }
-        return best
+        // Most-recent across aliases, as episodes above.
+        store.storedProgress(keys: movieKeys)?.fraction ?? 0
+    }
+
+    private func movieResumeSeconds() -> Double {
+        store.resumeSeconds(
+            keys: movieKeys,
+            metaRuntimeMinutes: parsedRuntimeMinutes)
     }
 
     // MARK: Watched eye + manual off (item 7)
@@ -1703,6 +1709,52 @@ struct DetailView: View {
         extractedWorkColorURL = url
     }
 
+    private var logoWarmTaskID: String {
+        "logo|\(preview.id)|\(preview.type)"
+            + "|\(meta.logo ?? "")"
+            + "|\(detail?.resolvedIMDbID ?? preview.resolvedIMDbID ?? "")"
+            + "|\(store.activeProfileID)"
+    }
+
+    /// Warm + register this title's clearlogo for the
+    /// player (build 44, item 2). Meta logo first; when
+    /// it is empty/missing, the TMDB fallback is fetched
+    /// and warmed from the detail page so the player
+    /// session finds it cached/registered instead of
+    /// starting the TMDB lookup after playback begins.
+    /// Fenced by task cancellation (title/logo/profile
+    /// change re-keys the task) and an explicit profile
+    /// re-check after the TMDB await, so a logo warmed
+    /// under one profile/title can never register into
+    /// another's player session.
+    @MainActor
+    private func warmPlayerLogo() async {
+        let profileID = store.activeProfileID
+        let metaID = preview.id
+        let type = preview.type
+        if let resolved = LogoArtwork.warm(
+            logoURLString: meta.logo, priority: .visible) {
+            ClearLogoRegistry.shared.register(
+                urlString: resolved, metaID: metaID,
+                type: type, profileID: profileID)
+            return
+        }
+        guard let tmdbURL = await LogoArtwork
+            .fetchTMDBLogoURL(
+                metaID: metaID, type: type,
+                imdbID: detail?.resolvedIMDbID
+                    ?? preview.resolvedIMDbID),
+              !Task.isCancelled,
+              profileID == store.activeProfileID
+        else { return }
+        if let resolved = LogoArtwork.warm(
+            logoURLString: tmdbURL, priority: .visible) {
+            ClearLogoRegistry.shared.register(
+                urlString: resolved, metaID: metaID,
+                type: type, profileID: profileID)
+        }
+    }
+
     private var countryTaskID: String {
         "country|\(preview.id)"
             + "|\(detail?.resolvedIMDbID ?? preview.resolvedIMDbID ?? "")"
@@ -1977,17 +2029,20 @@ struct DetailView: View {
             DetailClearLogoView(
                 logoURLString: meta.logo, title: meta.name,
                 fontDesign: store.settings.fontChoice.design)
-                // Build 43, item 7 (only DetailView change):
-                // warm the player logo cache at the exact
-                // player size + register the URL, so the
-                // series logo is ready in the player and a
-                // late-arriving logo still reaches it.
-                .task(id: meta.logo) {
-                    ClearLogoArtwork.warmCache(
-                        logoURLString: meta.logo,
-                        metaID: preview.id,
-                        type: preview.type,
-                        profileID: store.activeProfileID)
+                // Build 44, item 2: warm the SHARED logo
+                // cache (LogoArtwork w780/800px — Home,
+                // detail and player now share one key) +
+                // register the URL, so the logo is ready
+                // in the player and a late-arriving logo
+                // still reaches it. When meta.logo is
+                // empty the TMDB fallback is warmed from
+                // HERE instead of starting sequentially
+                // inside the player. Keyed on logo + IMDb
+                // id + profile so a detail answer or a
+                // profile switch re-warms under the right
+                // fence; playback never waits on any of it.
+                .task(id: logoWarmTaskID) {
+                    await warmPlayerLogo()
                 }
 
             if !metaLine.isEmpty || metaLineRating != nil {
@@ -4312,7 +4367,6 @@ struct DetailView: View {
         let genres = meta.genres ?? []
         let hasNext = nextVideo != nil
         let hasPrevious = previousVideo != nil
-        let runtimeMinutes = parsedRuntimeMinutes
         // Server memory is written only AFTER the stream
         // actually starts (below): remembering before Debrid
         // resolution / Infuse handoff poisoned the memory with
@@ -4405,14 +4459,18 @@ struct DetailView: View {
                     }
                     return
                 }
-                let fraction: Double? = episode.map {
-                    episodeProgress($0)
-                } ?? movieProgress()
-                let resume = (fraction ?? 0) > 0
-                    && (fraction ?? 0) < 0.95
-                    ? (fraction ?? 0)
-                        * Double(runtimeMinutes ?? 0) * 60
-                    : 0
+                // Build 44, item 3: resume by stored
+                // absolute seconds (clamped to the stored
+                // file duration); fraction x meta runtime
+                // is only the legacy/Trakt fallback inside
+                // AppStore.resumeSeconds. Read AFTER the
+                // Trakt pull above so a newer Trakt
+                // position still wins, and the pull itself
+                // can no longer overwrite a newer local
+                // write (AppStore.applyTraktPull).
+                let resume = episode.map {
+                    episodeResumeSeconds($0)
+                } ?? movieResumeSeconds()
                 closeSourcesPanelForPlayback()
                 playback = PlaybackRequest(
                     stream: ready,
@@ -4886,16 +4944,18 @@ struct DetailView: View {
 
         await store.trakt.pullSync(force: true)
 
-        // Furthest progress under any identity alias; a
-        // finished title (>=95%) restarts instead of resuming
-        // at the credits in Infuse.
-        let fraction = episode.map { episodeProgress($0) }
-            ?? movieProgress()
-        var positionSeconds: Int?
-        if fraction > 0, fraction < 0.95,
-           let runtimeMinutes = parsedRuntimeMinutes {
-            positionSeconds = Int(fraction * Double(runtimeMinutes) * 60)
-        }
+        // Most-recent progress under any identity alias;
+        // a finished title (>=95%) restarts instead of
+        // resuming at the credits in Infuse. Stored
+        // absolute seconds first (build 44, item 3),
+        // fraction x runtime only as legacy/Trakt
+        // fallback — and no longer gated on the meta
+        // runtime existing at all.
+        let resume = episode.map {
+            episodeResumeSeconds($0)
+        } ?? movieResumeSeconds()
+        let positionSeconds: Int? = resume > 0
+            ? Int(resume) : nil
 
         let filename = [stream.title, stream.name]
             .compactMap { $0 }
@@ -5512,81 +5572,24 @@ struct DetailClearLogoView: View {
     let title: String
     let fontDesign: Font.Design
 
-    @State private var image: UIImage?
-    @State private var loadedURL: String?
-    @State private var failedURL: String?
-
-    private var logoURL: String? {
-        guard let logoURLString,
-              let url = URL(string: logoURLString
-                  .trimmingCharacters(in: .whitespaces)),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else { return nil }
-        // Largest sensible variant (TMDB w1280 via
-        // ArtworkURL; metahub's /logo/<size>/ segment is not
-        // one ArtworkURL rewrites, so bump it here). Decode
-        // is capped below regardless.
-        var candidate = logoURLString
-        if url.host?.lowercased().contains("metahub.space")
-            == true {
-            candidate = candidate
-                .replacingOccurrences(of: "/logo/small/",
-                                      with: "/logo/large/")
-                .replacingOccurrences(of: "/logo/medium/",
-                                      with: "/logo/large/")
-        }
-        return ArtworkURL.upgraded(
-            candidate, quality: .high, kind: .backdrop)
-            ?? candidate
-    }
-
     var body: some View {
-        Group {
-            if let logoURL, let image, loadedURL == logoURL {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 820, maxHeight: 190,
-                           alignment: .leading)
-                    .shadow(color: .black.opacity(0.55),
-                            radius: 14, y: 4)
-                    .accessibilityLabel(title)
-            } else {
-                Text(title)
-                    .font(.system(size: 64, weight: .bold,
-                                  design: fontDesign))
-                    .foregroundColor(.white)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.65)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 1320, alignment: .leading)
-            }
-        }
-        .task(id: logoURL) {
-            guard let logoURL, failedURL != logoURL else {
-                return
-            }
-            if let cached = ArtworkImageCache.shared
-                .cachedImage(urlString: logoURL,
-                             maxPixelSize: 1600) {
-                image = cached
-                loadedURL = logoURL
-                return
-            }
-            let loaded = await ArtworkImageCache.shared
-                .image(urlString: logoURL, maxPixelSize: 1600)
-            guard !Task.isCancelled else { return }
-            if let loaded {
-                image = loaded
-                loadedURL = logoURL
-            } else {
-                // Keep the text title; do not retry this URL
-                // on every render (the cache negative-caches
-                // it for a few minutes anyway).
-                failedURL = logoURL
-                if loadedURL == logoURL { image = nil }
-            }
+        // Build 44, item 2: shared logo cache/key with
+        // Home + player (LogoArtwork w780/800px, sync
+        // cache seed — no text flash on a warm logo).
+        // Was a duplicated w1280/1600px resolution here.
+        SharedClearLogoView(
+            logoURLString: logoURLString, title: title,
+            maxWidth: 820, maxHeight: 190,
+            alignment: .leading,
+            shadowRadius: 14, shadowY: 4) {
+            Text(title)
+                .font(.system(size: 64, weight: .bold,
+                              design: fontDesign))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .minimumScaleFactor(0.65)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 1320, alignment: .leading)
         }
     }
 }

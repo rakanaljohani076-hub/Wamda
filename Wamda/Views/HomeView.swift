@@ -460,8 +460,12 @@ struct HomeView: View {
         // progress is keyed "metaID:season:episode" in
         // profile.progress, so a series in قائمتي whose
         // only progress is episode-keyed was missed by the
-        // old exact-key lookup; take the newest-looking
-        // (max) in-progress value under either key form.
+        // old exact-key lookup. Build 44, item 3: the
+        // MOST RECENT in-progress entry wins (percent
+        // display unchanged), not the largest fraction —
+        // an older 90% on E5 must not shadow the episode
+        // actually left mid-way yesterday. Unstamped
+        // legacy entries tie-break by furthest fraction.
         // >= 0.95 is finished and never shows (the old
         // library branch had no upper bound, so a finished
         // library title could pin the row forever).
@@ -469,20 +473,24 @@ struct HomeView: View {
             let key = item.type.lowercased()
                 + "|" + item.metaID
             guard !seen.contains(key) else { continue }
-            var value = profile.progress[item.metaID] ?? 0
-            var episodeSourceID: String?
-            if value <= 0 || value >= 0.95 {
-                let episodePrefix = item.metaID + ":"
-                let best = profile.progress
-                    .filter {
-                        $0.key.hasPrefix(episodePrefix)
-                            && $0.value > 0
-                            && $0.value < 0.95
-                    }
-                    .max { $0.value < $1.value }
-                value = best?.value ?? 0
-                episodeSourceID = best?.key
-            }
+            let episodePrefix = item.metaID + ":"
+            let best = profile.progress
+                .filter {
+                    ($0.key == item.metaID
+                        || $0.key.hasPrefix(episodePrefix))
+                        && $0.value > 0
+                        && $0.value < 0.95
+                }
+                .max { a, b in
+                    let atA = profile.progressUpdatedAt[
+                        a.key] ?? 0
+                    let atB = profile.progressUpdatedAt[
+                        b.key] ?? 0
+                    if atA != atB { return atA < atB }
+                    return a.value < b.value
+                }
+            let value = best?.value ?? 0
+            let episodeSourceID = best?.key
             guard value > 0, value < 0.95,
                   seen.insert(key).inserted else { continue }
             appendItem(id: item.metaID, type: item.type,
@@ -2893,40 +2901,29 @@ struct HomeView: View {
     /// carry it; it was simply never rendered), big title
     /// text otherwise and while/if the logo fails to load.
     /// Fixed-height slot either way, so the meta line below
-    /// never jumps when the logo lands. AsyncImage (not
-    /// PosterImage) because only its phase API can fall
-    /// back to the text title on a broken logo URL instead
-    /// of leaving a blank slot.
+    /// never jumps when the logo lands. SharedClearLogoView
+    /// falls back to the text title on a broken logo URL
+    /// instead of leaving a blank slot.
     @ViewBuilder
     private func heroTitle(_ meta: MetaPreview) -> some View {
         // Add-on logo first, then the TMDB clearlogo
         // fetched for this title (loadHeroLogoIfNeeded).
+        // Build 44, item 2: SharedClearLogoView on the
+        // shared LogoArtwork key (w780/800px) — the old
+        // AsyncImage w500 load lived in URLSession's
+        // cache alone, so a banner logo never warmed
+        // the detail page or the player (and vice
+        // versa). Sync cache seed: no text flash when
+        // the logo is already warm.
         let logoString = (meta.logo
             ?? heroLogoURLs[meta.typeScopedID])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let logoURL = logoString.flatMap {
-            $0.hasPrefix("http")
-                ? URL(string: Self.upgradedLogoURL($0))
-                : nil
-        }
         ZStack(alignment: .bottomLeading) {
-            if let logoURL {
-                AsyncImage(url: logoURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 680,
-                                   maxHeight: HeroZone.logo,
-                                   alignment: .bottomLeading)
-                            .shadow(color: .black.opacity(0.45),
-                                    radius: 10, y: 3)
-                    default:
-                        heroTitleText(meta)
-                    }
-                }
-            } else {
+            SharedClearLogoView(
+                logoURLString: logoString, title: meta.name,
+                maxWidth: 680, maxHeight: HeroZone.logo,
+                alignment: .bottomLeading,
+                shadowRadius: 10, shadowY: 3) {
                 heroTitleText(meta)
             }
         }
@@ -2934,23 +2931,6 @@ struct HomeView: View {
                alignment: .bottomLeading)
         .clipped()
         .accessibilityLabel(meta.name)
-    }
-
-    /// TMDB logo size segment -> w500 (crisp at the
-    /// 640pt slot, no original-size download). Other
-    /// hosts pass through unchanged.
-    private static func upgradedLogoURL(
-        _ urlString: String) -> String {
-        guard urlString.contains("image.tmdb.org/t/p/")
-        else { return urlString }
-        for size in ["w45", "w92", "w154", "w185", "w300"] {
-            let segment = "/t/p/\(size)/"
-            if urlString.contains(segment) {
-                return urlString.replacingOccurrences(
-                    of: segment, with: "/t/p/w500/")
-            }
-        }
-        return urlString
     }
 
     private func heroTitleText(_ meta: MetaPreview) -> some View {
@@ -3551,6 +3531,13 @@ struct HomeView: View {
         guard store.settings.focusPreviewMode != .off,
               let delay = store.settings.trailerPreviewDelay.seconds
         else {
+            // Diagnostic code (build 44): the gate itself
+            // blocked the attempt — mode/delay values show
+            // why, for the on-screen overlay photograph.
+            TrailerService.noteDiag(
+                mode: store.settings.focusPreviewMode,
+                delay: store.settings.trailerPreviewDelay,
+                source: "none", result: "fail=gate")
             stopPreview()
             return
         }
@@ -3596,28 +3583,14 @@ struct HomeView: View {
 
     /// A trailer URL AVPlayer can actually play: direct
     /// http(s) media, not a watch page, an extracted-file
-    /// host (build 43: YouTube extraction deleted), or an
-    /// HTML document.
+    /// host (build 43: YouTube extraction deleted), an
+    /// HTML document, a container AVPlayer cannot play,
+    /// or a link already marked failed (build 44). One
+    /// shared rule in DiscoveryService so poster, banner
+    /// and detail can never drift apart.
     private static func isDirectPreviewTrailer(
         _ stream: AddonStream) -> Bool {
-        guard let raw = stream.url?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased(),
-              !host.isEmpty
-        else { return false }
-        if host.contains("youtube.") || host == "youtu.be"
-            || host == "googlevideo.com"
-            || host.hasSuffix(".googlevideo.com")
-            || host == "vimeo.com"
-            || host.hasSuffix(".vimeo.com") {
-            return false
-        }
-        let path = url.path.lowercased()
-        return !path.hasSuffix(".html")
-            && !path.hasSuffix(".htm")
+        DiscoveryService.isDirectTrailer(stream)
     }
 
     private func stopPreview() {
@@ -4957,6 +4930,8 @@ struct HomeView: View {
         if let cached = HomeTMDBCache.logos[
                 hero.typeScopedID] {
             heroLogoURLs[hero.typeScopedID] = cached
+            LogoArtwork.warm(
+                logoURLString: cached, priority: .visible)
             return
         }
         guard let url = await Self.fetchHeroLogoURL(
@@ -4964,6 +4939,11 @@ struct HomeView: View {
               !Task.isCancelled else { return }
         HomeTMDBCache.logos[hero.typeScopedID] = url
         heroLogoURLs[hero.typeScopedID] = url
+        // Warm the shared image cache too (build 44):
+        // the URL alone left the bitmap cold for the
+        // banner, detail page and player alike.
+        LogoArtwork.warm(
+            logoURLString: url, priority: .visible)
     }
 
     /// Warm the logo cache for the first TMDB banner
@@ -5000,6 +4980,9 @@ struct HomeView: View {
                 if let url {
                     HomeTMDBCache.logos[key] = url
                     heroLogoURLs[key] = url
+                    LogoArtwork.warm(
+                        logoURLString: url,
+                        priority: .prefetch)
                 }
                 heroLogoAttempted.insert(key)
                 enqueueNext()
@@ -5010,54 +4993,17 @@ struct HomeView: View {
     private static func fetchHeroLogoURL(
         item: MetaPreview, token: String) async
         -> String? {
-        let isSeries = ["series", "tv", "show"]
-            .contains(item.type.lowercased())
-        let kind = isSeries ? "tv" : "movie"
-        let tmdbID: Int?
-        if item.id.hasPrefix("tmdb:") {
-            tmdbID = item.id.dropFirst(5)
-                .split(separator: ":").first
-                .flatMap { Int($0) }
-        } else {
-            tmdbID = await DiscoveryService.resolveTMDBID(
-                metaID: item.resolvedIMDbID ?? item.id,
-                type: isSeries ? "series" : "movie",
-                token: token)
-        }
-        guard let tmdbID,
-              (1...999_999_999).contains(tmdbID),
-              let json = await DiscoveryService.tmdbGET(
-                path: "/\(kind)/\(tmdbID)/images"
-                    + "?include_image_language=ar,en,null",
-                token: token),
-              let logos = json["logos"]
-                as? [[String: Any]],
-              !logos.isEmpty else { return nil }
-        func languageRank(_ logo: [String: Any]) -> Int {
-            switch logo["iso_639_1"] as? String {
-            case "ar": return 0
-            case "en": return 1
-            case nil: return 2
-            default: return 3
-            }
-        }
-        let best = logos.sorted { a, b in
-            let rankA = languageRank(a)
-            let rankB = languageRank(b)
-            if rankA != rankB { return rankA < rankB }
-            let voteA = (a["vote_average"] as? NSNumber)?
-                .doubleValue ?? 0
-            let voteB = (b["vote_average"] as? NSNumber)?
-                .doubleValue ?? 0
-            if voteA != voteB { return voteA > voteB }
-            let widthA = (a["width"] as? NSNumber)?
-                .intValue ?? 0
-            let widthB = (b["width"] as? NSNumber)?
-                .intValue ?? 0
-            return widthA > widthB
-        }.first
-        return tmdbImageURL(
-            best?["file_path"] as? String, size: "w500")
+        // Build 44, item 2: one TMDB logo fetch/ranking/
+        // size (LogoArtwork, w780) shared with the detail
+        // warm and the player, instead of Home's private
+        // w500 copy that never shared a cache key.
+        // `token` stays in the signature for the callers'
+        // has-token gate; LogoArtwork re-reads the saved
+        // token itself.
+        _ = token
+        return await LogoArtwork.fetchTMDBLogoURL(
+            metaID: item.id, type: item.type,
+            imdbID: item.resolvedIMDbID)
     }
 }
 
@@ -6132,6 +6078,13 @@ final class FocusTrailerPreviewUIView: UIView {
     private func reportFailure() {
         guard !failureReported else { return }
         failureReported = true
+        // Mark the dead link (build 44) so the next focus
+        // does not retry it; caches holding it evict and
+        // the diagnostic code records fail=playback.
+        if let currentURL {
+            DiscoveryService.markTrailerPlaybackFailed(
+                url: currentURL)
+        }
         let callback = onFailure
         Task { @MainActor in
             TrailerService.logDiagnostic(

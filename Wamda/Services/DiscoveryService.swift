@@ -390,6 +390,61 @@ enum DiscoveryService {
     @MainActor
     static func clearTrailerCache() { trailerCache.removeAll() }
 
+    /// Trailer links that already failed in AVPlayer
+    /// (build 44): hashed URL -> failure time. A marked
+    /// link is rejected by isDirectTrailer for 30 minutes
+    /// so focus resting on the same poster again does not
+    /// retry the same dead link every time; the caches
+    /// holding it are evicted on marking so the next
+    /// lookup can pick a different candidate. Hashes
+    /// only, never the URL itself. Lock-guarded:
+    /// isDirectTrailer runs inside task groups.
+    private static let failedTrailerLock = NSLock()
+    nonisolated(unsafe) private static var failedTrailerAt:
+        [String: Date] = [:]
+
+    private static func trailerURLHash(_ urlString: String)
+        -> String {
+        SHA256.hash(data: Data(urlString.trimmingCharacters(
+            in: .whitespacesAndNewlines).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isTrailerPlaybackFailed(_ urlString: String)
+        -> Bool {
+        let hash = trailerURLHash(urlString)
+        return failedTrailerLock.withLock {
+            guard let at = failedTrailerAt[hash] else {
+                return false
+            }
+            if Date().timeIntervalSince(at) >= 1_800 {
+                failedTrailerAt.removeValue(forKey: hash)
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Mark a trailer link whose playback just failed
+    /// (called by the focus-preview player). Evicts every
+    /// cached trailer entry holding that link.
+    static func markTrailerPlaybackFailed(url: URL) {
+        let urlString = url.absoluteString
+        failedTrailerLock.withLock {
+            if failedTrailerAt.count > 80 {
+                failedTrailerAt.removeAll()
+            }
+            failedTrailerAt[trailerURLHash(urlString)] = Date()
+        }
+        Task { @MainActor in
+            trailerCache = trailerCache.filter {
+                $0.value.stream?.url != urlString
+            }
+            TrailerService.evictCachedTrailer(urlString)
+            TrailerService.notePlaybackFailure()
+        }
+    }
+
     /// TMDB-localized قائمتي previews (see extension at
     /// the bottom of this file); stored here because
     /// extensions cannot hold stored properties.
@@ -422,7 +477,24 @@ enum DiscoveryService {
             return false
         }
         let path = url.path.lowercased()
-        return !path.hasSuffix(".html") && !path.hasSuffix(".htm")
+        if path.hasSuffix(".html") || path.hasSuffix(".htm") {
+            return false
+        }
+        // Containers AVPlayer cannot play (build 44): an
+        // .mkv/.avi/… trailer link only ever failed as a
+        // black rectangle. No extension (CDN links) stays
+        // allowed — unknown is not proof of unplayable.
+        let unplayable: Set<String> = [
+            "mkv", "avi", "wmv", "flv", "webm", "ts", "m2ts",
+            "mpg", "mpeg", "vob", "asf", "rm", "rmvb",
+            "divx", "ogv", "f4v", "swf",
+        ]
+        if unplayable.contains(url.pathExtension.lowercased()) {
+            return false
+        }
+        // A link that already failed in the player is not
+        // retried on every focus (30-minute mark).
+        return !isTrailerPlaybackFailed(urlString)
     }
 
     /// Trailer-kind rank from a stream's labels:
@@ -477,13 +549,19 @@ enum DiscoveryService {
     /// the detail press path runs its standalone/Debrid
     /// phases before iTunes, so it opts out). No YouTube
     /// extraction, no TMDB/KinoCheck video lookup.
-    /// Cached 30 min (including misses) so focus
-    /// movement doesn't refetch.
+    /// Hits cache 30 min; misses only 5 min (build 44:
+    /// a 30-minute negative cache kept a title trailer-
+    /// less long after an add-on/token change that the
+    /// cache key cannot see). The key carries the display
+    /// title tried; the iTunes cache key carries every
+    /// title spelling actually searched.
     @MainActor
     static func directTrailer(
         for preview: MetaPreview, store: AppStore,
         includeITunesFallback: Bool = true
     ) async -> AddonStream? {
+        let mode = store.settings.focusPreviewMode
+        let delay = store.settings.trailerPreviewDelay
         // Add-on set in the key: a miss cached before a
         // trailer-capable add-on was installed must not stick.
         let addonFingerprint = SHA256.hash(data: Data(
@@ -495,9 +573,18 @@ enum DiscoveryService {
             + "|\(preview.resolvedIMDbID ?? "")"
             + "|\(addonFingerprint)"
             + "|itunes:\(includeITunesFallback)"
-        if let cached = trailerCache[key],
-           Date().timeIntervalSince(cached.at) < 1_800 {
-            return cached.stream
+            + "|title:\(preview.name)"
+        if let cached = trailerCache[key] {
+            let ttl: TimeInterval = cached.stream == nil
+                ? 300 : 1_800
+            if Date().timeIntervalSince(cached.at) < ttl,
+               cached.stream.map(Self.isDirectTrailer) ?? true {
+                TrailerService.noteDiag(
+                    mode: mode, delay: delay, source: "cache",
+                    result: cached.stream == nil
+                        ? "fail=negcache" : "ok")
+                return cached.stream
+            }
         }
         let client = store.addonClient
         // Round 8: a قائمتي/Home-local preview often keys the
@@ -540,9 +627,13 @@ enum DiscoveryService {
         // first candidate's best). A ytId-only entry is
         // metadata only (proof a trailer exists on
         // YouTube) — it never plays and never blocks the
-        // iTunes fallback.
+        // iTunes fallback. The meta's own name/year ride
+        // along (build 44): the English meta name is the
+        // first iTunes spelling tried, instead of being
+        // discarded while only the (often Arabic) display
+        // title was searched.
         let results = await withTaskGroup(
-            of: (Int, [AddonStream], Bool).self
+            of: (Int, [AddonStream], Bool, String?, Int?).self
         ) { group in
             for (index, candidate) in candidates.enumerated() {
                 group.addTask {
@@ -558,10 +649,13 @@ enum DiscoveryService {
                     let hasYTID = streams.contains {
                         !($0.ytId?.isEmpty ?? true)
                     }
-                    return (index, direct, hasYTID)
+                    return (index, direct, hasYTID,
+                            detail?.name,
+                            detail?.year?.value)
                 }
             }
-            var collected: [(Int, [AddonStream], Bool)] = []
+            var collected:
+                [(Int, [AddonStream], Bool, String?, Int?)] = []
             for await result in group { collected.append(result) }
             return collected.sorted { $0.0 < $1.0 }
         }
@@ -570,8 +664,15 @@ enum DiscoveryService {
         // resolution hint.
         var addonBest: (stream: AddonStream, rank: Int)?
         var sawYTIDOnly = false
-        for (_, streams, hasYTID) in results {
+        var metaNames: [String] = []
+        var metaYear: Int?
+        for (_, streams, hasYTID, name, year) in results {
             if hasYTID { sawYTIDOnly = true }
+            if let name, !name.isEmpty,
+               !metaNames.contains(name) {
+                metaNames.append(name)
+            }
+            if metaYear == nil { metaYear = year }
             for stream in streams {
                 let rank = Self.trailerLabelRank(stream)
                 guard let current = addonBest else {
@@ -588,17 +689,36 @@ enum DiscoveryService {
             }
         }
         var found = addonBest?.stream
+        var source = "addon"
+        var failCode = sawYTIDOnly ? "fail=ytidonly"
+            : "fail=noaddon"
         if found == nil {
             TrailerService.logDiagnostic(
                 sawYTIDOnly
                     ? "poster-preview: addon ytId metadata only, no direct link"
                     : "poster-preview: no addon direct trailer")
             if includeITunesFallback, !Task.isCancelled {
+                // Multi-title iTunes search (build 44):
+                // meta English name first, then TMDB
+                // English/original titles, display title
+                // last — an Arabic display title alone
+                // almost never matches the iTunes catalog.
+                var titles = metaNames.filter {
+                    !TrailerService.containsArabic($0)
+                }
+                titles += await tmdbTrailerTitles(
+                    for: preview)
+                titles += metaNames.filter {
+                    TrailerService.containsArabic($0)
+                }
+                titles.append(preview.name)
                 found = await TrailerService.iTunesPreview(
-                    titles: [preview.name],
-                    year: preview.yearValue,
+                    titles: titles,
+                    year: preview.yearValue ?? metaYear,
                     type: preview.type)
+                source = "itunes"
                 if found == nil {
+                    failCode = "fail=itunesnomatch"
                     TrailerService.logDiagnostic(
                         "poster-preview: itunes fallback no match")
                 }
@@ -609,7 +729,13 @@ enum DiscoveryService {
             TrailerService.logDiagnostic(
                 "poster-preview: candidate rejected as non-direct")
             found = nil
+            failCode = "fail=nondirect"
         }
+        TrailerService.noteDiag(
+            mode: mode, delay: delay,
+            source: found == nil && !includeITunesFallback
+                ? "addon" : source,
+            result: found == nil ? failCode : "ok")
         if trailerCache.count > 60 {
             // Evict oldest half, not everything.
             let oldest = trailerCache.sorted {
@@ -623,6 +749,36 @@ enum DiscoveryService {
             trailerCache[key] = (found, Date())
         }
         return found
+    }
+
+    /// TMDB English + original titles for the iTunes
+    /// fallback spelling list (user token only, existing
+    /// Keychain plumbing; no token / no mapping = []).
+    /// Titles only — never a TMDB video lookup.
+    private static func tmdbTrailerTitles(
+        for preview: MetaPreview) async -> [String] {
+        guard let token = tmdbToken() else { return [] }
+        let type = AddonResource.canonicalType(preview.type)
+        let lookupID = preview.id.hasPrefix("tmdb:")
+            || normalizedIMDbID(preview.id) != nil
+            ? preview.id
+            : (preview.resolvedIMDbID ?? preview.id)
+        guard let tmdbID = await resolveTMDBID(
+            metaID: lookupID, type: type, token: token),
+              let json = await tmdbGET(
+                path: "/\(type == "series" ? "tv" : "movie")"
+                    + "/\(tmdbID)",
+                token: token, language: "en-US")
+        else { return [] }
+        var titles: [String] = []
+        for field in ["title", "name",
+                      "original_title", "original_name"] {
+            if let title = json[field] as? String,
+               !title.isEmpty, !titles.contains(title) {
+                titles.append(String(title.prefix(300)))
+            }
+        }
+        return titles
     }
 
     /// Resolution rank from a trailer's title/name
@@ -2213,6 +2369,63 @@ enum TrailerService {
         }
     }
 
+    /// On-screen diagnostic code for the last trailer
+    /// attempt (build 44): mode/delay values, candidate
+    /// source (addon/iTunes/none) and a failure reason
+    /// code — never URLs or titles. Written to
+    /// UserDefaults so RootView's «تشخيص على الشاشة»
+    /// overlay can show it for a photograph.
+    @MainActor
+    static func noteDiag(mode: FocusPreviewMode,
+                         delay: TrailerPreviewDelay,
+                         source: String, result: String) {
+        let modeCode: String
+        switch mode {
+        case .off: modeCode = "off"
+        case .shortClips: modeCode = "clips"
+        case .trailers: modeCode = "trailers"
+        }
+        let code = "mode=\(modeCode) delay=\(delay.rawValue) "
+            + "src=\(source) \(result)"
+        if UserDefaults.standard.string(
+            forKey: "wamdaDiagTrailer") != code {
+            UserDefaults.standard.set(
+                code, forKey: "wamdaDiagTrailer")
+        }
+    }
+
+    /// Playback of the chosen link failed: keep the last
+    /// attempt's mode/delay/source, replace its result
+    /// with the failure code.
+    @MainActor
+    static func notePlaybackFailure() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.string(
+            forKey: "wamdaDiagTrailer") ?? "mode=? delay=? src=?"
+        let kept = previous.split(separator: " ")
+            .filter { !$0.hasPrefix("fail=")
+                && !$0.hasPrefix("ok") }
+            .joined(separator: " ")
+        defaults.set(kept + " fail=playback",
+                     forKey: "wamdaDiagTrailer")
+    }
+
+    /// Drop cached entries holding a link that just
+    /// failed playback, so the next lookup can choose a
+    /// different candidate instead of the same dead link.
+    @MainActor
+    static func evictCachedTrailer(_ urlString: String) {
+        cache = cache.filter {
+            $0.value.info?.directStream?.url != urlString
+        }
+        standaloneCache = standaloneCache.filter {
+            $0.value.result.direct?.url != urlString
+        }
+        iTunesCache = iTunesCache.filter {
+            $0.value.stream?.url != urlString
+        }
+    }
+
     /// Trailer for a loaded detail page (build 43):
     /// add-on trailerStreams only — best direct link by
     /// kind (official full trailer first), then quality.
@@ -2224,9 +2437,13 @@ enum TrailerService {
         -> TrailerInfo? {
         let key = "\(detail.type):\(detail.id)"
             + "|\(detail.resolvedIMDbID ?? "")"
-        if let cached = cache[key],
-           Date().timeIntervalSince(cached.at) < 1_800 {
-            return cached.info
+        if let cached = cache[key] {
+            // Hits 30 min, misses 5 min (build 44).
+            let ttl: TimeInterval =
+                cached.info?.directStream == nil ? 300 : 1_800
+            if Date().timeIntervalSince(cached.at) < ttl {
+                return cached.info
+            }
         }
         let streams = detail.trailerStreams ?? []
         let addonDirect = streams
@@ -2348,9 +2565,13 @@ enum TrailerService {
         let key = "\(type):\(excludingID)|"
             + ordered.joined(separator: "|")
             + "|\(year ?? 0)|\(fingerprint)"
-        if let cached = standaloneCache[key],
-           Date().timeIntervalSince(cached.at) < 1_800 {
-            return cached.result
+        if let cached = standaloneCache[key] {
+            // Hits 30 min, misses 5 min (build 44).
+            let ttl: TimeInterval =
+                cached.result.direct == nil ? 300 : 1_800
+            if Date().timeIntervalSince(cached.at) < ttl {
+                return cached.result
+            }
         }
         let client = store.addonClient
         var candidates: [MetaPreview] = []
@@ -2522,7 +2743,7 @@ enum TrailerService {
             || label.contains("تريلر")
     }
 
-    private static func containsArabic(_ text: String) -> Bool {
+    static func containsArabic(_ text: String) -> Bool {
         text.unicodeScalars.contains {
             (0x0600...0x06FF).contains($0.value)
         }
@@ -2540,27 +2761,46 @@ enum TrailerService {
     static func iTunesPreview(
         titles: [String], year: Int?, type: String
     ) async -> AddonStream? {
+        // Caller order is the priority (build 44: meta
+        // English, TMDB English/original, display last);
+        // Arabic spellings sink below non-Arabic ones
+        // (stable sort keeps relative order) because the
+        // iTunes catalog rarely matches them, and up to
+        // four spellings are actually tried.
         var ordered: [String] = []
         for title in titles {
             let trimmed = title.trimmingCharacters(
                 in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, !ordered.contains(trimmed) {
+            if !trimmed.isEmpty,
+               !ordered.contains(where: {
+                   $0.caseInsensitiveCompare(trimmed)
+                       == .orderedSame
+               }) {
                 ordered.append(trimmed)
             }
         }
         ordered.sort {
             !containsArabic($0) && containsArabic($1)
         }
-        ordered = Array(ordered.prefix(2))
+        ordered = Array(ordered.prefix(4))
         guard !ordered.isEmpty else {
             logDiagnostic("itunes-preview: no title to search")
             return nil
         }
+        // Key carries every title spelling tried.
         let key = "\(type)|" + ordered.joined(separator: "|")
             + "|\(year ?? 0)"
-        if let cached = iTunesCache[key],
-           Date().timeIntervalSince(cached.at) < 86_400 {
-            return cached.stream
+        if let cached = iTunesCache[key] {
+            // Hits a day (stable catalog), misses only
+            // 5 min (build 44: a 24 h negative cache kept
+            // a title clip-less after titles/token changed).
+            let ttl: TimeInterval = cached.stream == nil
+                ? 300 : 86_400
+            if Date().timeIntervalSince(cached.at) < ttl,
+               cached.stream.map(
+                   DiscoveryService.isDirectTrailer) ?? true {
+                return cached.stream
+            }
         }
         let isSeries = AddonResource.canonicalType(type)
             == "series"

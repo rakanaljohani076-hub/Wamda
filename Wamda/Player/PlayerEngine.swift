@@ -108,7 +108,8 @@ func wamdaLanguageMatches(_ candidate: String?,
     guard pref != "original", let candidate else { return false }
     let aliases: Set<String>
     switch pref {
-    case "ar": aliases = ["ar", "ara", "arabic", "العربية", "عربي"]
+    case "ar": aliases = ["ar", "ara", "arab", "arabic",
+                          "العربية", "عربي"]
     case "en": aliases = ["en", "eng", "english"]
     default: aliases = [pref]
     }
@@ -615,7 +616,9 @@ private final class ThumbnailCancelFlag: @unchecked Sendable {
 /// immediately and never cancels the real press, so focus
 /// movement and button activation proceed untouched; the proven
 /// focus/move/play-pause paths still run alongside it. Menu is
-/// deliberately excluded: Menu keeps its hide-then-exit meaning.
+/// deliberately excluded: Menu/Back is handled by the
+/// host's onExitCommand (close open menu/panel/tools,
+/// else exit — build 44, item 9).
 private final class RemotePressGestureRecognizer:
     UIGestureRecognizer {
     var onPress: ((UIPress.PressType) -> Void)?
@@ -721,31 +724,17 @@ private struct RemotePressObserver: UIViewRepresentable {
 
 enum ClearLogoArtwork {
     /// THE logo decode size, detail and player alike.
-    static let maxPixelSize: CGFloat = 1600
+    static let maxPixelSize: CGFloat = LogoArtwork.maxPixelSize
 
     /// Canonical logo URL: Metahub large variant, TMDB
     /// w1280 (via ArtworkURL high/backdrop). Nil for
     /// anything that is not an http(s) URL with a host.
     static func resolvedURL(_ logoURLString: String?)
         -> String? {
-        guard let logoURLString,
-              let url = URL(string: logoURLString
-                  .trimmingCharacters(in: .whitespaces)),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else { return nil }
-        var candidate = logoURLString
-        if url.host?.lowercased().contains("metahub.space")
-            == true {
-            candidate = candidate
-                .replacingOccurrences(of: "/logo/small/",
-                                      with: "/logo/large/")
-                .replacingOccurrences(of: "/logo/medium/",
-                                      with: "/logo/large/")
-        }
-        return ArtworkURL.upgraded(
-            candidate, quality: .high, kind: .backdrop)
-            ?? candidate
+        // Build 44, item 2: one logo variant (w780 /
+        // Metahub medium / 800px) shared by detail warm,
+        // Home banner and player — same cache key.
+        LogoArtwork.resolvedURL(logoURLString)
     }
 
     /// Detail-page warm-up (build 43, item 7): register
@@ -765,12 +754,8 @@ enum ClearLogoArtwork {
                 urlString: resolved, metaID: metaID,
                 type: type, profileID: profileID)
         }
-        Task.detached(priority: .userInitiated) {
-            _ = await ArtworkImageCache.shared.image(
-                urlString: resolved,
-                maxPixelSize: maxPixelSize,
-                priority: .visible)
-        }
+        LogoArtwork.warm(logoURLString: resolved,
+                         priority: .visible)
     }
 }
 
@@ -922,51 +907,39 @@ extension View {
     }
 }
 
-/// Player-only focus style: solid fill (no material
-/// blur), warm-gold ring, smaller shadow, faster focus
-/// animation than the app-wide glass style.
+/// Player-only focus style (build 44, item 10): NO gold
+/// outline, NO fill, NO focus shadow — snow-white icons
+/// and scale-up as the SOLE focus indicator, everywhere
+/// in the episode player (transport, below-bar icons,
+/// close X, skip pill, tools/panel buttons). The scale
+/// floor keeps the indicator readable on the small
+/// below-bar icons and the skip pill, whose call sites
+/// historically asked for only 1.04-1.10. cornerRadius
+/// stays in the API for call-site compatibility; it no
+/// longer draws anything.
 struct PlayerFocusButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 18
-    var scale: CGFloat = 1.04
+    var scale: CGFloat = 1.18
 
     func makeBody(configuration: Configuration) -> some View {
         PlayerFocusBody(configuration: configuration,
-                        cornerRadius: cornerRadius,
                         scale: scale)
     }
 
     private struct PlayerFocusBody: View {
         @Environment(\.isFocused) private var isFocused
         let configuration: ButtonStyleConfiguration
-        let cornerRadius: CGFloat
         let scale: CGFloat
 
         var body: some View {
-            let shape = RoundedRectangle(
-                cornerRadius: cornerRadius,
-                style: .continuous)
-            let gold = Color(red: 233 / 255,
-                             green: 196 / 255,
-                             blue: 106 / 255)
             configuration.label
                 .focusEffectDisabled()
-                .background {
-                    if isFocused {
-                        shape.fill(
-                            Color.white.opacity(0.22))
-                    }
-                }
-                .overlay(
-                    shape.stroke(
-                        isFocused ? gold : Color.clear,
-                        lineWidth: 3))
-                .shadow(color: isFocused
-                        ? gold.opacity(0.35) : Color.clear,
-                        radius: 8, y: 3)
+                .foregroundColor(.white)
                 .scaleEffect(configuration.isPressed
                              ? 0.98
                              : (isFocused
-                                ? min(scale, 1.06) : 1))
+                                ? min(max(scale, 1.18), 1.25)
+                                : 1))
                 .animation(.easeOut(duration: 0.12),
                            value: isFocused)
                 .animation(.easeOut(duration: 0.08),
@@ -1045,9 +1018,11 @@ struct PlayerRemainingClockView: View, Equatable {
 //      best-scoring external English file when one exists.
 //      Without a reference, selection falls back to metadata
 //      score + cue sanity (count/last-cue vs runtime);
-//  (d) manual file/offset corrections are learned per
+//  (d) manual file picks are learned per
 //      title+release-group (UserDefaults) and boost later
-//      episodes from the same source.
+//      episodes from the same source. Offsets are NOT
+//      learned across sources (item 7a): zero on switch
+//      except the exact source's saved entry.
 // Playback never waits on any of this: the provisional best
 // is selected immediately, verification runs in the
 // background under a time cap, at most one swap, and a
@@ -1074,18 +1049,28 @@ struct SubtitleCandidateAnalysis {
     /// Linear-fit slope candidate≈a+slope·reference; ≠1 is
     /// frame-rate drift (e.g. 25 fps file on 23.976 video).
     var driftSlope: Double? = nil
+    /// Reference-time span covered by the matched pairs
+    /// (build 44, item 7a): drift correction is only
+    /// trusted over a wide span.
+    var driftSpan: Double = 0
+    /// Second independent reference (item 7a): an auto
+    /// offset needs two-reference agreement where a
+    /// second usable reference exists.
+    var correlation2: Double? = nil
+    var offsetSeconds2: Double? = nil
+    var driftSlope2: Double? = nil
+    var driftSpan2: Double = 0
 
     var isUsable: Bool { downloaded && cues.count >= 10 }
     var finalScore: Double {
         var score = metadataScore + sanityScore
         if let correlation { score += correlation * 140 }
         if let driftSlope {
-            // Build 43, item 9: full drift-rate correction
-            // is deferred, so a drifting file (25 fps on
-            // 23.976 video…) is penalised hard enough that
-            // a no-drift candidate wins whenever one is
-            // usable; the constant offset alone cannot
-            // keep a drifting file in sync.
+            // A drifting file (25 fps on 23.976 video…)
+            // is penalised so a no-drift candidate wins
+            // whenever one is usable; drift-rate
+            // correction (item 7a) only applies on a
+            // strong, wide-span, agreed correlation.
             let drift = abs(driftSlope - 1)
             if drift > 0.002 {
                 score -= min(160, 40 + drift * 2400)
@@ -1116,9 +1101,10 @@ struct SubtitleLearning: Codable {
 /// (build 43, item 9) — add-on source + language + file
 /// tokens, or the embedded track label — never the raw
 /// subtitle URL, whose expiring tokens made the saved
-/// offset unfindable next session. The legacy per-video
-/// offset (AppStore) is still read as a fallback and
-/// still written, so older saves keep working.
+/// offset unfindable next session. Item 7a: this exact
+/// -source entry is the ONLY saved offset ever applied;
+/// legacy per-video / global / learned values no longer
+/// seed any source.
 enum SubtitleOffsetStore {
     struct Entry: Codable {
         var offsetMs: Int
@@ -1342,6 +1328,59 @@ private final class CappedDownloadDelegate: NSObject,
             finish(data)
         }
     }
+}
+
+/// One row of the custom subtitle picker (build 44,
+/// items 5+6+7b). The snapshot is built once when the
+/// picker opens and frozen while it is open: the 1 s
+/// playback clock and auto-sync must not rebuild the
+/// list under the viewer's focus (the system-Menu
+/// flicker). The full subtitle list stays in the
+/// request for the English reference / saved choice;
+/// only this display snapshot is filtered/deduped.
+struct SubtitlePickerEntry: Identifiable, Equatable {
+    enum Kind: String, Equatable {
+        case automatic, off, embedded, addon
+    }
+    var id: String
+    var kind: Kind
+    var title: String
+    var detail: String = ""
+    var embeddedLabel: String? = nil
+    var subtitleURL: String? = nil
+    var isArabic: Bool = false
+    /// Embedded track whose language is und/missing:
+    /// it may be Arabic, so it is never hidden silently.
+    var isUnknownLanguage: Bool = false
+    var isActive: Bool = false
+    var score: Double = 0
+}
+
+struct SubtitlePickerLabels: Equatable {
+    var title: String
+    var automatic: String
+    var off: String
+    var embeddedSection: String
+    var addonSection: String
+    var showAll: String
+    var showArabicOnly: String
+    var noArabicNotice: String
+    var sdhTag: String
+    var forcedTag: String
+    var unknownTag: String
+    var activeTag: String
+}
+
+struct SubtitlePickerSnapshot: Equatable {
+    var id: Int
+    var labels: SubtitlePickerLabels
+    var entries: [SubtitlePickerEntry]
+    var selectedID: String
+    /// Guard (item 7b): no Arabic found anywhere, so
+    /// the picker shows every language plus a notice
+    /// instead of an empty Arabic-only list.
+    var noArabicFound: Bool
+    var arabicUI: Bool
 }
 
 enum BestSubtitlePipeline {
@@ -1685,8 +1724,17 @@ enum BestSubtitlePipeline {
         await Task.detached(priority: .utility) {
             subtitles
                 .filter {
+                    // Language field first; an Arabic
+                    // variant token in the filename/id
+                    // (arab/arabic/ara/…) also qualifies
+                    // when the add-on's lang is wrong or
+                    // missing (item 7b).
                     wamdaLanguageMatches($0.lang,
                                          preferred: language)
+                        || (language == "ar"
+                            && wamdaLanguageMatches(
+                                candidateText($0),
+                                preferred: "ar"))
                 }
                 .map {
                     SubtitleCandidateAnalysis(
@@ -1699,27 +1747,293 @@ enum BestSubtitlePipeline {
         }.value
     }
 
-    /// Best external English reference by metadata score,
-    /// scored once per file (the old max-comparator re-scored
-    /// both sides on every comparison).
-    static func bestReference(
+    /// External English timing references (item 7a):
+    /// up to two INDEPENDENT files, release-name match
+    /// preferred (metadata score), SDH/forced excluded
+    /// (their cue onsets are not dialogue timing). A
+    /// clearly mismatched release (negative score) is
+    /// not a reference at all — correlating against a
+    /// different cut would invent an offset. The second
+    /// reference must differ in source or file tokens
+    /// and be reasonably matched, so agreement between
+    /// the two is meaningful.
+    static func bestReferences(
         subtitles: [AddonSubtitle], stream: AddonStream
-    ) async -> AddonSubtitle? {
+    ) async -> [AddonSubtitle] {
         await Task.detached(priority: .utility) {
-            var best: AddonSubtitle? = nil
-            var bestScore = -Double.infinity
-            for subtitle in subtitles
-            where wamdaLanguageMatches(subtitle.lang,
-                                       preferred: "en") {
+            var scored: [(subtitle: AddonSubtitle,
+                          score: Double)] = []
+            for subtitle in subtitles {
+                let text = candidateText(subtitle)
+                let english = wamdaLanguageMatches(
+                        subtitle.lang, preferred: "en")
+                    || wamdaLanguageMatches(text,
+                                            preferred: "en")
+                guard english, !isSDHOrForced(text)
+                else { continue }
                 let score = metadataScore(
                     subtitle: subtitle, stream: stream,
                     learned: nil)
-                if score > bestScore {
-                    bestScore = score
-                    best = subtitle
+                if score >= 0 {
+                    scored.append((subtitle, score))
                 }
             }
-            return best
+            scored.sort { $0.score > $1.score }
+            guard let first = scored.first else { return [] }
+            var result = [first.subtitle]
+            let firstTokens = Set(
+                meaningfulFileTokens(first.subtitle))
+            for candidate in scored.dropFirst()
+            where candidate.subtitle.url != first.subtitle.url
+                && candidate.score >= 10
+                && (candidate.subtitle.source
+                        != first.subtitle.source
+                    || Set(meaningfulFileTokens(
+                            candidate.subtitle))
+                        != firstTokens) {
+                result.append(candidate.subtitle)
+                break
+            }
+            return result
+        }.value
+    }
+
+    // MARK: Picker snapshot (items 5+6+7b)
+
+    static func isSDH(_ text: String) -> Bool {
+        let n = normalized(text)
+        return n.contains(" sdh ") || n.contains(" hearing ")
+            || n.contains(" closed caption")
+    }
+
+    static func isForced(_ text: String) -> Bool {
+        let n = normalized(text)
+        return n.contains(" forced ") || n.contains(" signs ")
+    }
+
+    /// Language tokens that positively identify a
+    /// non-Arabic language. Anything else on an embedded
+    /// track (und, missing, a bare codec/name) is
+    /// unknown-language and may still be Arabic.
+    private static let knownLanguageTokens: Set<String> = [
+        "en", "eng", "english", "fr", "fra", "fre", "french",
+        "es", "spa", "spanish", "de", "deu", "ger", "german",
+        "it", "ita", "italian", "pt", "por", "portuguese",
+        "ru", "rus", "russian", "tr", "tur", "turkish",
+        "fa", "per", "fas", "persian", "farsi",
+        "ur", "urd", "urdu", "hi", "hin", "hindi",
+        "zh", "chi", "zho", "chinese", "ja", "jpn",
+        "japanese", "ko", "kor", "korean", "nl", "nld",
+        "dutch", "sv", "swe", "swedish", "da", "dan",
+        "danish", "no", "nor", "norwegian", "fi", "fin",
+        "finnish", "pl", "pol", "polish", "cs", "ces",
+        "czech", "hu", "hun", "hungarian", "el", "ell",
+        "greek", "he", "heb", "hebrew", "id", "ind",
+        "indonesian", "th", "tha", "thai", "vi", "vie",
+        "vietnamese", "uk", "ukr", "ukrainian", "ro",
+        "ron", "romanian", "bg", "bul", "bulgarian",
+        "hr", "hrv", "croatian", "sr", "srp", "serbian",
+        "sk", "slk", "slovak", "sl", "slv", "slovenian",
+        "ms", "msa", "malay", "bn", "ben", "bengali",
+        "ta", "tam", "tamil", "te", "tel", "telugu",
+        "ml", "mal", "malayalam", "kn", "kan", "kannada",
+        "mr", "mar", "marathi", "pa", "pan", "punjabi",
+        "gu", "guj", "gujarati", "or", "ori", "oriya",
+        "as", "asm", "assamese", "ne", "nep", "nepali",
+        "si", "sin", "sinhala", "km", "khm", "khmer",
+        "my", "mya", "burmese", "lo", "lao", "am",
+        "amh", "amharic", "sw", "swa", "swahili",
+        "ha", "hau", "hausa", "yo", "yor", "yoruba",
+        "ig", "ibo", "igbo", "zu", "zul", "zulu",
+        "af", "afr", "afrikaans", "eu", "eus", "basque",
+        "ca", "cat", "catalan", "gl", "glg", "galician",
+        "lt", "lit", "lithuanian", "lv", "lav", "latvian",
+        "et", "est", "estonian", "is", "isl", "icelandic",
+        "ga", "gle", "irish", "cy", "cym", "welsh",
+        "mt", "mlt", "maltese", "sq", "sqi", "albanian",
+        "mk", "mkd", "macedonian", "bs", "bos", "bosnian",
+        "az", "aze", "azerbaijani", "ka", "kat", "georgian",
+        "hy", "hye", "armenian", "kk", "kaz", "kazakh",
+        "uz", "uzb", "uzbek", "tg", "tgk", "tajik",
+        "ky", "kir", "kyrgyz", "mn", "mon", "mongolian",
+        "ps", "pus", "pashto", "ku", "kur", "kurdish",
+        "sd", "snd", "sindhi", "so", "som", "somali",
+        "tl", "tgl", "tagalog", "filipino"
+    ]
+
+    static func isArabicText(_ text: String) -> Bool {
+        wamdaLanguageMatches(text, preferred: "ar")
+    }
+
+    /// True when the text carries no positively known
+    /// language (und/missing/unrecognised).
+    static func isUnknownLanguageText(_ text: String)
+        -> Bool {
+        if isArabicText(text) { return false }
+        let toks = tokens(text)
+        if toks.contains("und") || toks.contains("unknown")
+            || text.contains("غير معروف") {
+            return true
+        }
+        return !toks.contains {
+            knownLanguageTokens.contains($0)
+        }
+    }
+
+    /// Build the frozen picker snapshot off the main
+    /// thread: scoring up to ~600 add-on files must not
+    /// hitch the chrome. Embedded Arabic first, then
+    /// add-on Arabic (display filter in the picker);
+    /// add-on rows sorted by release-match score and
+    /// near-identical duplicates (same meaningful file
+    /// tokens + language + format from another add-on)
+    /// collapsed, keeping the best-scored — or the
+    /// active one, which is always shown.
+    static func pickerSnapshot(
+        id: Int, embeddedLabels: [String],
+        subtitles: [AddonSubtitle], stream: AddonStream,
+        learned: SubtitleLearning?,
+        activeLabel: String?, chosenURL: String?,
+        manuallyOff: Bool, arabicUI: Bool,
+        labels: SubtitlePickerLabels
+    ) async -> SubtitlePickerSnapshot {
+        await Task.detached(priority: .utility) {
+            let externalNames = Set(subtitles.map(\.trackName))
+            func head(_ label: String) -> String {
+                label.components(separatedBy: " · ").first
+                    ?? label
+            }
+            func tags(_ text: String,
+                      unknown: Bool) -> String {
+                var parts: [String] = []
+                if isSDH(text),
+                   !text.lowercased().contains("sdh") {
+                    parts.append(labels.sdhTag)
+                }
+                if isForced(text),
+                   !text.lowercased().contains("forced") {
+                    parts.append(labels.forcedTag)
+                }
+                if unknown { parts.append(labels.unknownTag) }
+                return parts.isEmpty
+                    ? "" : " — " + parts.joined(separator: " · ")
+            }
+
+            // Embedded rows (external add-on tracks also
+            // appear in the engine label list; exclude
+            // them by track name, as sync does).
+            var embedded: [SubtitlePickerEntry] = []
+            var seenEmbedded = Set<String>()
+            var labelPool = embeddedLabels.filter {
+                !externalNames.contains(head($0))
+            }
+            if let activeLabel,
+               !externalNames.contains(head(activeLabel)),
+               !labelPool.contains(activeLabel) {
+                // Currently active is always shown.
+                labelPool.append(activeLabel)
+            }
+            for label in labelPool {
+                let key = normalized(label)
+                guard seenEmbedded.insert(key).inserted
+                else { continue }
+                let arabic = isArabicText(label)
+                let unknown = !arabic
+                    && isUnknownLanguageText(label)
+                embedded.append(SubtitlePickerEntry(
+                    id: "emb|" + label, kind: .embedded,
+                    title: label + tags(label,
+                                        unknown: unknown),
+                    embeddedLabel: label,
+                    isArabic: arabic,
+                    isUnknownLanguage: unknown,
+                    isActive: label == activeLabel))
+            }
+            func embeddedRank(
+                _ entry: SubtitlePickerEntry) -> Int {
+                let variant = isSDHOrForced(
+                    entry.embeddedLabel ?? "") ? 1 : 0
+                if entry.isArabic { return variant }
+                if entry.isUnknownLanguage { return 2 + variant }
+                return 4 + variant
+            }
+            embedded.sort {
+                let (a, b) = (embeddedRank($0),
+                              embeddedRank($1))
+                return a != b ? a < b : $0.title < $1.title
+            }
+
+            // Add-on rows, scored + deduped.
+            var addon: [SubtitlePickerEntry] = []
+            var addonKeys: [String: Int] = [:]
+            let scored = subtitles.map { subtitle in
+                (subtitle: subtitle,
+                 score: metadataScore(
+                    subtitle: subtitle, stream: stream,
+                    learned: learned))
+            }.sorted {
+                $0.score != $1.score
+                    ? $0.score > $1.score
+                    : $0.subtitle.trackName
+                        < $1.subtitle.trackName
+            }
+            for item in scored {
+                let subtitle = item.subtitle
+                let text = candidateText(subtitle)
+                let arabic = isArabicText(subtitle.lang)
+                    || isArabicText(text)
+                let active = subtitle.url == chosenURL
+                    || subtitle.trackName
+                        == activeLabel.map(head)
+                let fileTokens = meaningfulFileTokens(subtitle)
+                let ext = URL(string: subtitle.url)?
+                    .pathExtension.lowercased() ?? ""
+                let dedupeKey = fileTokens.isEmpty
+                    ? "url|" + subtitle.url
+                    : fileTokens.joined(separator: "-")
+                        + "|" + subtitle.lang.lowercased()
+                        + "|" + ext
+                let entry = SubtitlePickerEntry(
+                    id: "ext|" + subtitle.url, kind: .addon,
+                    title: subtitle.pickerLabel
+                        + tags(text, unknown: false),
+                    detail: subtitle.fileName,
+                    subtitleURL: subtitle.url,
+                    isArabic: arabic, isActive: active,
+                    score: item.score)
+                if let existing = addonKeys[dedupeKey] {
+                    // Near-identical duplicate: keep the
+                    // best-scored, unless the duplicate
+                    // is the active file.
+                    if active, !addon[existing].isActive {
+                        addon[existing] = entry
+                    }
+                    continue
+                }
+                addonKeys[dedupeKey] = addon.count
+                addon.append(entry)
+            }
+
+            var entries: [SubtitlePickerEntry] = [
+                SubtitlePickerEntry(
+                    id: "automatic", kind: .automatic,
+                    title: labels.automatic),
+                SubtitlePickerEntry(
+                    id: "off", kind: .off,
+                    title: labels.off,
+                    isActive: manuallyOff)
+            ]
+            entries += embedded
+            entries += addon
+            let noArabic = !entries.contains { $0.isArabic }
+            let selected = entries.first {
+                    $0.isActive && $0.kind != .off
+                }?.id
+                ?? (manuallyOff ? "off" : "automatic")
+            return SubtitlePickerSnapshot(
+                id: id, labels: labels, entries: entries,
+                selectedID: selected,
+                noArabicFound: noArabic, arabicUI: arabicUI)
         }.value
     }
 
@@ -1730,6 +2044,9 @@ enum BestSubtitlePipeline {
         candidates: [SubtitleCandidateAnalysis],
         downloads: [String: [SubtitleCueTiming]?],
         referenceCues: [SubtitleCueTiming]?,
+        referenceURL: String? = nil,
+        secondReferenceCues: [SubtitleCueTiming]? = nil,
+        secondReferenceURL: String? = nil,
         duration: Double, playhead: Double
     ) async -> [SubtitleCandidateAnalysis] {
         await Task.detached(priority: .utility) {
@@ -1742,8 +2059,12 @@ enum BestSubtitlePipeline {
                 analysed[index].cues = cues
                 analysed[index].sanityScore = sanityScore(
                     cues: cues, duration: duration)
+                // A candidate never verifies against
+                // itself (English preferred language:
+                // the reference may be a candidate too).
                 if let referenceCues,
                    referenceCues.count >= 20,
+                   url != referenceURL,
                    let result = correlate(
                        candidate: cues,
                        reference: referenceCues,
@@ -1751,6 +2072,19 @@ enum BestSubtitlePipeline {
                     analysed[index].correlation = result.score
                     analysed[index].offsetSeconds = result.offset
                     analysed[index].driftSlope = result.slope
+                    analysed[index].driftSpan = result.span
+                }
+                if let secondReferenceCues,
+                   secondReferenceCues.count >= 20,
+                   url != secondReferenceURL,
+                   let result = correlate(
+                       candidate: cues,
+                       reference: secondReferenceCues,
+                       playhead: playhead) {
+                    analysed[index].correlation2 = result.score
+                    analysed[index].offsetSeconds2 = result.offset
+                    analysed[index].driftSlope2 = result.slope
+                    analysed[index].driftSpan2 = result.span
                 }
             }
             return analysed
@@ -1879,7 +2213,8 @@ enum BestSubtitlePipeline {
         candidate: [SubtitleCueTiming],
         reference: [SubtitleCueTiming],
         playhead: Double
-    ) -> (score: Double, offset: Double, slope: Double)? {
+    ) -> (score: Double, offset: Double, slope: Double,
+          span: Double)? {
         guard candidate.count >= 20, reference.count >= 20
         else { return nil }
         let refOnsets = reference.map(\.start)
@@ -1970,7 +2305,193 @@ enum BestSubtitlePipeline {
         }
         let offsetAtPlayhead = intercept
             + (slope - 1) * max(playhead, 0)
-        return (min(max(score, 0), 1), offsetAtPlayhead, slope)
+        let span = (pairs.last?.ref ?? 0)
+            - (pairs.first?.ref ?? 0)
+        return (min(max(score, 0), 1), offsetAtPlayhead,
+                slope, max(span, 0))
+    }
+}
+
+/// The ONE custom subtitle picker (build 44, items
+/// 5+6+7b), serving both the below-bar subtitle button
+/// and the subtitle-file panel. Replaces both system
+/// Menus, which had no initial focus (always landed on
+/// the first row, checkmark was visual only) and whose
+/// anchors rebuilt under the presented menu on every
+/// 1 s clock tick. Here focus is bound to the selected
+/// row's identity and scrolled to it on open; content
+/// is the frozen snapshot (Equatable on the snapshot
+/// only, so clock-driven host redraws skip this view
+/// entirely); Back/Menu closes and the host returns
+/// focus to the subtitle button that opened it.
+/// Arabic only by default (embedded Arabic, then
+/// add-on Arabic; unknown-language embedded rows are
+/// shown too — they may be Arabic; the active row is
+/// always shown), «إظهار كل اللغات» at the bottom
+/// always toggles the full list, and the no-Arabic
+/// guard shows everything with a notice.
+struct SubtitlePickerView: View, Equatable {
+    var snapshot: SubtitlePickerSnapshot
+    var onSelect: (SubtitlePickerEntry) -> Void
+    var onClose: () -> Void
+
+    static func == (lhs: SubtitlePickerView,
+                    rhs: SubtitlePickerView) -> Bool {
+        lhs.snapshot == rhs.snapshot
+    }
+
+    @State private var showAll = false
+    @FocusState private var focusedID: String?
+
+    private var visibleEntries: [SubtitlePickerEntry] {
+        if showAll || snapshot.noArabicFound {
+            return snapshot.entries
+        }
+        return snapshot.entries.filter { entry in
+            entry.kind == .automatic || entry.kind == .off
+                || entry.isArabic || entry.isActive
+                || (entry.kind == .embedded
+                    && entry.isUnknownLanguage)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(snapshot.labels.title)
+                .font(.readex(size: 30, weight: .bold))
+                .foregroundColor(.white)
+            if snapshot.noArabicFound {
+                Text(snapshot.labels.noArabicNotice)
+                    .font(.readex(size: 24, weight: .semibold))
+                    .foregroundColor(
+                        Color(red: 233 / 255, green: 196 / 255,
+                              blue: 106 / 255))
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading,
+                               spacing: 10) {
+                        ForEach(visibleEntries) { entry in
+                            if entry.id
+                                == firstID(of: entry.kind) {
+                                Text(entry.kind == .embedded
+                                     ? snapshot.labels
+                                         .embeddedSection
+                                     : snapshot.labels
+                                         .addonSection)
+                                    .font(.readex(
+                                        size: 23,
+                                        weight: .bold))
+                                    .foregroundColor(
+                                        .white.opacity(0.65))
+                                    .padding(.top, 8)
+                            }
+                            row(entry)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                }
+                .frame(height: 560)
+                .onAppear {
+                    // Land on the selected row, scrolled
+                    // to it — never the first row.
+                    DispatchQueue.main.async {
+                        focusedID = snapshot.selectedID
+                        proxy.scrollTo(snapshot.selectedID,
+                                       anchor: .center)
+                    }
+                }
+            }
+            Button {
+                showAll.toggle()
+            } label: {
+                Label(showAll
+                      ? snapshot.labels.showArabicOnly
+                      : snapshot.labels.showAll,
+                      systemImage: showAll
+                          ? "captions.bubble"
+                          : "globe")
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+            }
+            .buttonStyle(PlayerFocusButtonStyle(
+                cornerRadius: 12, scale: 1.03))
+            .foregroundColor(.white)
+            .focused($focusedID, equals: "__showAll__")
+        }
+        .font(.readex(size: 26))
+        .padding(28)
+        .frame(width: 1120)
+        .playerSolid(cornerRadius: 22)
+        .background(
+            Color.black.opacity(0.55),
+            in: RoundedRectangle(cornerRadius: 22,
+                                 style: .continuous))
+        .environment(\.layoutDirection,
+                     snapshot.arabicUI
+                         ? .rightToLeft : .leftToRight)
+        .focusSection()
+        .defaultFocus($focusedID, snapshot.selectedID)
+        .onExitCommand { onClose() }
+    }
+
+    private func firstID(
+        of kind: SubtitlePickerEntry.Kind) -> String? {
+        guard kind == .embedded || kind == .addon
+        else { return nil }
+        return visibleEntries.first { $0.kind == kind }?.id
+    }
+
+    private func row(_ entry: SubtitlePickerEntry)
+        -> some View {
+        Button {
+            onSelect(entry)
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: entry.isActive
+                      ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(entry.isActive
+                        ? Color(red: 233 / 255,
+                                green: 196 / 255,
+                                blue: 106 / 255)
+                        : .white.opacity(0.6))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.title)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !entry.detail.isEmpty {
+                        Text(entry.detail)
+                            .font(.readex(size: 21))
+                            .foregroundColor(
+                                .white.opacity(0.65))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer()
+                if entry.isActive,
+                   entry.kind != .off {
+                    Text(snapshot.labels.activeTag)
+                        .font(.readex(size: 21,
+                                      weight: .bold))
+                        .foregroundColor(
+                            Color(red: 233 / 255,
+                                  green: 196 / 255,
+                                  blue: 106 / 255))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(PlayerFocusButtonStyle(
+            cornerRadius: 12, scale: 1.02))
+        .foregroundColor(.white)
+        .focused($focusedID, equals: entry.id)
+        .id(entry.id)
     }
 }
 
@@ -2008,9 +2529,11 @@ final class PlayerBookkeeping {
     // chrome hide/show and skip-pill appearance/hiding
     // restore THEIR place instead of forcing the timeline
     // (focusedControl = 0) or zero. Values are the shared
-    // playerFocus ids (see PlayerView): 0 timeline,
-    // 1/3/4/5/7 transport, 8/9/10/12 below-bar,
-    // 11 close, 13 skip pill, 14 hidden anchor.
+    // playerFocus ids (see PlayerView; build 44 remap,
+    // no play button): 0 timeline, 1 previous episode,
+    // 2 back-10, 3 forward-10, 4 next episode,
+    // 5 audio, 6 subtitles, 7 source, 8 subtitle-file,
+    // 9 close, 10 skip pill, 11 hidden anchor.
     var lastBarFocus: Int? = nil
     /// Focus value held before the skip pill took focus;
     /// restored when the pill hides (never zero-forced).
@@ -2034,6 +2557,10 @@ final class PlayerBookkeeping {
     /// presentation/profile/title check so a late logo
     /// can never write into another title's session.
     var logoGeneration = 0
+    /// Start badge (build 44, item 11) shown once per
+    /// presentation, at first progress; never re-shown
+    /// on chrome wake or engine fallback.
+    var startBadgeShown = false
 }
 
 struct PlayerView: View {
@@ -2072,6 +2599,16 @@ struct PlayerView: View {
             initialValue: request.resumeSeconds)
         _cachedHDRHint = State(
             initialValue: Self.nativeHDRHint(request.stream))
+        // Build 44, item 2: seed synchronously from the
+        // shared cache so a warm logo renders on the
+        // first frame instead of flashing title text.
+        let seededLogo = LogoArtwork.cachedImage(
+            logoURLString: request.logo)
+        _logoImage = State(initialValue: seededLogo)
+        _logoLoadedURL = State(
+            initialValue: seededLogo != nil
+                ? LogoArtwork.resolvedURL(request.logo)
+                : nil)
     }
     @State private var failureMessage: String?
     @State private var failureMessageTask: Task<Void, Never>?
@@ -2125,6 +2662,10 @@ struct PlayerView: View {
     enum SubtitleSyncToast: Equatable {
         case checking
         case synced
+        /// Embedded track active (item 7a): same release
+        /// as the video, nothing measured — say so
+        /// honestly instead of claiming a verified sync.
+        case embedded
         case unverified
         /// Fast (AVKit) engine cannot apply an offset;
         /// say so instead of claiming sync.
@@ -2138,8 +2679,35 @@ struct PlayerView: View {
     @State private var subtitleSelectionName: String?
     @State private var subtitleSelectionNonce: Int = 0
     @State private var chosenSubtitleURL: String?
+    // Custom subtitle picker (items 5+6+7b): one frozen
+    // snapshot serving the bar button and the panel;
+    // return focus goes back to whichever opened it.
+    enum SubtitlePickerReturn { case bar, panel }
+    @State private var subtitlePickerSnapshot:
+        SubtitlePickerSnapshot? = nil
+    @State private var subtitlePickerReturn:
+        SubtitlePickerReturn = .bar
+    @State private var subtitlePickerPending = false
+    @State private var subtitlePickerOpenNonce = 0
+    /// Viewer explicitly turned subtitles off in the
+    /// picker (focus/checkmark state for the next open).
+    @State private var subtitleManuallyOff = false
+    /// Source identity the current offset belongs to
+    /// (item 7a): a manual adjustment for THIS source
+    /// survives re-syncs; any other source starts at
+    /// its own exact saved entry or zero.
+    @State private var subtitleOffsetSourceKey: String? = nil
+    /// Verified drift correction (item 7a): rate =
+    /// slope-1, anchored at the playhead where the
+    /// offset was measured. Zero unless a strong,
+    /// wide-span correlation proved drift.
+    @State private var subtitleDriftRate: Double = 0
+    @State private var subtitleDriftAnchorSeconds: Double = 0
+    /// Host -> remux "subtitles off" command (picker).
+    @State private var subtitleOffNonce = 0
     // Controls chrome (item 28): visible on entry / any press, hides
-    // after a few seconds; Menu hides first, exits second.
+    // after a few seconds, paused included (build 44, item 8);
+    // Back closes an open menu/panel/tools, else exits (item 9).
     @State private var controlsVisible = true
     // Menu-open chrome suspension (round 9, item 1): while an
     // audio/subtitle/source (or tools subtitle-file) Menu is
@@ -2151,10 +2719,6 @@ struct PlayerView: View {
     // disappear, or an inactivity expiry — chrome can never
     // stick visible forever.
     @State private var menuOpen = false
-    /// When a menu last closed: the Menu press that dismissed
-    /// it may reach onExitCommand after focus already returned
-    /// (clearing menuOpen), so one exit command right after a
-    /// close is swallowed instead of hiding the chrome.
     /// Last remote press (type + time) from the press observer;
     /// validates menu-open inference (Select just before focus
     /// left the anchor = menu opened; arrows = focus moved).
@@ -2186,9 +2750,11 @@ struct PlayerView: View {
     @State private var didHandleEnd = false
     @State private var engineMountGeneration = 0
     /// THE single focus owner for the whole player
-    /// (build 43, items 6+10): remux control bar,
-    /// below-bar menus, close, skip pill (13) and the
-    /// hidden anchor (14) all live in this one
+    /// (build 43, items 6+10; build 44 remap, no play
+    /// button): 0 timeline, 1 previous, 2 back-10,
+    /// 3 forward-10, 4 next, 5 audio, 6 subtitles,
+    /// 7 source, 8 subtitle-file, 9 close, 10 skip
+    /// pill, 11 hidden anchor — all in this one
     /// FocusState, handed to RemuxPlayerView as a
     /// binding. No second Bool focus state competes
     /// with it, so focus can never be in two places.
@@ -2198,6 +2764,17 @@ struct PlayerView: View {
     /// first frame; nil = title-text fallback.
     @State private var logoImage: UIImage?
     @State private var logoLoadedURL: String?
+    /// Start badge (item 11): resolution + audio, first
+    /// seconds of the episode only.
+    @State private var startBadgeVisible = false
+    @State private var startBadgeLabel = ""
+    @State private var startBadgeTask: Task<Void, Never>?
+    /// Diagnostics overlay (Settings toggle, off by
+    /// default): last press / skip-seek samples, written
+    /// ONLY while the toggle is on.
+    @State private var diagLastPress = "-"
+    @State private var diagSeekSample = "seek=- t1=- t2=-"
+    @State private var diagSeekTask: Task<Void, Never>?
 
     private var traktIdentity: TraktIdentity? {
         TraktIdentity.parse(videoID: request.videoID,
@@ -2209,6 +2786,164 @@ struct PlayerView: View {
             ?? PlayerEngineSelector.select(
                 for: request.stream,
                 preference: store.settings.playerPreference)
+    }
+
+    /// Diagnostics overlay switch (Settings, another
+    /// agent's toggle). Read live; off = no overlay and
+    /// no diagnostic state writes anywhere below.
+    private var diagnosticsEnabled: Bool {
+        UserDefaults.standard
+            .bool(forKey: "wamdaDiagnosticsOverlay")
+    }
+
+    private func noteDiagPress(_ code: String) {
+        guard diagnosticsEnabled else { return }
+        diagLastPress = code + "@f"
+            + (playerFocus.map(String.init) ?? "-")
+    }
+
+    /// Sample the playhead 1 s and 2 s after a skip seek
+    /// (diagnostics only; the seek itself is unchanged).
+    private func noteDiagSkipSeek(target: Double) {
+        guard diagnosticsEnabled, target.isFinite else {
+            return
+        }
+        diagSeekTask?.cancel()
+        diagSeekSample = "seek=\(Int(target)) t1=- t2=-"
+        diagSeekTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            let t1 = Int(currentSeconds)
+            diagSeekSample = "seek=\(Int(target))"
+                + " t1=\(t1) t2=-"
+            try? await Task.sleep(
+                nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            diagSeekSample = "seek=\(Int(target))"
+                + " t1=\(t1) t2=\(Int(currentSeconds))"
+        }
+    }
+
+    /// Why a skip-pill focus steal would / would not be
+    /// allowed right now, mirroring skipStealAllowed's
+    /// conditions in order (diagnostics only; the steal
+    /// behaviour itself is untouched, batch 2).
+    private var diagStealCode: String {
+        guard let segment = activeSkipSegment else {
+            return "blocked:no-seg"
+        }
+        guard skipPillIsManual(segment) else {
+            return "blocked:auto"
+        }
+        if showTools { return "blocked:tools" }
+        if menuOpen { return "blocked:menu" }
+        if showSubtitlePanel { return "blocked:panel" }
+        if isExiting { return "blocked:exiting" }
+        if !controlsVisible { return "allowed:chrome-hidden" }
+        if playerFocus == 11 || playerFocus == nil {
+            return "allowed:anchor"
+        }
+        if engine == .native {
+            return "blocked:native-chrome"
+        }
+        if playerFocus == 0 && !book.userNavigatedBar {
+            return "allowed:initial"
+        }
+        return book.userNavigatedBar
+            ? "blocked:navigated" : "blocked:focus"
+    }
+
+    /// Photographable diagnostic codes, top-trailing
+    /// (physical right). Codes/numbers only — never
+    /// URLs, tokens or titles.
+    private var diagnosticsOverlay: some View {
+        let skip = activeSkipSegment.map {
+            "\($0.kind.rawValue)@\(Int($0.targetSeconds))"
+        } ?? "-"
+        return VStack(alignment: .trailing, spacing: 2) {
+            Text("DIAG eng=\(engine.rawValue)"
+                 + " chrome=\(controlsVisible ? 1 : 0)"
+                 + " menu=\(menuOpen ? 1 : 0)"
+                 + " tools=\(showTools ? 1 : 0)"
+                 + " panel=\(showSubtitlePanel ? 1 : 0)"
+                 + " paused=\(isPaused ? 1 : 0)")
+            Text("focus="
+                 + (playerFocus.map(String.init) ?? "-")
+                 + " last=\(diagLastPress)")
+            Text("skip=\(skip) steal=\(diagStealCode)")
+            Text("\(diagSeekSample)"
+                 + " t=\(Int(currentSeconds))"
+                 + "/\(Int(durationSeconds))")
+        }
+        .font(.system(size: 20, weight: .semibold,
+                      design: .monospaced))
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.78))
+        .clipShape(RoundedRectangle(cornerRadius: 12,
+                                    style: .continuous))
+        .padding(.top, 56)
+        .padding(.trailing, 60)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topTrailing)
+        .environment(\.layoutDirection, .leftToRight)
+        .allowsHitTesting(false)
+    }
+
+    /// Start badge (item 11): resolution + audio ONLY,
+    /// top-left (physical), non-focusable, ~4 s at the
+    /// first episode start, then gone for the session.
+    private var startBadge: some View {
+        Text(startBadgeLabel)
+            .font(.readex(size: 24, weight: .semibold))
+            .foregroundColor(.white)
+            .shadow(color: .black.opacity(0.8),
+                    radius: 6, y: 1)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
+            .playerSolid(cornerRadius: 999)
+            .padding(.top, 56)
+            // Leading 150 clears the close X, which sits
+            // at the physical left in Arabic (RTL top bar).
+            .padding(.leading, 150)
+            .frame(maxWidth: .infinity,
+                   maxHeight: .infinity,
+                   alignment: .topLeading)
+            .environment(\.layoutDirection, .leftToRight)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+    }
+
+    /// Show the start badge once, at first progress.
+    /// Labels are title-derived, so they carry the same
+    /// honest "(source)" mark as the stats overlay; no
+    /// measured resolution is available this early on
+    /// either engine without the stats pipeline.
+    private func showStartBadgeOnce() {
+        guard !book.startBadgeShown, !request.isTrailer,
+              !isExiting else { return }
+        book.startBadgeShown = true
+        let info = StreamParser.parse(request.stream)
+        let label = [info.qualityLabel, info.audioLabel]
+            .filter { !$0.isEmpty }
+            .map { $0 + " (source)" }
+            .joined(separator: " \u{2022} ")
+        guard !label.isEmpty else { return }
+        startBadgeLabel = label
+        withAnimation(.easeOut(duration: 0.25)) {
+            startBadgeVisible = true
+        }
+        startBadgeTask?.cancel()
+        startBadgeTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.4)) {
+                startBadgeVisible = false
+            }
+        }
     }
 
     var body: some View {
@@ -2224,12 +2959,29 @@ struct PlayerView: View {
             RemotePressObserver { type in
                 book.lastRemotePressType = type
                 book.lastRemotePressAt = Date()
+                noteDiagPress(
+                    type == .select ? "select"
+                    : type == .playPause ? "playPause"
+                    : type == .upArrow ? "up"
+                    : type == .downArrow ? "down"
+                    : type == .leftArrow ? "left"
+                    : type == .rightArrow ? "right"
+                    : "press")
                 if menuOpen {
                     // Browsing inside an open menu is
                     // activity: it extends the menu-open
                     // expiry, and the chrome is already
-                    // pinned by setMenuOpen.
+                    // pinned by setMenuOpen. Build 44,
+                    // item 8: the inference can never
+                    // stick over hidden chrome — if the
+                    // chrome is somehow gone, the state
+                    // is stale by definition: zero it
+                    // and bring the bar back.
                     book.lastMenuActivityAt = Date()
+                    if !controlsVisible {
+                        clearMenuOpen()
+                        showControls()
+                    }
                     return
                 }
                 if type == .upArrow || type == .downArrow
@@ -2316,6 +3068,10 @@ struct PlayerView: View {
                         seekNonce: remuxSeekNonce,
                         subtitleSelectionName: subtitleSelectionName,
                         subtitleSelectionNonce: subtitleSelectionNonce,
+                        subtitleDriftRate: subtitleDriftRate,
+                        subtitleDriftAnchorSeconds:
+                            subtitleDriftAnchorSeconds,
+                        subtitleOffNonce: subtitleOffNonce,
                         onSubtitleTracks: { labels, active in
                             if embeddedSubtitleLabels != labels {
                                 embeddedSubtitleLabels = labels
@@ -2342,6 +3098,9 @@ struct PlayerView: View {
                         },
                         onSubtitleFileTap: {
                             toggleSubtitlePanel()
+                        },
+                        onSubtitlePickerTap: {
+                            openSubtitlePicker(returnTo: .bar)
                         },
                         subtitleFileFocusNonce:
                             subtitleFileFocusNonce,
@@ -2380,7 +3139,7 @@ struct PlayerView: View {
                 // its focus ring framed the picture.
                 .buttonStyle(WamdaScaleFocusButtonStyle(
                     scale: 1.0, glassBorder: false))
-                .focused($playerFocus, equals: 14)
+                .focused($playerFocus, equals: 11)
                 .opacity(0.01)
                 // Move handling lives ONLY on this hidden anchor:
                 // a player-wide onMoveCommand competed with focus
@@ -2427,6 +3186,21 @@ struct PlayerView: View {
             if showSubtitlePanel, controlsVisible, !isExiting {
                 subtitleFilePanel
             }
+            if let subtitlePickerSnapshot, !isExiting {
+                // Frozen snapshot + Equatable view: the
+                // 1 s clock rebuilds the host, not this.
+                SubtitlePickerView(
+                    snapshot: subtitlePickerSnapshot,
+                    onSelect: { entry in
+                        selectSubtitlePickerEntry(entry)
+                    },
+                    onClose: {
+                        closeSubtitlePicker(refocus: true)
+                    })
+                    .equatable()
+                    .id(subtitlePickerSnapshot.id)
+                    .transition(.opacity)
+            }
             if showStats, controlsVisible,
                !showTools, !store.cinemaModeActive { statsOverlay }
             // Remux shows remaining / ends-at in the row under
@@ -2465,6 +3239,9 @@ struct PlayerView: View {
                 finishTimeBadge
                     .opacity(controlsVisible ? 1 : 0)
             }
+            if startBadgeVisible, !isExiting {
+                startBadge
+            }
             // Exit fade: picture + chrome dissolve to black
             // over 0.25 s before teardown/dismissal, so
             // leaving an episode never cuts abruptly to a
@@ -2502,10 +3279,15 @@ struct PlayerView: View {
                 }
                 .padding(.bottom, 120)
             }
+            if diagnosticsEnabled {
+                diagnosticsOverlay
+            }
         }
         .background(Color.black)
-        // Menu first hides the chrome, a second Menu (chrome
-        // already hidden) exits. No player-wide onMoveCommand:
+        // Back (build 44, item 9): an open menu / panel /
+        // tools closes, once; otherwise one press exits
+        // directly, bar visible or not. No player-wide
+        // onMoveCommand:
         // it competed with transport focus movement; showing
         // the bar is driven by focus changes, button presses,
         // play/pause, and the hidden anchor's move handler.
@@ -2516,27 +3298,54 @@ struct PlayerView: View {
             if engine == .remux { togglePlayNonce += 1 }
         }
         .onExitCommand {
+            noteDiagPress("menu")
             guard !isExiting else { return }
-            // Menu press while a Menu is open dismisses the
-            // Menu (system); it must not also hide the chrome
-            // under it — that teardown/rebuild was the flicker
-            // loop. Focus returning clears menuOpen, so the
-            // next Menu press hides/exits as before.
-            guard !menuOpen else { return }
-            if Date().timeIntervalSince(book.lastMenuClosedAt) < 0.8 {
-                book.lastMenuClosedAt = .distantPast
+            // Build 44, items 5+8+9: Back with the
+            // subtitle picker open closes only the picker
+            // and returns focus to its subtitle button.
+            if subtitlePickerSnapshot != nil
+                || subtitlePickerPending {
+                closeSubtitlePicker(refocus: true)
+                return
+            }
+            // Back with a menu open closes THAT only,
+            // once. Zeroing the inferred state here
+            // (instead of swallowing the press) means it
+            // can never stick, and re-arming via
+            // showControls restarts the auto-hide.
+            if menuOpen {
+                clearMenuOpen()
+                if controlsVisible { showControls() }
                 return
             }
             if showSubtitlePanel {
                 closeSubtitlePanel(refocus: true)
-            } else if showTools || controlsVisible {
-                hideControls()
+            } else if showTools {
+                showTools = false
+                // Focus was inside the panel; land back
+                // on the viewer's bar position (remux).
+                // Native focus is AVKit's, untouched.
+                if engine == .remux {
+                    playerFocus = book.lastBarFocus
+                        .flatMap { (0...9).contains($0)
+                            ? $0 : nil } ?? 0
+                }
+                showControls()
             } else {
+                // Mid-episode: exit directly on one press,
+                // regardless of bar visibility.
                 exitPlayer { dismiss() }
             }
         }
         .onChange(of: isPaused) { paused in
-            if paused { showControls() }
+            if paused {
+                showControls()
+                // Resume plumbing: pausing (remote toggle
+                // on either engine, watchdog, end) saves
+                // the position immediately, bypassing the
+                // recordProgress write throttle.
+                flushProgressWrite()
+            }
         }
         .onChange(of: activeSkipSegment?.kind) { kind in
             // Build 43, items 6+10: the pill takes focus
@@ -2552,11 +3361,13 @@ struct PlayerView: View {
                 // Pill hid: restore the pre-pill focus
                 // value (or the saved bar position), never
                 // a forced timeline/zero.
-                if playerFocus == 13 {
+                if playerFocus == 10 {
+                    let restore = [book.preSkipFocus,
+                                   book.lastBarFocus]
+                        .compactMap { $0 }
+                        .first { (0...9).contains($0) }
                     playerFocus = controlsVisible
-                        ? (book.preSkipFocus
-                           ?? book.lastBarFocus ?? 0)
-                        : 14
+                        ? (restore ?? 0) : 11
                 }
                 book.preSkipFocus = nil
                 return
@@ -2576,7 +3387,7 @@ struct PlayerView: View {
             // Track the viewer's bar position for
             // hide/show restore (item 6). Skip pill and
             // hidden anchor are not bar positions.
-            if let focus, focus != 13, focus != 14 {
+            if let focus, focus != 10, focus != 11 {
                 book.lastBarFocus = focus
             }
         }
@@ -2613,11 +3424,19 @@ struct PlayerView: View {
                 && !store.cinemaModeActive
             chosenSubtitleURL = request.preferredSubtitleURL
             subtitleSelectionName = request.preferredSubtitleTrackName
-            // Saved offset (item 9): source-keyed entry
-            // first (manual stamp honoured), legacy
-            // per-video value as read fallback. Cap 15 s.
-            subtitleOffsetMs = SubtitleOffsetStore.clamped(
-                initialSavedSubtitleOffsetMs())
+            // Saved offset (item 7a): ONLY the entry saved
+            // for this exact chosen file. No legacy
+            // per-video value, no global setting, no
+            // learned release-group offset is inherited;
+            // an unknown/automatic source starts at zero
+            // and the pipeline applies the exact entry
+            // (or zero) when the source becomes known.
+            if let chosen = request.subtitles.first(
+                where: { $0.url == chosenSubtitleURL }) {
+                resetSubtitleOffset(external: chosen)
+            } else {
+                resetSubtitleOffsetToZero()
+            }
             audioOffsetMs = min(max(store.audioOffsetMs(
                 videoID: request.videoID), -5000), 5000)
             // Resume-after-complete: a stored fraction at/over
@@ -2668,6 +3487,8 @@ struct PlayerView: View {
             cancelSkipFocusSteal()
             book.logoGeneration += 1
             failureMessageTask?.cancel()
+            startBadgeTask?.cancel()
+            diagSeekTask?.cancel()
             subtitleToastTask?.cancel()
             subtitleSyncTask?.cancel()
             subtitleVerificationTask?.cancel()
@@ -2761,22 +3582,29 @@ struct PlayerView: View {
         showControls()
     }
 
-    /// Write the latest fraction now (exit/fallback), bypassing
-    /// the recordProgress write throttle.
+    /// Write the latest position now (pause/exit/fallback),
+    /// bypassing the recordProgress write throttle.
+    /// Seconds + duration ride along (resume plumbing) so
+    /// resume never has to reconstruct seconds from a
+    /// fraction × a possibly-wrong runtime; a cleared
+    /// (completed) point writes 0/0.
     private func flushProgressWrite() {
         guard !request.isTrailer, durationSeconds > 0,
               book.lastFraction.isFinite, book.lastFraction > 0,
               book.lastFraction != book.lastWrittenFraction else { return }
         book.lastWrittenFraction = book.lastFraction
         book.lastProgressWriteAt = Date()
+        // Auto-watched at the ~90% threshold (item 7) also
+        // clears the resume point: exiting on the credits
+        // must not leave a continue-watching entry behind
+        // alongside the watched eye.
+        let cleared = book.lastFraction >= 0.95
+            || didMarkWatched
         store.setProgress(
             videoID: request.videoID,
-            // Auto-watched at the ~90% threshold (item 7) also
-            // clears the resume point: exiting on the credits
-            // must not leave a continue-watching entry behind
-            // alongside the watched eye.
-            fraction: book.lastFraction >= 0.95 || didMarkWatched
-                ? 0 : book.lastFraction,
+            fraction: cleared ? 0 : book.lastFraction,
+            seconds: cleared ? 0 : book.resumeSeconds,
+            duration: cleared ? 0 : durationSeconds,
             metaID: request.metaID, type: request.type,
             name: request.title, poster: request.poster)
     }
@@ -2879,11 +3707,13 @@ struct PlayerView: View {
             withAnimation(.easeOut(duration: 0.25)) {
                 controlsVisible = true
             }
-            if playerFocus == 14 || playerFocus == nil {
+            if playerFocus == 11 || playerFocus == nil {
                 let restore = book.lastBarFocus
+                    .flatMap { (0...9).contains($0)
+                        ? $0 : nil }
                 DispatchQueue.main.async {
                     guard controlsVisible, !isExiting,
-                          playerFocus == 14
+                          playerFocus == 11
                             || playerFocus == nil
                     else { return }
                     // Skip pill showing and focus was the
@@ -2906,12 +3736,19 @@ struct PlayerView: View {
         }
         book.controlsHideTask?.cancel()
         // No hide timer at all while a menu (or the
-        // subtitle-file panel / tools) is open.
+        // subtitle-file panel / tools) is open — that
+        // guard is the anti-flicker pin (item 8).
         guard !menuOpen, !showSubtitlePanel, !showTools
         else { return }
         book.controlsHideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled, !showTools, !isPaused,
+            // Build 44, item 8: the bar hides on the
+            // timer INCLUDING while paused, and any
+            // press brings it back (press observer /
+            // hidden anchor / play-pause). Only an open
+            // menu/panel/tools or the both-failed retry
+            // surface pins it.
+            guard !Task.isCancelled, !showTools,
                   !menuOpen, !showSubtitlePanel,
                   !bothEnginesFailed else { return }
             hideControls()
@@ -2923,7 +3760,7 @@ struct PlayerView: View {
     /// tools subtitle-file menu) shortly after a Select
     /// press, while chrome is visible. Anything else
     /// (arrow focus moves, chrome hiding, skip-pill focus
-    /// landing — focus value 13, reported as a landing,
+    /// landing — focus value 10, reported as a landing,
     /// not a departure to nowhere) is not a menu opening
     /// and must not pin the chrome. Closing is reported
     /// on focus return / selection; clearMenuOpen also
@@ -2933,6 +3770,15 @@ struct PlayerView: View {
     /// only the deleted shield/consumed guards are gone,
     /// because focus now really is where it reports.)
     private func setMenuOpen(_ open: Bool) {
+        // The subtitle picker pins the chrome itself
+        // (menuOpen) with no expiry watchdog; focus
+        // leaving/returning to the bar anchor while it
+        // opens/closes must not start the menu-open
+        // inference or its 75 s expiry under it.
+        if subtitlePickerSnapshot != nil
+            || subtitlePickerPending {
+            return
+        }
         if open {
             guard controlsVisible, !isExiting else { return }
             if !menuOpen {
@@ -2967,21 +3813,24 @@ struct PlayerView: View {
     /// Safety net: a menu-open inference whose focus never
     /// returns (focus stolen by another surface, system
     /// dismissed the menu without restoring focus) expires
-    /// after 75 s without a remote press, and chrome
-    /// auto-hide resumes. Browsing a menu presses arrows,
-    /// which extend the deadline, so a genuinely open
-    /// menu is never cut.
+    /// after 30 s without a remote press (build 44,
+    /// item 8: shortened from 75 s so a stuck inference
+    /// cannot pin the chrome), and chrome auto-hide
+    /// resumes. Browsing a menu presses arrows, which
+    /// extend the deadline, so a genuinely open menu is
+    /// never cut while it is being used; Back also
+    /// zeroes the state immediately (onExitCommand).
     private func startMenuExpiryWatchdog() {
         book.menuExpiryTask?.cancel()
         book.menuExpiryTask = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(
-                    nanoseconds: 5_000_000_000)
+                    nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled, menuOpen else { return }
                 let idle = Date().timeIntervalSince(
                     max(book.lastMenuActivityAt,
                         book.menuOpenSince))
-                if idle > 75 {
+                if idle > 30 {
                     clearMenuOpen()
                     if controlsVisible, !isExiting {
                         showControls()
@@ -3008,7 +3857,7 @@ struct PlayerView: View {
               !showTools, !menuOpen, !showSubtitlePanel,
               !isExiting else { return false }
         if !controlsVisible { return true }
-        if playerFocus == 14 || playerFocus == nil {
+        if playerFocus == 11 || playerFocus == nil {
             return true
         }
         if engine == .native { return false }
@@ -3018,13 +3867,13 @@ struct PlayerView: View {
     /// Take skip-pill focus now, remembering where focus
     /// was so the pill hiding restores it (item 10).
     private func takeSkipFocus() {
-        if playerFocus != 13, playerFocus != 14,
+        if playerFocus != 10, playerFocus != 11,
            let current = playerFocus {
             book.preSkipFocus = current
         } else if book.preSkipFocus == nil {
             book.preSkipFocus = book.lastBarFocus
         }
-        playerFocus = 13
+        playerFocus = 10
     }
 
     /// Focus the skip pill shortly after it appears /
@@ -3099,17 +3948,21 @@ struct PlayerView: View {
         subtitleOffsetMs = SubtitleOffsetStore.clamped(
             subtitleOffsetMs + delta)
         manualSubtitleOffsetAdjusted = true
+        subtitleOffsetSourceKey = currentSubtitleSourceKey()
         let activeFile = request.subtitles.first {
             $0.url == chosenSubtitleURL
                 || $0.trackName == subtitleSelectionName
         }
+        // Source/token preference only (item 7a): the
+        // learned store must not carry an offset into
+        // another source or session. The manual stamp
+        // itself lives in the source-keyed store below.
         SubtitleLearningStore.record(
             groupKey: SubtitleLearningStore.groupKey(
                 metaID: request.metaID,
                 stream: request.stream),
             subtitle: activeFile,
-            offsetMs: subtitleOffsetMs,
-            manualOffset: true)
+            offsetMs: nil)
         SubtitleOffsetStore.record(
             key: currentSubtitleSourceKey(),
             offsetMs: subtitleOffsetMs, manual: true)
@@ -3141,52 +3994,67 @@ struct PlayerView: View {
                 stream: request.stream)
     }
 
-    /// Offset to start the session with: source-keyed
-    /// saved value (manual stamp arms the no-fight flag),
-    /// else the legacy per-video value, else the learned
-    /// release-group offset.
-    private func initialSavedSubtitleOffsetMs() -> Int {
-        let key = currentSubtitleSourceKey()
-        if let entry = SubtitleOffsetStore.entry(for: key) {
-            if entry.manual {
-                manualSubtitleOffsetAdjusted = true
-            }
-            return entry.offsetMs
-        }
-        let legacy = store.subtitleOffsetMs(
-            videoID: request.videoID)
-        if legacy != 0 { return legacy }
-        let learned = SubtitleLearningStore.learning(
-            for: SubtitleLearningStore.groupKey(
+    /// Offset on source switch (item 7a): ZERO, except
+    /// the entry saved for that exact source. The legacy
+    /// per-video value, the global setting and the
+    /// learned release-group offset never seed a source
+    /// again — that inheritance was the "sync says done
+    /// but the delay stayed / moved" bug. A manual
+    /// adjustment made this session for the SAME source
+    /// identity stands (re-sync must not fight it), and
+    /// the manual per-source stamp is preserved in the
+    /// store either way.
+    private func resetSubtitleOffset(
+        external subtitle: AddonSubtitle) {
+        applyExactSourceOffset(
+            key: SubtitleOffsetStore.sourceKey(
                 metaID: request.metaID,
-                stream: request.stream))
-        if let learnedOffset = learned?.offsetMs {
-            if learned?.manualOffset == true {
-                manualSubtitleOffsetAdjusted = true
-            }
-            return learnedOffset
-        }
-        return legacy
+                videoID: request.videoID,
+                subtitle: subtitle),
+            allowAutoEntry: true)
     }
 
-    /// Apply a saved source-keyed offset when the active
-    /// subtitle source becomes known/changes. A manual
-    /// stamp always wins and disarms auto-offset; an auto
-    /// saved value only seeds an untouched session.
-    private func applySavedOffsetForCurrentSource() {
-        guard let entry = SubtitleOffsetStore.entry(
-            for: currentSubtitleSourceKey()) else { return }
-        if entry.manual {
-            manualSubtitleOffsetAdjusted = true
-            if subtitleOffsetMs != entry.offsetMs {
-                subtitleOffsetMs = entry.offsetMs
-                persistOffsets()
-            }
-        } else if !manualSubtitleOffsetAdjusted,
-                  subtitleOffsetMs == 0 {
-            subtitleOffsetMs = entry.offsetMs
-            persistOffsets()
+    /// Embedded tracks never inherit an offset (item
+    /// 7a): only this exact track's own manual stamp
+    /// applies; an auto entry, legacy, global or
+    /// learned value never does.
+    private func resetSubtitleOffset(embeddedLabel: String) {
+        applyExactSourceOffset(
+            key: SubtitleOffsetStore.embeddedKey(
+                metaID: request.metaID,
+                videoID: request.videoID,
+                label: embeddedLabel),
+            allowAutoEntry: false)
+    }
+
+    private func resetSubtitleOffsetToZero() {
+        subtitleOffsetMs = 0
+        manualSubtitleOffsetAdjusted = false
+        subtitleOffsetSourceKey = nil
+        subtitleDriftRate = 0
+        persistOffsets()
+    }
+
+    private func applyExactSourceOffset(
+        key: String, allowAutoEntry: Bool) {
+        if key == subtitleOffsetSourceKey,
+           manualSubtitleOffsetAdjusted {
+            // Same source, viewer's hand on it: keep the
+            // session value (and any verified drift).
+            return
         }
+        let entry = SubtitleOffsetStore.entry(for: key)
+        if let entry, entry.manual || allowAutoEntry {
+            subtitleOffsetMs = SubtitleOffsetStore.clamped(
+                entry.offsetMs)
+            manualSubtitleOffsetAdjusted = entry.manual
+        } else {
+            subtitleOffsetMs = 0
+            manualSubtitleOffsetAdjusted = false
+        }
+        subtitleOffsetSourceKey = key
+        subtitleDriftRate = 0
+        persistOffsets()
     }
 
     private func hideControls() {
@@ -3210,7 +4078,7 @@ struct PlayerView: View {
            skipPillIsManual(segment) {
             takeSkipFocus()
         } else {
-            playerFocus = 14
+            playerFocus = 11
         }
         withAnimation(.easeOut(duration: 0.25)) {
             controlsVisible = false
@@ -3322,59 +4190,10 @@ struct PlayerView: View {
     /// as the Home banner). Nil without a token or id;
     /// never blocks playback.
     private func fetchTMDBLogoURL() async -> String? {
-        guard let token = DiscoveryService.tmdbToken(),
-              let metaID = request.metaID
-        else { return nil }
-        let isSeries = ["series", "tv", "show"]
-            .contains(request.type.lowercased())
-        guard let tmdbID = await DiscoveryService
-            .resolveTMDBID(
-                metaID: metaID,
-                type: isSeries ? "series" : "movie",
-                token: token),
-              (1...999_999_999).contains(tmdbID),
-              let json = await DiscoveryService.tmdbGET(
-                path: "/\(isSeries ? "tv" : "movie")"
-                    + "/\(tmdbID)/images"
-                    + "?include_image_language=ar,en,null",
-                token: token),
-              let logos = json["logos"]
-                as? [[String: Any]],
-              !logos.isEmpty else { return nil }
-        func languageRank(_ logo: [String: Any]) -> Int {
-            switch logo["iso_639_1"] as? String {
-            case "ar": return 0
-            case "en": return 1
-            case nil: return 2
-            default: return 3
-            }
-        }
-        let best = logos.sorted { a, b in
-            let rankA = languageRank(a)
-            let rankB = languageRank(b)
-            if rankA != rankB { return rankA < rankB }
-            let voteA = (a["vote_average"] as? NSNumber)?
-                .doubleValue ?? 0
-            let voteB = (b["vote_average"] as? NSNumber)?
-                .doubleValue ?? 0
-            if voteA != voteB { return voteA > voteB }
-            let widthA = (a["width"] as? NSNumber)?
-                .intValue ?? 0
-            let widthB = (b["width"] as? NSNumber)?
-                .intValue ?? 0
-            return widthA > widthB
-        }.first
-        guard let path = best?["file_path"] as? String,
-              path.hasPrefix("/"), path.count <= 300,
-              !path.contains(".."), !path.contains("?"),
-              !path.contains("#"),
-              path.allSatisfy({
-                  $0.isLetter || $0.isNumber
-                      || "/._-".contains($0)
-              }) else { return nil }
-        // w1280: the same variant ClearLogoArtwork
-        // resolves TMDB logos to, so cache keys agree.
-        return "https://image.tmdb.org/t/p/w1280" + path
+        // Build 44, item 2: shared w780 fetch (detail
+        // warm, Home banner and player one cache key).
+        await LogoArtwork.fetchTMDBLogoURL(
+            metaID: request.metaID, type: request.type)
     }
 
     /// Native path has no host-visible video-format publisher, so
@@ -3602,8 +4421,8 @@ struct PlayerView: View {
                                 .foregroundColor(.white)
                         }
                         .buttonStyle(PlayerFocusButtonStyle(
-                            cornerRadius: 999, scale: 1.06))
-                        .focused($playerFocus, equals: 13)
+                            cornerRadius: 999, scale: 1.18))
+                        .focused($playerFocus, equals: 10)
                         .id(segment.kind)
                     }
                     .frame(maxWidth: PlayerChromeLayout.barMaxWidth)
@@ -3680,6 +4499,7 @@ struct PlayerView: View {
         guard segment.targetSeconds > currentSeconds + 0.5
         else { return }
         seekPlayback(to: segment.targetSeconds)
+        noteDiagSkipSeek(target: segment.targetSeconds)
     }
 
     /// First-progress application of a skip stored before
@@ -3880,6 +4700,13 @@ struct PlayerView: View {
         subtitleVerificationTask?.cancel()
         let generation = playbackGeneration
         subtitleSyncTask = Task {
+            // Auto-sync is deferred while the picker is
+            // open (item 5): its snapshot/selection must
+            // not change under the viewer's focus. A
+            // picker selection closes the picker first,
+            // so its own sync never waits.
+            guard await waitForSubtitlePickerClosed(
+                generation: generation) else { return }
             await syncSubtitles(
                 explicitEmbeddedLabel: explicitEmbeddedLabel,
                 generation: generation)
@@ -3933,10 +4760,25 @@ struct PlayerView: View {
                     .embeddedSubtitleLabels()
                 if !selected {
                     outcome = .unverified
-                } else if subtitleOffsetMs != 0 {
-                    outcome = .offsetUnsupported
                 } else {
-                    outcome = .synced
+                    // Embedded: no inherited offset ever
+                    // (item 7a) — only this track's own
+                    // manual stamp, which the fast engine
+                    // cannot apply and must say so. With
+                    // no stamp the honest message is
+                    // "embedded, no sync needed", never a
+                    // measured-sync claim.
+                    if let explicitEmbeddedLabel {
+                        resetSubtitleOffset(
+                            embeddedLabel:
+                                explicitEmbeddedLabel)
+                        activeSubtitleLabel =
+                            explicitEmbeddedLabel
+                    } else {
+                        resetSubtitleOffsetToZero()
+                    }
+                    outcome = subtitleOffsetMs != 0
+                        ? .offsetUnsupported : .embedded
                 }
             }
         }
@@ -3965,13 +4807,14 @@ struct PlayerView: View {
         if let explicitEmbeddedLabel {
             subtitleSelectionName = explicitEmbeddedLabel
             subtitleSelectionNonce += 1
+            resetSubtitleOffset(
+                embeddedLabel: explicitEmbeddedLabel)
             let active = await waitForActiveSubtitle(
                 matching: explicitEmbeddedLabel)
-            if active { applySavedOffsetForCurrentSource() }
-            // Embedded = same release as the video, track
-            // confirmed active, offset applied by the
-            // overlay: that is a verified sync.
-            return active ? .synced : .unverified
+            // Embedded = same release as the video, but
+            // nothing was measured (item 7a): announce
+            // embedded/no-sync-needed, never "synced".
+            return active ? .embedded : .unverified
         }
         // Manual / remembered file: the user's choice
         // outranks every automatic layer, but it is still
@@ -3982,7 +4825,7 @@ struct PlayerView: View {
                where: { $0.url == chosenSubtitleURL }) {
             subtitleSelectionName = chosen.trackName
             subtitleSelectionNonce += 1
-            applySavedOffsetForCurrentSource()
+            resetSubtitleOffset(external: chosen)
             async let fileOK = verifySubtitleFile(chosen)
             async let activeOK = waitForActiveSubtitle(
                 matching: chosen.trackName)
@@ -4046,8 +4889,8 @@ struct PlayerView: View {
             subtitleSelectionName = plain
             subtitleSelectionNonce += 1
             if await waitForActiveSubtitle(matching: plain) {
-                applySavedOffsetForCurrentSource()
-                return .synced
+                resetSubtitleOffset(embeddedLabel: plain)
+                return .embedded
             }
             // Embedded selection did not take: fall
             // through to the external pipeline.
@@ -4076,36 +4919,29 @@ struct PlayerView: View {
                 let active = await waitForActiveSubtitle(
                     matching: fallback)
                 if active {
-                    applySavedOffsetForCurrentSource()
+                    resetSubtitleOffset(
+                        embeddedLabel: fallback)
                 }
-                return active ? .synced : .unverified
+                return active ? .embedded : .unverified
             }
             if let activeSubtitleLabel,
                isEmbeddedLabel(activeSubtitleLabel),
                wamdaLanguageMatches(activeSubtitleLabel,
                                     preferred: language) {
-                applySavedOffsetForCurrentSource()
-                return .synced
+                resetSubtitleOffset(
+                    embeddedLabel: activeSubtitleLabel)
+                return .embedded
             }
             return .unverified
         }
 
-        // Provisional best, shown immediately. A learned
-        // offset applies up front only when the viewer
-        // has no manual stamp / offset of their own.
-        if let learnedOffset = learned?.offsetMs,
-           subtitleOffsetMs == 0,
-           !manualSubtitleOffsetAdjusted,
-           learned?.manualOffset != true,
-           learned?.source == nil
-            || learned?.source == provisional.subtitle.source {
-            subtitleOffsetMs = SubtitleOffsetStore.clamped(
-                learnedOffset)
-            persistOffsets()
-        }
+        // Provisional best, shown immediately. NO learned
+        // offset seeds it (item 7a): zero, except the
+        // entry saved for this exact file. Learning
+        // still boosts candidate scoring above.
         subtitleSelectionName = provisional.subtitle.trackName
         subtitleSelectionNonce += 1
-        applySavedOffsetForCurrentSource()
+        resetSubtitleOffset(external: provisional.subtitle)
         async let fileOK = verifySubtitleFile(
             provisional.subtitle)
         async let activeOK = waitForActiveSubtitle(
@@ -4134,21 +4970,25 @@ struct PlayerView: View {
         return nil
     }
 
-    /// Layer (c): download the top candidates (and the
-    /// best external English file as timing reference,
-    /// when the preferred language is not English) in
-    /// parallel, parse cue timings, score sanity + onset
-    /// correlation, then keep or swap once and auto-apply
-    /// the computed offset (cap 15 s). Sets the FINAL
-    /// toast on every path (item 9): synced only on a
-    /// strong correlation, no significant drift, and the
-    /// offset actually in effect (auto-applied, already
-    /// correct, or the viewer's manual stamp standing).
+    /// Layer (c): download the top candidates plus up
+    /// to two independent English timing references
+    /// (release-name matched, SDH/forced excluded) in
+    /// parallel, parse cue timings, score sanity +
+    /// onset correlation, then keep or swap once.
+    /// Auto-offset rules (item 7a): NO offset unless a
+    /// truly strong correlation (>= 0.60, raised from
+    /// 0.35) AND, where a second usable reference
+    /// exists, two-reference agreement on offset and
+    /// drift slope. Otherwise the offset is zero (a
+    /// measured failure also clears the stale auto
+    /// entry for that exact source; a manual stamp is
+    /// never touched) and the honest unverified message
+    /// shows. Drift-rate correction applies only on a
+    /// strong match over a wide span, rate capped.
     /// Honest limit: embedded-English cues / speech
     /// activity are not exposed by AetherEngine, so
-    /// without an English external reference there is no
-    /// strong match to claim — unverified, manual offset
-    /// offered, no invented offset.
+    /// without an external reference there is no strong
+    /// match to claim.
     private func verifySubtitleCandidates(
         _ candidates: [SubtitleCandidateAnalysis],
         provisional: AddonSubtitle,
@@ -4161,20 +5001,19 @@ struct PlayerView: View {
                   !isExiting else { return }
             showSubtitleToast(outcome)
         }
-        let startedAt = Date()
+        var startedAt = Date()
         let duration = durationSeconds
         let playhead = currentSeconds
 
-        var referenceSubtitle: AddonSubtitle? = nil
-        if language != "en" {
-            referenceSubtitle = await BestSubtitlePipeline
-                .bestReference(subtitles: request.subtitles,
-                               stream: request.stream)
-        }
+        // Full list retained internally for references,
+        // whatever the picker display filter showed.
+        let references = await BestSubtitlePipeline
+            .bestReferences(subtitles: request.subtitles,
+                            stream: request.stream)
 
         var downloads: [String: [SubtitleCueTiming]?] = [:]
         let urls = candidates.map(\.subtitle.url)
-            + (referenceSubtitle.map { [$0.url] } ?? [])
+            + references.map(\.url)
         await withTaskGroup(
             of: (String, [SubtitleCueTiming]?).self
         ) { group in
@@ -4191,18 +5030,37 @@ struct PlayerView: View {
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
+        // Auto-sync application (swap/offset/toast) is
+        // deferred while the picker is open (item 5);
+        // picker time does not eat the time cap.
+        let pickerWaitStart = Date()
+        guard await waitForSubtitlePickerClosed(
+            generation: generation) else { return }
+        startedAt = startedAt.addingTimeInterval(
+            Date().timeIntervalSince(pickerWaitStart))
+        guard !Task.isCancelled,
+              generation == playbackGeneration, !isExiting
+        else { return }
         // Time cap: verification that lands late keeps
         // the provisional file and reports unverified
         // rather than swapping mid-scene.
         guard Date().timeIntervalSince(startedAt) <= 14
         else { finish(.unverified); return }
 
-        let referenceCues = referenceSubtitle
-            .flatMap { downloads[$0.url] ?? nil }
+        func referenceCues(
+            _ index: Int) -> [SubtitleCueTiming]? {
+            guard references.indices.contains(index)
+            else { return nil }
+            return downloads[references[index].url] ?? nil
+        }
         let analysed = await BestSubtitlePipeline.analyse(
             candidates: candidates, downloads: downloads,
-            referenceCues: referenceCues, duration: duration,
-            playhead: playhead)
+            referenceCues: referenceCues(0),
+            referenceURL: references.first?.url,
+            secondReferenceCues: referenceCues(1),
+            secondReferenceURL: references.dropFirst()
+                .first?.url,
+            duration: duration, playhead: playhead)
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
@@ -4211,6 +5069,76 @@ struct PlayerView: View {
         else { finish(.unverified); return }
         let provisionalAnalysis = analysed.first {
             $0.subtitle.url == provisional.url
+        }
+
+        // Strong-match verdict for one candidate: every
+        // usable reference (downloaded, >= 20 cues, not
+        // the candidate itself) must correlate >= 0.60
+        // and agree on offset (<= 0.75 s) and slope.
+        // Drift beyond a negligible rate needs a wide
+        // matched span and a capped rate, else the file
+        // cannot be held in sync and is not strong.
+        func strongInfo(
+            _ analysis: SubtitleCandidateAnalysis
+        ) -> (strong: Bool, measured: Bool,
+              offset: Double, driftRate: Double) {
+            var refs: [(correlation: Double?,
+                        offset: Double?, slope: Double?,
+                        span: Double)] = []
+            for (index, reference) in references.enumerated()
+            where reference.url != analysis.subtitle.url {
+                guard let cues = referenceCues(index),
+                      cues.count >= 20 else { continue }
+                if index == 0 {
+                    refs.append((analysis.correlation,
+                                 analysis.offsetSeconds,
+                                 analysis.driftSlope,
+                                 analysis.driftSpan))
+                } else {
+                    refs.append((analysis.correlation2,
+                                 analysis.offsetSeconds2,
+                                 analysis.driftSlope2,
+                                 analysis.driftSpan2))
+                }
+            }
+            let measured = refs.contains {
+                $0.correlation != nil
+            }
+            guard analysis.isUsable, !refs.isEmpty,
+                  refs.allSatisfy({
+                      ($0.correlation ?? 0) >= 0.60
+                          && $0.offset?.isFinite == true
+                  })
+            else { return (false, measured, 0, 0) }
+            let offsets = refs.compactMap { $0.offset }
+            guard let minOffset = offsets.min(),
+                  let maxOffset = offsets.max(),
+                  maxOffset - minOffset <= 0.75
+            else { return (false, measured, 0, 0) }
+            let slopes = refs.map { $0.slope ?? 1 }
+            guard let minSlope = slopes.min(),
+                  let maxSlope = slopes.max(),
+                  maxSlope - minSlope <= 0.0025
+            else { return (false, measured, 0, 0) }
+            let offset = offsets.reduce(0, +)
+                / Double(offsets.count)
+            // Beyond the 15 s cap the remainder would be
+            // unapplied, so no sync claim.
+            guard abs(offset)
+                    <= Double(SubtitleOffsetStore.capMs)
+                        / 1000
+            else { return (false, measured, 0, 0) }
+            var driftRate = slopes.reduce(0, +)
+                / Double(slopes.count) - 1
+            if abs(driftRate) <= 0.002 {
+                driftRate = 0
+            } else {
+                let minSpan = refs.map { $0.span }.min() ?? 0
+                guard abs(driftRate) <= 0.05,
+                      minSpan >= 900
+                else { return (false, measured, 0, 0) }
+            }
+            return (true, measured, offset, driftRate)
         }
 
         // The viewer may have chosen a file / track
@@ -4226,71 +5154,117 @@ struct PlayerView: View {
             else { finish(.unverified); return }
         }
 
+        // Winner: a strong candidate beats a non-strong
+        // provisional outright; a strong provisional is
+        // kept (no churn); with no strong candidate the
+        // build-43 text-score swap rule stands and the
+        // result reports unverified with zero offset.
         var winner = provisionalAnalysis ?? best
-        var swapActive = true
-        let provisionalInvalid = provisionalAnalysis.map {
-            $0.downloaded && !$0.isUsable
-        } ?? false
-        if allowSwap,
-           best.subtitle.url != provisional.url,
-           best.isUsable,
-           provisionalInvalid
-            || best.finalScore
-                > (provisionalAnalysis?.finalScore ?? 0) + 25 {
-            // The one allowed swap. No-drift candidates
-            // are preferred by finalScore's drift penalty
-            // (full drift correction deferred, item 9).
-            subtitleSelectionName = best.subtitle.trackName
-            subtitleSelectionNonce += 1
-            winner = best
-            swapActive = await waitForActiveSubtitle(
-                matching: best.subtitle.trackName)
-            guard generation == playbackGeneration,
-                  !isExiting else { return }
-            if swapActive {
-                applySavedOffsetForCurrentSource()
+        if allowSwap {
+            let provisionalStrong = provisionalAnalysis
+                .map { strongInfo($0).strong } ?? false
+            if !provisionalStrong,
+               let strongBest = analysed
+                   .filter({ strongInfo($0).strong })
+                   .max(by: {
+                       $0.finalScore < $1.finalScore
+                   }) {
+                winner = strongBest
+            } else if !provisionalStrong,
+                      best.subtitle.url != provisional.url,
+                      best.isUsable,
+                      (provisionalAnalysis.map {
+                          $0.downloaded && !$0.isUsable
+                      } ?? false)
+                        || best.finalScore
+                            > (provisionalAnalysis?
+                                .finalScore ?? 0) + 25 {
+                winner = best
             }
         }
 
-        // Strong match? Correlation at/above the
-        // established threshold, usable cues, no
-        // significant drift (a constant offset cannot
-        // hold a drifting file; claiming sync would lie).
-        let strongMatch = winner.isUsable && swapActive
-            && (winner.correlation ?? 0) >= 0.35
-            && winner.offsetSeconds?.isFinite == true
-            && abs((winner.driftSlope ?? 1) - 1) <= 0.004
-        guard strongMatch,
-              let offset = winner.offsetSeconds else {
+        var swapActive = true
+        if winner.subtitle.url != provisional.url {
+            subtitleSelectionName = winner.subtitle.trackName
+            subtitleSelectionNonce += 1
+            swapActive = await waitForActiveSubtitle(
+                matching: winner.subtitle.trackName)
+            guard generation == playbackGeneration,
+                  !isExiting else { return }
+        }
+        // Source switch (or same source): zero except
+        // this exact file's saved entry / manual stamp.
+        resetSubtitleOffset(external: winner.subtitle)
+        guard swapActive else {
             finish(.unverified)
             return
         }
 
-        // Offset actually applied? Sign: candidate cues
-        // late by d need offset −d. Beyond the 15 s cap
-        // the remainder is unapplied, so no sync claim.
-        let neededMs = Int((-offset * 1000).rounded())
-        if abs(neededMs) > SubtitleOffsetStore.capMs {
+        let info = strongInfo(winner)
+        guard info.strong else {
+            if manualSubtitleOffsetAdjusted {
+                // The viewer's manual stamp stands; it is
+                // never zeroed by a failed verification.
+            } else if info.measured {
+                // Measured weak/disagreeing: zero now and
+                // clear the stale auto entry so the bad
+                // offset is not inherited next session.
+                subtitleOffsetMs = 0
+                subtitleDriftRate = 0
+                persistOffsets()
+                SubtitleOffsetStore.record(
+                    key: currentSubtitleSourceKey(),
+                    offsetMs: 0, manual: false)
+            } else {
+                // No reference to measure against: the
+                // offset already is this exact source's
+                // entry or zero — nothing inherited.
+                subtitleDriftRate = 0
+            }
             finish(.unverified)
             return
         }
+
+        // Strong + agreed. Sign: candidate cues late by
+        // d need offset -d. Drift correction is anchored
+        // at the measured playhead, rate already capped
+        // in strongInfo.
+        subtitleDriftRate = info.driftRate
+        subtitleDriftAnchorSeconds = playhead
         if manualSubtitleOffsetAdjusted {
-            // The viewer's manual stamp stands; it IS the
-            // applied offset. Auto-sync does not fight it.
+            // Manual stamp stands; verified drift still
+            // helps hold it. Auto-sync does not fight it.
             finish(.synced)
             return
         }
+        let neededMs = Int((-info.offset * 1000).rounded())
         let targetMs = SubtitleOffsetStore.clamped(neededMs)
-        if abs(targetMs - subtitleOffsetMs) > 250 {
-            subtitleOffsetMs = targetMs
-            persistOffsets()
-            SubtitleOffsetStore.record(
-                key: currentSubtitleSourceKey(),
-                offsetMs: targetMs, manual: false)
+        subtitleOffsetMs = targetMs
+        subtitleOffsetSourceKey = currentSubtitleSourceKey()
+        persistOffsets()
+        SubtitleOffsetStore.record(
+            key: currentSubtitleSourceKey(),
+            offsetMs: targetMs, manual: false)
+        finish(.synced)
+    }
+
+    /// Wait until the subtitle picker closes (auto-sync
+    /// deferral, item 5). False when cancelled, exited,
+    /// or the playback generation moved on.
+    private func waitForSubtitlePickerClosed(
+        generation: Int) async -> Bool {
+        while subtitlePickerSnapshot != nil
+            || subtitlePickerPending {
+            if Task.isCancelled || isExiting
+                || generation != playbackGeneration {
+                return false
+            }
+            try? await Task.sleep(
+                nanoseconds: 250_000_000)
         }
-        finish(subtitleOffsetMs == targetMs
-               || abs(targetMs - subtitleOffsetMs) <= 250
-               ? .synced : .unverified)
+        return !Task.isCancelled
+            && generation == playbackGeneration
+            && !isExiting
     }
 
     /// Poll (up to ~3 s) for the remux engine to report
@@ -4362,6 +5336,10 @@ struct PlayerView: View {
         case .synced:
             return store.tr("تمت المزامنة",
                             "Subtitles synced")
+        case .embedded:
+            return store.tr(
+                "ترجمة مدمجة — ما تحتاج مزامنة",
+                "Embedded subtitles — no sync needed")
         case .unverified:
             return store.tr(
                 "ما قدرنا نتحقق من المزامنة — عدّل الإزاحة يدويًا من «ملف الترجمة وموازنتها»",
@@ -4378,6 +5356,7 @@ struct PlayerView: View {
         switch state {
         case .checking: return "arrow.triangle.2.circlepath"
         case .synced: return "checkmark.circle.fill"
+        case .embedded: return "captions.bubble.fill"
         case .unverified, .offsetUnsupported:
             return "exclamationmark.circle.fill"
         }
@@ -4390,61 +5369,12 @@ struct PlayerView: View {
             Text(store.tr("اختيار ملف الترجمة",
                           "Choose Subtitle File"))
             VStack(alignment: .leading, spacing: 14) {
-                Menu {
-                    Button {
-                        setMenuOpen(false)
-                        chosenSubtitleURL = nil
-                        subtitleSelectionName = nil
-                        if let metaID = request.metaID {
-                            store.rememberSubtitleChoice(
-                                metaID: metaID, subtitle: nil)
-                        }
-                        startSubtitleSync()
-                    } label: {
-                        Label(store.tr("تلقائي (اللغة المفضلة)",
-                                       "Automatic (preferred)"),
-                              systemImage: chosenSubtitleURL == nil
-                                  ? "checkmark.circle.fill" : "circle")
-                    }
-                    // Built-in/embedded sources FIRST,
-                    // then add-on subtitle files (approved
-                    // ordering, stable within each group).
-                    if !embeddedSubtitleLabels.isEmpty {
-                        Section(store.tr(
-                            "مصادر مدمجة",
-                            "Built-in sources")) {
-                            ForEach(embeddedSubtitleLabels,
-                                    id: \.self) { label in
-                                Button {
-                                    chooseEmbeddedSubtitle(label)
-                                } label: {
-                                    Label(label,
-                                          systemImage:
-                                            activeSubtitleLabel == label
-                                                ? "checkmark.circle.fill"
-                                                : "captions.bubble")
-                                }
-                            }
-                        }
-                    }
-                    if !request.subtitles.isEmpty {
-                        Section(store.tr(
-                            "من الإضافات",
-                            "From add-ons")) {
-                            ForEach(request.subtitles,
-                                    id: \.url) { subtitle in
-                                Button {
-                                    chooseSubtitleFile(subtitle)
-                                } label: {
-                                    Label(subtitle.pickerLabel,
-                                          systemImage:
-                                            chosenSubtitleURL == subtitle.url
-                                                ? "checkmark.circle.fill"
-                                                : "captions.bubble")
-                                }
-                            }
-                        }
-                    }
+                // One custom picker (items 5+6+7b), shared
+                // with the below-bar subtitle button. The
+                // system Menu had no initial focus and its
+                // anchor rebuilt on every clock tick.
+                Button {
+                    openSubtitlePicker(returnTo: .panel)
                 } label: {
                     Label(chosenSubtitleMenuLabel,
                           systemImage: "captions.bubble.fill")
@@ -4458,19 +5388,6 @@ struct PlayerView: View {
                 .buttonStyle(PlayerFocusButtonStyle(
                     cornerRadius: 12, scale: 1.05))
                 .focused($subtitleFileMenuFocused)
-                .onChange(of: subtitleFileMenuFocused) { focused in
-                    // Same menu-open inference as the below-bar
-                    // menus (item 1): focus leaving the anchor
-                    // right after Select = menu opened; focus
-                    // returning = closed. Arrow moves are
-                    // rejected inside setMenuOpen.
-                    if focused {
-                        setMenuOpen(false)
-                    } else if showTools || showSubtitlePanel,
-                              controlsVisible {
-                        setMenuOpen(true)
-                    }
-                }
                 Button {
                     startSubtitleSync()
                 } label: {
@@ -4508,18 +5425,181 @@ struct PlayerView: View {
             ?? store.tr("تلقائي", "Automatic")
     }
 
+    // MARK: Subtitle picker (items 5+6+7b)
+
+    /// Open the one custom picker from either entry
+    /// point. The snapshot is built once (off-main) and
+    /// frozen while open; chrome is pinned via menuOpen
+    /// with no expiry watchdog, and auto-sync defers
+    /// until it closes.
+    private func openSubtitlePicker(
+        returnTo: SubtitlePickerReturn) {
+        guard subtitlePickerSnapshot == nil,
+              !subtitlePickerPending, !isExiting else { return }
+        subtitlePickerReturn = returnTo
+        subtitlePickerPending = true
+        menuOpen = true
+        book.controlsHideTask?.cancel()
+        book.controlsHideTask = nil
+        subtitlePickerOpenNonce += 1
+        let nonce = subtitlePickerOpenNonce
+        let labels = SubtitlePickerLabels(
+            title: store.tr("اختيار ملف الترجمة",
+                            "Choose Subtitle File"),
+            automatic: store.tr(
+                "تلقائي (اللغة المفضلة)",
+                "Automatic (preferred)"),
+            off: store.tr("إيقاف الترجمة", "Subtitles Off"),
+            embeddedSection: store.tr(
+                "مصادر مدمجة", "Built-in sources"),
+            addonSection: store.tr(
+                "من الإضافات", "From add-ons"),
+            showAll: store.tr("إظهار كل اللغات",
+                              "Show All Languages"),
+            showArabicOnly: store.tr(
+                "إظهار العربية فقط", "Show Arabic Only"),
+            noArabicNotice: store.tr(
+                "ما لقينا ترجمة عربية — نعرض كل اللغات",
+                "No Arabic subtitles found — showing all languages"),
+            sdhTag: "SDH",
+            forcedTag: store.tr("قسرية (Forced)",
+                                "Forced"),
+            unknownTag: store.tr(
+                "لغة غير معروفة — قد تكون عربية",
+                "Unknown language — may be Arabic"),
+            activeTag: store.tr("الحالية", "Current"))
+        let embeddedLabels = embeddedSubtitleLabels
+        let activeLabel = activeSubtitleLabel
+        let chosenURL = chosenSubtitleURL
+        let manuallyOff = subtitleManuallyOff
+        let arabicUI = store.settings.language == .arabic
+        let learned = SubtitleLearningStore.learning(
+            for: SubtitleLearningStore.groupKey(
+                metaID: request.metaID,
+                stream: request.stream))
+        Task { @MainActor in
+            let snapshot = await BestSubtitlePipeline
+                .pickerSnapshot(
+                    id: nonce,
+                    embeddedLabels: embeddedLabels,
+                    subtitles: request.subtitles,
+                    stream: request.stream,
+                    learned: learned,
+                    activeLabel: activeLabel,
+                    chosenURL: chosenURL,
+                    manuallyOff: manuallyOff,
+                    arabicUI: arabicUI, labels: labels)
+            guard nonce == subtitlePickerOpenNonce else {
+                return
+            }
+            subtitlePickerPending = false
+            guard !isExiting else {
+                clearMenuOpen()
+                return
+            }
+            subtitlePickerSnapshot = snapshot
+        }
+    }
+
+    /// Close the picker (Back/Menu, selection, or a
+    /// cancelled open) and return focus to the subtitle
+    /// button that opened it.
+    private func closeSubtitlePicker(refocus: Bool) {
+        guard subtitlePickerSnapshot != nil
+                || subtitlePickerPending else { return }
+        subtitlePickerOpenNonce += 1
+        subtitlePickerPending = false
+        subtitlePickerSnapshot = nil
+        clearMenuOpen()
+        if refocus, !isExiting {
+            let returnTo = subtitlePickerReturn
+            DispatchQueue.main.async {
+                guard !isExiting,
+                      subtitlePickerSnapshot == nil
+                else { return }
+                switch returnTo {
+                case .bar:
+                    // Build 44 focus map: subtitles = 6.
+                    playerFocus = 6
+                case .panel:
+                    subtitleFileMenuFocused = true
+                }
+            }
+        }
+        if controlsVisible, !isExiting { showControls() }
+    }
+
+    private func selectSubtitlePickerEntry(
+        _ entry: SubtitlePickerEntry) {
+        closeSubtitlePicker(refocus: true)
+        switch entry.kind {
+        case .automatic:
+            chooseAutomaticSubtitle()
+        case .off:
+            chooseSubtitlesOff()
+        case .embedded:
+            if let label = entry.embeddedLabel {
+                chooseEmbeddedSubtitle(label)
+            }
+        case .addon:
+            if let url = entry.subtitleURL,
+               let subtitle = request.subtitles.first(
+                   where: { $0.url == url }) {
+                chooseSubtitleFile(subtitle)
+            }
+        }
+    }
+
+    private func chooseAutomaticSubtitle() {
+        subtitleManuallyOff = false
+        chosenSubtitleURL = nil
+        subtitleSelectionName = nil
+        // Source unknown until the pipeline picks: zero
+        // now, exact entry (or zero) when it is known.
+        resetSubtitleOffsetToZero()
+        if let metaID = request.metaID {
+            store.rememberSubtitleChoice(
+                metaID: metaID, subtitle: nil)
+        }
+        startSubtitleSync()
+    }
+
+    private func chooseSubtitlesOff() {
+        subtitleManuallyOff = true
+        chosenSubtitleURL = nil
+        subtitleSelectionName = nil
+        activeSubtitleLabel = nil
+        resetSubtitleOffsetToZero()
+        // Auto-sync must not immediately re-pick a track.
+        subtitleSyncTask?.cancel()
+        subtitleVerificationTask?.cancel()
+        subtitleToastTask?.cancel()
+        subtitleToast = nil
+        switch engine {
+        case .remux:
+            subtitleOffNonce += 1
+        case .native:
+            Task {
+                await nativeController
+                    .clearEmbeddedSubtitles()
+            }
+        }
+    }
+
     private func chooseSubtitleFile(_ subtitle: AddonSubtitle) {
-        setMenuOpen(false)
-        // Layer (d): a manual file pick teaches the pipeline
-        // what this release group needs next episode.
+        subtitleManuallyOff = false
+        // Layer (d): a manual file pick teaches the
+        // pipeline what this release group needs next
+        // episode — source/tokens only, never an offset
+        // inherited from the previous source (item 7a).
         SubtitleLearningStore.record(
             groupKey: SubtitleLearningStore.groupKey(
                 metaID: request.metaID, stream: request.stream),
-            subtitle: subtitle, offsetMs: subtitleOffsetMs)
+            subtitle: subtitle, offsetMs: nil)
         chosenSubtitleURL = subtitle.url
         subtitleSelectionName = subtitle.trackName
         subtitleSelectionNonce += 1
-        applySavedOffsetForCurrentSource()
+        resetSubtitleOffset(external: subtitle)
         if let metaID = request.metaID {
             store.rememberSubtitleChoice(metaID: metaID,
                                          subtitle: subtitle)
@@ -4528,16 +5608,23 @@ struct PlayerView: View {
     }
 
     private func chooseEmbeddedSubtitle(_ label: String) {
-        setMenuOpen(false)
+        subtitleManuallyOff = false
         chosenSubtitleURL = nil
-        // Verified through syncSubtitles (engine must report
-        // the track active) — no instant success toast.
+        resetSubtitleOffset(embeddedLabel: label)
+        // Verified through syncSubtitles (engine must
+        // report the track active); announced honestly
+        // as embedded, never as measured sync.
         startSubtitleSync(explicitEmbeddedLabel: label)
     }
 
     private func pausePlayback() {
         nativeController.pause()
         pauseCommand += 1
+        // Save the resume position immediately on pause,
+        // bypassing the write throttle (resume plumbing).
+        // The remote play/pause toggle reaches the same
+        // flush via onChange(of: isPaused).
+        flushProgressWrite()
     }
 
     private func recordProgress(currentTime: Double,
@@ -4561,6 +5648,7 @@ struct PlayerView: View {
             // never-seek-backwards guard sees the truth.
             currentSeconds = currentTime
             durationSeconds = duration
+            showStartBadgeOnce()
             applyPendingSkipIfNeeded()
         }
         if !subtitleSyncAttempted, !request.isTrailer {
@@ -4637,6 +5725,7 @@ struct PlayerView: View {
                 book.lastWrittenFraction = fraction
                 store.setProgress(
                     videoID: request.videoID, fraction: 0,
+                    seconds: 0, duration: 0,
                     metaID: request.metaID, type: request.type,
                     name: request.title, poster: request.poster)
             }
@@ -4657,6 +5746,7 @@ struct PlayerView: View {
                 book.lastWrittenFraction = fraction
                 store.setProgress(
                     videoID: request.videoID, fraction: fraction,
+                    seconds: currentTime, duration: duration,
                     metaID: request.metaID, type: request.type,
                     name: request.title, poster: request.poster)
             }
@@ -5400,6 +6490,15 @@ final class NativePlaybackController: ObservableObject {
             in: group)?.displayName == pick.displayName
     }
 
+    /// Subtitles off on the native path (picker).
+    func clearEmbeddedSubtitles() async {
+        guard let item = player?.currentItem,
+              let group = try? await item.asset
+                .loadMediaSelectionGroup(for: .legible)
+        else { return }
+        item.select(nil, in: group)
+    }
+
     /// Apply the preferred audio/subtitle languages to the
     /// native item's media-selection groups. "original" leaves
     /// the stream's own default untouched; a language with no
@@ -5902,14 +7001,13 @@ struct BelowBarMenuRow: View, Equatable {
     var sourceDetail: String
     var sourcePillLabel: String
     var audioEmptyLabel: String
-    var subtitleOffLabel: String
     var sourceNoteLabel: String
     var subtitleFileLabel: String
-    var embeddedSectionLabel: String = ""
-    var addonSectionLabel: String = ""
     var focusedControl: FocusState<Int?>.Binding
     var onSelectAudio: (Int) -> Void
-    var onSelectSubtitle: (Int?) -> Void
+    /// Opens the host's one custom subtitle picker
+    /// (items 5+6+7b) — no system Menu here anymore.
+    var onSubtitlePickerTap: () -> Void
     var onSubtitleFileTap: () -> Void
 
     static func == (lhs: BelowBarMenuRow,
@@ -5924,7 +7022,6 @@ struct BelowBarMenuRow: View, Equatable {
             && lhs.sourceDetail == rhs.sourceDetail
             && lhs.sourcePillLabel == rhs.sourcePillLabel
             && lhs.audioEmptyLabel == rhs.audioEmptyLabel
-            && lhs.subtitleOffLabel == rhs.subtitleOffLabel
             && lhs.sourceNoteLabel == rhs.sourceNoteLabel
             && lhs.subtitleFileLabel == rhs.subtitleFileLabel
     }
@@ -5933,13 +7030,13 @@ struct BelowBarMenuRow: View, Equatable {
         HStack(spacing: 12) {
             sourceMenu
             subtitleFileButton
-            subtitlesMenu
+            subtitlesButton
             audioMenu
         }
         .font(.readex(size: 22, weight: .semibold))
         .foregroundColor(.white)
         .buttonStyle(PlayerFocusButtonStyle(
-            cornerRadius: 999, scale: 1.06))
+            cornerRadius: 999, scale: 1.18))
     }
 
     private func pill(_ title: String,
@@ -5947,6 +7044,7 @@ struct BelowBarMenuRow: View, Equatable {
         // Transparent, icons only (approved mockup).
         Image(systemName: symbol)
             .font(.system(size: 30))
+            .foregroundColor(.white)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .shadow(color: .black.opacity(0.8), radius: 6, y: 1)
@@ -5970,61 +7068,23 @@ struct BelowBarMenuRow: View, Equatable {
         } label: {
             pill(audioPillLabel, symbol: "speaker.wave.2.fill")
         }
-        .focused(focusedControl, equals: 8)
+        .focused(focusedControl, equals: 5)
         .opacity(audioItems.isEmpty ? 0.45 : 1)
         .accessibilityLabel(audioPillLabel)
     }
 
-    private var embeddedSubtitleItems: [MenuTrackItem] {
-        subtitleItems.filter(\.isEmbedded)
-    }
-
-    private var addonSubtitleItems: [MenuTrackItem] {
-        subtitleItems.filter { !$0.isEmbedded }
-    }
-
-    private var subtitlesMenu: some View {
-        Menu {
-            Button {
-                onSelectSubtitle(nil)
-            } label: {
-                Label(subtitleOffLabel,
-                      systemImage: activeSubtitleID == nil
-                          ? "checkmark.circle.fill" : "circle")
-            }
-            // Built-in/embedded sources FIRST, then
-            // add-on subtitle files (approved ordering).
-            if !embeddedSubtitleItems.isEmpty {
-                Section(embeddedSectionLabel) {
-                    ForEach(embeddedSubtitleItems, id: \.id) { item in
-                        Button {
-                            onSelectSubtitle(item.id)
-                        } label: {
-                            Label(item.label,
-                                  systemImage: item.id == activeSubtitleID
-                                      ? "checkmark.circle.fill" : "circle")
-                        }
-                    }
-                }
-            }
-            if !addonSubtitleItems.isEmpty {
-                Section(addonSectionLabel) {
-                    ForEach(addonSubtitleItems, id: \.id) { item in
-                        Button {
-                            onSelectSubtitle(item.id)
-                        } label: {
-                            Label(item.label,
-                                  systemImage: item.id == activeSubtitleID
-                                      ? "checkmark.circle.fill" : "circle")
-                        }
-                    }
-                }
-            }
+    /// Subtitle button (focus 9): opens the host's
+    /// custom picker, which lands focus on the selected
+    /// row. The old system Menu always landed on the
+    /// first row and rebuilt under the clock tick.
+    private var subtitlesButton: some View {
+        Button {
+            onSubtitlePickerTap()
         } label: {
             pill(subtitlePillLabel,
                  symbol: "captions.bubble.fill")
         }
-        .focused(focusedControl, equals: 9)
+        .focused(focusedControl, equals: 6)
         .opacity(subtitleItems.isEmpty ? 0.45 : 1)
         .accessibilityLabel(subtitlePillLabel)
     }
@@ -6038,7 +7098,7 @@ struct BelowBarMenuRow: View, Equatable {
             pill(subtitleFileLabel,
                  symbol: "arrow.left.arrow.right")
         }
-        .focused(focusedControl, equals: 12)
+        .focused(focusedControl, equals: 8)
         .accessibilityLabel(subtitleFileLabel)
     }
 
@@ -6054,7 +7114,7 @@ struct BelowBarMenuRow: View, Equatable {
             pill(sourcePillLabel,
                  symbol: "square.stack.3d.up.fill")
         }
-        .focused(focusedControl, equals: 10)
+        .focused(focusedControl, equals: 7)
         .accessibilityLabel(sourcePillLabel)
     }
 }
@@ -6073,15 +7133,16 @@ struct RemuxPlayerView: View {
     /// Host chrome state (item 28 auto-hide) + interaction ping
     /// that restarts the host's hide timer on any control press.
     var controlsVisible: Bool = true
-    /// Single focus owner (build 43, items 6+10): the
-    /// host's playerFocus binding — control bar, menus,
-    /// close, skip pill (13) and hidden anchor (14) all
-    /// share it. 0 = time bar, 1...7 = transport,
-    /// 8/9/10 = audio/subtitles/source, 11 = close,
-    /// 12 = ⇄ subtitle-file button.
+    /// Single focus owner (build 43, items 6+10; build 44
+    /// remap, NO play button — resume is the remote
+    /// play/pause press): the host's playerFocus binding.
+    /// 0 = time bar, 1 = previous episode, 2 = back-10,
+    /// 3 = forward-10, 4 = next episode, 5 = audio,
+    /// 6 = subtitles, 7 = source, 8 = ⇄ subtitle-file,
+    /// 9 = close, 10 = skip pill, 11 = hidden anchor.
     var playerFocus: FocusState<Int?>.Binding
     /// Manual skip pill currently showing (host): the
-    /// timeline's Up move lands on it (focus 13) instead
+    /// timeline's Up move lands on it (focus 10) instead
     /// of jumping past it to Close, so the pill is
     /// always reachable by remote (item 10).
     var skipPillVisible: Bool = false
@@ -6098,6 +7159,14 @@ struct RemuxPlayerView: View {
     /// label); bump nonce to re-apply during playback.
     var subtitleSelectionName: String? = nil
     var subtitleSelectionNonce: Int = 0
+    /// Verified drift correction (item 7a): rate =
+    /// slope-1 anchored at the measured playhead; zero
+    /// unless strong wide-span correlation proved it.
+    var subtitleDriftRate: Double = 0
+    var subtitleDriftAnchorSeconds: Double = 0
+    /// Host "subtitles off" command (picker): bump to
+    /// clear the active track.
+    var subtitleOffNonce: Int = 0
     var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
     var onProgress: (Double, Double) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
@@ -6112,8 +7181,10 @@ struct RemuxPlayerView: View {
     var onMenuOpenChange: (Bool) -> Void = { _ in }
     /// ⇄ button (item 3): host opens the subtitle-file panel.
     var onSubtitleFileTap: () -> Void = {}
+    /// Subtitle button: host opens the custom picker.
+    var onSubtitlePickerTap: () -> Void = {}
     /// Host bumps this when the panel closes so focus returns
-    /// to the ⇄ button (focus value 12).
+    /// to the ⇄ button (focus value 8).
     var subtitleFileFocusNonce: Int = 0
     /// Episode controls (nil = no such episode, button disabled).
     var onNextEpisode: (() -> Void)? = nil
@@ -6132,6 +7203,10 @@ struct RemuxPlayerView: View {
     @State private var cachedStreamInfo: StreamInfo?
     @State private var audioTracks: [TrackInfo] = []
     @State private var subtitleTracks: [TrackInfo] = []
+    /// sourceTime - currentTime captured when a drift
+    /// rate lands, so the overlay can recover playhead
+    /// time from source PTS (which may offset by hours).
+    @State private var subtitleDriftSourceDelta: Double? = nil
     @State private var activeAudioID: Int?
     @State private var activeSubtitleID: Int?
     @State private var cues: [SubtitleCue] = []
@@ -6144,6 +7219,12 @@ struct RemuxPlayerView: View {
     /// single-parameter onChange used in this file has no
     /// old value).
     @State private var previousFocusedControl: Int?
+    /// Last transport button the viewer focused (build 44,
+    /// item 1): Down from the seek bar returns HERE, never
+    /// to a fixed button. Default back-10 (2) before any
+    /// transport visit; validated against episode-button
+    /// availability at the Down move.
+    @State private var lastTransportFocus = 2
     // Audio-delay application (item 3): debounced/coalesced,
     // last-applied tracking, wedge watchdog + recovery.
     @State private var audioDelayTask: Task<Void, Never>?
@@ -6461,6 +7542,11 @@ struct RemuxPlayerView: View {
                             commitScrub()
                             return
                         }
+                        // No on-screen play button (item 11):
+                        // the remote press is the resume path,
+                        // and it first lands a pending ±10
+                        // scrub exactly as the old button did.
+                        if scrubTarget != nil { commitScrub() }
                         if isPlaying { engine.pause() }
                         else { engine.play() }
                     }
@@ -6488,8 +7574,18 @@ struct RemuxPlayerView: View {
                     .onChange(of: subtitleOffsetMs) { _ in
                         sourceTime = engine.clock.sourceTime
                     }
+                    .onChange(of: subtitleOffNonce) { _ in
+                        engine.clearSubtitle()
+                        activeSubtitleID = nil
+                        reportSubtitleTracks()
+                    }
+                    .onChange(of: subtitleDriftRate) { _ in
+                        subtitleDriftSourceDelta =
+                            sourceTime - currentTime
+                        sourceTime = engine.clock.sourceTime
+                    }
                     .onChange(of: subtitleFileFocusNonce) { _ in
-                        playerFocus.wrappedValue = 12
+                        playerFocus.wrappedValue = 8
                     }
                     .onDisappear {
                         onMenuOpenChange(false)
@@ -6536,7 +7632,7 @@ struct RemuxPlayerView: View {
                          store.settings.language.layoutDirection)
             .onChange(of: playerFocus.wrappedValue) { control in
                 // Menu-open inference (item 1): focus leaving
-                // a below-bar menu anchor (8/9/10) for nowhere
+                // a below-bar menu anchor (5/6/7) for nowhere
                 // while chrome is visible means the Menu opened
                 // and focus moved inside it — the exact state
                 // the old keep-alive missed, letting auto-hide
@@ -6544,8 +7640,12 @@ struct RemuxPlayerView: View {
                 // anywhere again means the menu closed.
                 let previous = previousFocusedControl
                 previousFocusedControl = control
+                if let control,
+                   [1, 2, 3, 4].contains(control) {
+                    lastTransportFocus = control
+                }
                 if control == nil, controlsVisible,
-                   let previous, [8, 9, 10].contains(previous) {
+                   let previous, [5, 6, 7].contains(previous) {
                     onMenuOpenChange(true)
                 } else if control != nil {
                     onMenuOpenChange(false)
@@ -6604,20 +7704,15 @@ struct RemuxPlayerView: View {
                 }
             }
             .task { await loadWatchdog() }
-            .task {
-                // Menus vs auto-hide: while focus rests on a
-                // below-bar menu (audio/subtitles/source), keep
-                // chrome alive so it cannot hide mid-browsing.
-                while !Task.isCancelled {
-                    try? await Task.sleep(
-                        nanoseconds: 2_000_000_000)
-                    if controlsVisible,
-                       let focus = playerFocus.wrappedValue,
-                       [8, 9, 10, 12].contains(focus) {
-                        onInteraction()
-                    }
-                }
-            }
+            // Build 44, item 8: the 2 s keep-alive loop that
+            // re-pinged the host while focus rested on a
+            // below-bar icon is DELETED. Resting focus is
+            // not activity: the bar auto-hides on the host
+            // timer and any press brings it back. An OPEN
+            // menu still pins the chrome via the host's
+            // menuOpen guard (anti-flicker), and that state
+            // now zeroes on Back / expiry instead of
+            // sticking.
         }
     }
 
@@ -7305,9 +8400,11 @@ struct RemuxPlayerView: View {
                     .font(.system(size: 40))
                     .padding(6)
             }
-            .buttonStyle(PlayerFocusButtonStyle(cornerRadius: 26, scale: 1.1))
-            .foregroundColor(.white.opacity(0.85))
-            .focused(playerFocus, equals: 11)
+            .buttonStyle(PlayerFocusButtonStyle(cornerRadius: 26, scale: 1.18))
+            .foregroundColor(.white)
+            .shadow(color: .black.opacity(0.8),
+                    radius: 6, y: 1)
+            .focused(playerFocus, equals: 9)
         }
     }
 
@@ -7338,10 +8435,27 @@ struct RemuxPlayerView: View {
     /// filtered against clock.sourceTime.
     /// Identity of the cue set active at a source time, for
     /// throttling sourceTime writes (item 9).
-    private func cueSignature(at time: Double) -> String {
+    /// Cue-lookup time: constant offset plus verified
+    /// drift correction (item 7a). Candidate cues run
+    /// at slope x reference time, so lookup advances
+    /// by rate x (playhead - anchor), term capped.
+    private func effectiveSubtitleTime(
+        _ source: Double) -> Double {
         let offset = Double(SubtitleOffsetStore.clamped(
             subtitleOffsetMs)) / 1000
-        let effective = wamdaFinite(time) - offset
+        var effective = wamdaFinite(source) - offset
+        if subtitleDriftRate != 0,
+           let delta = subtitleDriftSourceDelta {
+            let playhead = wamdaFinite(source) - delta
+            let term = subtitleDriftRate
+                * (playhead - subtitleDriftAnchorSeconds)
+            effective += min(max(term, -900), 900)
+        }
+        return effective
+    }
+
+    private func cueSignature(at time: Double) -> String {
+        let effective = effectiveSubtitleTime(time)
         return cues.filter {
             $0.startTime.isFinite && $0.endTime.isFinite
                 && $0.endTime > $0.startTime
@@ -7354,9 +8468,7 @@ struct RemuxPlayerView: View {
     @ViewBuilder
     private var subtitleOverlay: some View {
         // Subtitle offset: +ms shows subtitles later.
-        let offset = Double(SubtitleOffsetStore.clamped(
-            subtitleOffsetMs)) / 1000
-        let effectiveTime = wamdaFinite(sourceTime) - offset
+        let effectiveTime = effectiveSubtitleTime(sourceTime)
         let active = Array(cues.filter {
             $0.startTime.isFinite && $0.endTime.isFinite
                 && $0.endTime > $0.startTime
@@ -7426,8 +8538,10 @@ struct RemuxPlayerView: View {
     /// start at the left, fill grows rightwards, current time
     /// at the left, remaining at the right. Focusable: with the
     /// bar focused, left/right scrub (accelerating, with the
-    /// preview bubble), Select commits, Up goes to close, Down
-    /// back to play/pause.
+    /// preview bubble), Select commits, Up goes to the skip
+    /// pill when showing else close (explicit reachability),
+    /// Down returns to the LAST transport button focused
+    /// (item 1) — there is no play button to land on.
     private var progressBar: some View {
         let fraction: CGFloat = duration > 0
             && displayTime.isFinite
@@ -7486,9 +8600,25 @@ struct RemuxPlayerView: View {
                 pressScan(1)
             case .up:
                 playerFocus.wrappedValue =
-                    skipPillVisible ? 13 : 11
+                    skipPillVisible ? 10 : 9
             case .down:
-                playerFocus.wrappedValue = 4
+                // Last transport button, validated: a
+                // remembered previous/next whose episode
+                // button is absent/disabled falls back to
+                // the nearest ±10 button.
+                if lastTransportFocus == 1,
+                   onPreviousEpisode == nil {
+                    playerFocus.wrappedValue = 2
+                } else if lastTransportFocus == 4,
+                          onNextEpisode == nil {
+                    playerFocus.wrappedValue = 3
+                } else if [1, 2, 3, 4]
+                    .contains(lastTransportFocus) {
+                    playerFocus.wrappedValue =
+                        lastTransportFocus
+                } else {
+                    playerFocus.wrappedValue = 2
+                }
             @unknown default:
                 break
             }
@@ -7574,10 +8704,16 @@ struct RemuxPlayerView: View {
                       total / 60, total % 60)
     }
 
-    /// Modern slim control bar (solid fill, item 8): one centred floating
-    /// capsule — LTR time bar on top, compact transport under
-    /// it. Audio / subtitles / source live in the row below
+    /// Control bar (build 44, item 8): NO background, NO
+    /// border, NO bar shadow — title / time / icons sit
+    /// directly over the picture with text shadow only
+    /// (the build-43 solid capsule was rejected). LTR
+    /// time bar on top, compact transport under it, no
+    /// play/pause button (item 11: remote press resumes).
+    /// Audio / subtitles / source live in the row below
     /// the bar (belowBarRow), skip directly above it.
+    /// Layout geometry is unchanged, so the skip pill's
+    /// host padding still lands directly above the bar.
     private var transportBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Title above the time bar, episode line under it.
@@ -7609,6 +8745,8 @@ struct RemuxPlayerView: View {
                 Text("-" + Self.formatTime(
                         max(duration - displayTime, 0)))
                     .font(.system(size: 20, design: .monospaced))
+                    .shadow(color: .black.opacity(0.8),
+                            radius: 5, y: 1)
                     .frame(minWidth: 92, alignment: .trailing)
                     .accessibilityLabel(store.tr(
                         "الوقت المتبقي", "Time remaining"))
@@ -7626,36 +8764,23 @@ struct RemuxPlayerView: View {
                     }
                 }
                 transportButton(
-                    symbol: "gobackward.10", focus: 3,
+                    symbol: "gobackward.10", focus: 2,
                     label: store.tr("رجوع ١٠ ثوانٍ",
                                     "Back 10 seconds")) {
                     scrub(by: -10)
                 }
-                Button {
-                    onInteraction()
-                    commitScrub()
-                    if isPlaying { engine?.pause() }
-                    else { engine?.play() }
-                } label: {
-                    Image(systemName: isPlaying
-                          ? "pause.fill" : "play.fill")
-                        .font(.system(size: 34))
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 8)
-                }
-                .focused(playerFocus, equals: 4)
-                .accessibilityLabel(isPlaying
-                    ? store.tr("إيقاف مؤقت", "Pause")
-                    : store.tr("تشغيل", "Play"))
+                // No play/pause button (item 11): the
+                // remote play/pause press toggles playback
+                // (host onPlayPauseCommand -> togglePlayNonce).
                 transportButton(
-                    symbol: "goforward.10", focus: 5,
+                    symbol: "goforward.10", focus: 3,
                     label: store.tr("تقديم ١٠ ثوانٍ",
                                     "Forward 10 seconds")) {
                     scrub(by: 10)
                 }
                 if request.type == "series" {
                     transportButton(
-                        symbol: "forward.end.fill", focus: 7,
+                        symbol: "forward.end.fill", focus: 4,
                         label: store.tr("الحلقة التالية",
                                         "Next Episode"),
                         enabled: onNextEpisode != nil) {
@@ -7666,7 +8791,7 @@ struct RemuxPlayerView: View {
             .font(.readex(size: 26))
             .foregroundColor(.white)
             .buttonStyle(PlayerFocusButtonStyle(
-                cornerRadius: 14, scale: 1.08))
+                cornerRadius: 14, scale: 1.18))
             .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         }
@@ -7678,19 +8803,10 @@ struct RemuxPlayerView: View {
         .frame(height: isPausedState
                ? PlayerChromeLayout.barHeight + 92
                : PlayerChromeLayout.barHeight)
-        // Solid translucent fill, no glass blur over
-        // moving video (build 43, item 8, player only).
-        .background(
-            RoundedRectangle(cornerRadius: 24,
-                             style: .continuous)
-                .fill(Color.black.opacity(0.55))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24,
-                                     style: .continuous)
-                        .stroke(Color.white.opacity(0.14),
-                                lineWidth: 1))
-                .shadow(color: .black.opacity(0.45),
-                        radius: 10, y: 4))
+        // Build 44, item 8: no background / border / bar
+        // shadow at all (episode player only; the fast
+        // engine's AVKit chrome is untouched). Legibility
+        // over the picture is text/icon shadow only.
         .animation(.easeOut(duration: 0.25),
                    value: isPausedState)
         .opacity(store.cinemaModeActive ? 0.85 : 1)
@@ -7792,18 +8908,12 @@ struct RemuxPlayerView: View {
                            "Source • \(quality)"),
             audioEmptyLabel: store.tr("لا مسارات صوت",
                                       "No audio tracks"),
-            subtitleOffLabel: store.tr("إيقاف الترجمة",
-                                       "Subtitles Off"),
             sourceNoteLabel: store.tr(
                 "المصدر الحالي — التبديل لمصدر آخر من قائمة الروابط",
                 "Current source — switch from the stream list"),
             subtitleFileLabel: store.tr(
                 "ملف الترجمة وموازنتها",
                 "Subtitle file and balance"),
-            embeddedSectionLabel: store.tr(
-                "مصادر مدمجة", "Built-in sources"),
-            addonSectionLabel: store.tr(
-                "من الإضافات", "From add-ons"),
             focusedControl: playerFocus,
             onSelectAudio: { trackID in
                 onMenuOpenChange(false)
@@ -7812,14 +8922,9 @@ struct RemuxPlayerView: View {
                     requestAudioSwitch(engine, trackID: trackID)
                 }
             },
-            onSelectSubtitle: { trackID in
-                onMenuOpenChange(false)
+            onSubtitlePickerTap: {
                 onInteraction()
-                if let trackID {
-                    engine?.selectSubtitleTrack(index: trackID)
-                } else {
-                    engine?.clearSubtitle()
-                }
+                onSubtitlePickerTap()
             },
             onSubtitleFileTap: {
                 onInteraction()
@@ -7855,6 +8960,9 @@ struct RemuxPlayerView: View {
             action()
         } label: {
             Image(systemName: symbol)
+                .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.8),
+                        radius: 6, y: 1)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
         }

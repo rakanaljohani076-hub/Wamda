@@ -1449,6 +1449,21 @@ struct Profile: Codable, Identifiable, Hashable {
     /// Epoch seconds when each progress value was last written (locally
     /// or from Trakt) — newest wins when merging with Trakt playback.
     var progressUpdatedAt: [String: Double] = [:]
+    /// Build 44 (item 3): absolute resume position in the
+    /// file actually played, alongside the fraction.
+    /// Fraction x meta runtime resumed at the wrong place
+    /// whenever the file's duration differed from the
+    /// meta runtime (different cut, wrong runtime, episode
+    /// runtime missing). Optional dicts with defaults:
+    /// saves from older builds decode with these empty
+    /// and resume falls back to fraction x runtime until
+    /// the next local playback writes real seconds.
+    /// Trakt-sourced entries have no seconds (Trakt only
+    /// carries a percent) and keep the fraction path.
+    var progressSeconds: [String: Double] = [:]
+    /// Duration of that same file, so resume can clamp
+    /// the stored seconds to the file they came from.
+    var progressDurations: [String: Double] = [:]
     /// Continue-watching titles with metadata (incl. Trakt/Infuse ones).
     var continueItems: [ContinueItem] = []
     /// Titles removed from Continue Watching in Wamda only
@@ -1500,6 +1515,7 @@ struct Profile: Codable, Identifiable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, name, avatarID, avatarSymbol, settings, library,
              collections, watchedVideoIDs, progress, progressUpdatedAt,
+             progressSeconds, progressDurations,
              continueItems, watchlist, watchlistSyncedIDs, watchHistory,
              subtitleOffsetsMs, audioOffsetsMs, isKidsProfile, personalRatings,
              verdicts, serverMemory, skipMarks, hiddenContinue
@@ -1538,6 +1554,9 @@ struct Profile: Codable, Identifiable, Hashable {
         watchedVideoIDs = c.tolerant([String].self, forKey: .watchedVideoIDs, default: [])
         progress = c.tolerant([String: Double].self, forKey: .progress, default: [:])
         progressUpdatedAt = c.tolerant([String: Double].self, forKey: .progressUpdatedAt, default: [:])
+        // Missing in pre-build-44 saves: default empty.
+        progressSeconds = c.tolerant([String: Double].self, forKey: .progressSeconds, default: [:])
+        progressDurations = c.tolerant([String: Double].self, forKey: .progressDurations, default: [:])
         continueItems = c.tolerantLossy([ContinueItem].self, forKey: .continueItems)
         hiddenContinue = c.tolerant([String: Double].self, forKey: .hiddenContinue, default: [:])
         watchlist = c.tolerantLossy([MediaCollection.Item].self, forKey: .watchlist)
@@ -1572,6 +1591,8 @@ struct Profile: Codable, Identifiable, Hashable {
         try c.encode(watchedVideoIDs, forKey: .watchedVideoIDs)
         try c.encode(progress, forKey: .progress)
         try c.encode(progressUpdatedAt, forKey: .progressUpdatedAt)
+        try c.encode(progressSeconds, forKey: .progressSeconds)
+        try c.encode(progressDurations, forKey: .progressDurations)
         try c.encode(continueItems, forKey: .continueItems)
         try c.encode(hiddenContinue, forKey: .hiddenContinue)
         try c.encode(watchlist, forKey: .watchlist)

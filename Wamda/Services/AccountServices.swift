@@ -249,6 +249,12 @@ enum GatePriority: Int, Sendable {
     case low = 0
     case normal = 1
     case high = 2
+    /// Build 44: the CURRENT title's player clearlogo
+    /// only. Above every visible poster/backdrop/episode/
+    /// cast fetch, so joining a queued detail-page warm
+    /// (see Token.promote) puts the logo at the head of
+    /// the queue instead of behind the whole detail page.
+    case critical = 3
 }
 
 enum ConcurrencyGateError: Error {
@@ -266,8 +272,8 @@ enum ConcurrencyGateError: Error {
 /// waiter (artwork prefetch), and a low-priority arrival
 /// is dropped outright instead of piling up unbounded.
 final class ConcurrencyGate: @unchecked Sendable {
-    private final class Waiter: @unchecked Sendable {
-        let priority: GatePriority
+    fileprivate final class Waiter: @unchecked Sendable {
+        var priority: GatePriority
         var continuation:
             CheckedContinuation<Void, Error>?
         var granted = false
@@ -294,12 +300,72 @@ final class ConcurrencyGate: @unchecked Sendable {
         lock.withLock { waiters.count }
     }
 
+    /// Handle for one gate acquisition, created BEFORE
+    /// the acquiring task starts so a later, more urgent
+    /// joiner of the same work can promote the queued
+    /// waiter in place (build 44 logo: the player joins
+    /// the detail page's in-flight logo warm and raises
+    /// it to .critical instead of inheriting its FIFO
+    /// place behind backdrop/poster/episodes/cast).
+    final class Token: @unchecked Sendable {
+        fileprivate let waiter: Waiter
+        fileprivate weak var gate: ConcurrencyGate?
+        fileprivate init(waiter: Waiter,
+                         gate: ConcurrencyGate) {
+            self.waiter = waiter
+            self.gate = gate
+        }
+
+        /// Raise the queued waiter's priority (never
+        /// lowers it; no-op once granted/cancelled/
+        /// dropped, or before it has queued — in that
+        /// case the higher priority is simply what it
+        /// queues with).
+        func promote(to priority: GatePriority) {
+            gate?.promote(waiter, to: priority)
+        }
+    }
+
+    func makeToken(priority: GatePriority) -> Token {
+        Token(waiter: Waiter(priority: priority), gate: self)
+    }
+
+    private func promote(_ waiter: Waiter,
+                         to priority: GatePriority) {
+        lock.withLock {
+            guard priority.rawValue > waiter.priority.rawValue,
+                  !waiter.granted, !waiter.cancelled,
+                  !waiter.dropped else { return }
+            waiter.priority = priority
+            // Re-place in the queue at the new tier
+            // (FIFO within it: behind existing waiters
+            // of the same priority).
+            if waiters.contains(where: { $0 === waiter }) {
+                waiters.removeAll { $0 === waiter }
+                insert(waiter)
+            }
+        }
+    }
+
     func acquire(priority: GatePriority = .normal,
                  maxWaiters: Int? = nil,
                  evictLowerPriority: Bool = false)
         async throws {
+        try await acquire(
+            token: makeToken(priority: priority),
+            maxWaiters: maxWaiters,
+            evictLowerPriority: evictLowerPriority)
+    }
+
+    func acquire(token: Token,
+                 maxWaiters: Int? = nil,
+                 evictLowerPriority: Bool = false)
+        async throws {
         if Task.isCancelled { throw CancellationError() }
-        let waiter = Waiter(priority: priority)
+        let waiter = token.waiter
+        // Read under the lock: a promotion may have
+        // landed between token creation and here.
+        let priority = lock.withLock { waiter.priority }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
                 (continuation:
