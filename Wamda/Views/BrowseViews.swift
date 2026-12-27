@@ -592,8 +592,14 @@ struct DiscoverView: View {
             guard !Task.isCancelled, bannerFocused,
                   bannerHero?.typeScopedID
                     == item.typeScopedID else { return }
+            // Banner surface (build 46): this full-screen
+            // Discover banner previously had NO quality
+            // gate, so an iTunes/low-res clip could be
+            // stretched across it. Official/high-quality
+            // add-on trailer only; iTunes stays inside
+            // the contained expanded poster card.
             async let fetchedTrailer = DiscoveryService.directTrailer(
-                for: item, store: store)
+                for: item, store: store, surface: .banner)
             if delay > rest {
                 try? await Task.sleep(nanoseconds: UInt64(
                     (delay - rest) * 1_000_000_000))
@@ -602,7 +608,11 @@ struct DiscoverView: View {
                   bannerHero?.typeScopedID
                     == item.typeScopedID,
                   let trailer = await fetchedTrailer else { return }
-            guard !Task.isCancelled, bannerFocused else { return }
+            guard !Task.isCancelled, bannerFocused,
+                  DiscoveryService.isDirectTrailer(trailer),
+                  DiscoveryService
+                    .isBannerQualityPreview(trailer)
+            else { return }
             withAnimation { bannerTrailer = trailer }
         }
     }
@@ -1298,7 +1308,8 @@ struct SearchView: View {
             HStack(alignment: .top, spacing: 36) {
                 keyboardPanel(
                     width: max(geo.size.width * 0.40, 540))
-                resultsColumn
+                resultsColumn(width: geo.size.width - 120 - 36
+                    - max(geo.size.width * 0.40, 540))
             }
             .padding(.horizontal, 60)
             .padding(.top, 24)
@@ -1773,7 +1784,20 @@ struct SearchView: View {
 
     // MARK: Results column
 
-    private var resultsColumn: some View {
+    /// Search results: exactly THREE posters side by
+    /// side per row beside the keyboard (build 46,
+    /// item 7 — restored as before; at the row card
+    /// width only two fit the results column).
+    private func searchCardWidth(
+        _ available: CGFloat) -> CGFloat {
+        let fit = (available - 28
+            - 2 * WamdaMetrics.itemSpacing) / 3
+        return min(WamdaMetrics.posterWidth(store.settings),
+                   floor(fit))
+    }
+
+    private func resultsColumn(
+        width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 18) {
                 Text(store.tr("النتائج", "Results"))
@@ -1869,14 +1893,20 @@ struct SearchView: View {
             } else {
                 ScrollView {
                     LazyVGrid(
-                        columns: sideBySidePosterColumns(store),
+                        columns: Array(repeating: GridItem(
+                            .fixed(searchCardWidth(width)),
+                            spacing: WamdaMetrics.itemSpacing),
+                            count: 3),
                         spacing: WamdaMetrics.rowSpacing
                     ) {
                         ForEach(cachedFiltered,
                                 id: \.typeScopedID) { meta in
                             NavigationLink(value: meta) {
-                                PosterCard(meta: meta,
-                                           showsTitleBelow: false)
+                                PosterCard(
+                                    meta: meta,
+                                    showsTitleBelow: false,
+                                    widthOverride:
+                                        searchCardWidth(width))
                             }
                             .buttonStyle(
                                 WamdaPosterFocusButtonStyle())

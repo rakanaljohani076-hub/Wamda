@@ -3554,8 +3554,12 @@ struct HomeView: View {
             guard !Task.isCancelled, focus == .banner,
                   displayedHero?.typeScopedID
                     == item.typeScopedID else { return }
+            // Banner surface (build 46): official/
+            // high-quality add-on trailer only — the
+            // iTunes preview plays only inside the
+            // contained expanded poster card.
             async let fetchedTrailer = DiscoveryService.directTrailer(
-                for: item, store: store)
+                for: item, store: store, surface: .banner)
             if delay > rest {
                 try? await Task.sleep(nanoseconds: UInt64(
                     (delay - rest) * 1_000_000_000))

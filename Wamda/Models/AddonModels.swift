@@ -382,6 +382,191 @@ struct MetaPreview: Codable, Identifiable, Hashable {
         }
     }
 
+    /// Build 46: non-content utility entries add-ons
+    /// inject into movie/series catalogs — e.g.
+    /// MediaFusion's «Delete all files» / «Delete all
+    /// files in streaming provider», clear-cache,
+    /// configure/login rows. They are actions, not
+    /// works, and must never render as posters.
+    ///
+    /// Two conditions, BOTH required:
+    /// 1. No real content id: no IMDb id (id or
+    ///    `imdb_id`) and no numeric tmdb:/tvdb:/kitsu:/
+    ///    mal:/anilist: id. A catalogued work keeps its
+    ///    row whatever its title says.
+    /// 2. Utility PHRASING in the name or the id
+    ///    (id slugs like `mf_delete_all_files` count):
+    ///    a destructive/management action paired with
+    ///    a file/cache/library/provider object, or an
+    ///    anchored configure/login/settings phrase.
+    ///    A single word never matches, so a real film
+    ///    titled «Delete» (or «Trash», «Settings»…)
+    ///    survives even without a real id.
+    /// Applied at catalog ingestion (CatalogResponse)
+    /// and to meta recommendations, which between them
+    /// feed Home rows, movies/series browse, search,
+    /// similar and tonight — every addon list.
+    var isNonContentUtilityItem: Bool {
+        guard !Self.hasRealContentID(id: id, imdbID: imdbID)
+        else { return false }
+        return Self.hasUtilityPhrasing(name)
+            || Self.hasUtilityPhrasing(id)
+    }
+
+    private static func hasRealContentID(
+        id: String, imdbID: String?) -> Bool {
+        if normalizedIMDbID(imdbID) != nil
+            || normalizedIMDbID(id) != nil {
+            return true
+        }
+        let lowered = id.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        for prefix in ["tmdb:", "tvdb:", "kitsu:", "mal:",
+                       "anilist:", "imdb:"]
+        where lowered.hasPrefix(prefix) {
+            let rest = lowered.dropFirst(prefix.count)
+            if normalizedIMDbID(String(rest)) != nil {
+                return true
+            }
+            // Numeric component after the prefix, allowing
+            // tmdb:movie:123 and trailing :season:episode.
+            if rest.split(separator: ":").contains(where: {
+                !$0.isEmpty && $0.allSatisfy(\.isNumber)
+            }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasUtilityPhrasing(
+        _ raw: String) -> Bool {
+        // Tokens only: case/diacritic-folded, split on
+        // punctuation/underscores/colons/emoji, so
+        // «🗑 Delete-all_files!» reads delete/all/files.
+        let folded = raw.folding(
+            options: [.caseInsensitive,
+                      .diacriticInsensitive],
+            locale: nil)
+        let tokens = folded.components(
+            separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        // Never a single word («Delete» the film).
+        guard tokens.count >= 2 else { return false }
+
+        func paired(_ actions: Set<String>,
+                    _ objects: Set<String>,
+                    within distance: Int) -> Bool {
+            for (i, token) in tokens.enumerated()
+            where actions.contains(token) {
+                for (j, other) in tokens.enumerated()
+                where objects.contains(other)
+                    && abs(i - j) <= distance {
+                    return true
+                }
+            }
+            return false
+        }
+        func hasAdjacent(_ phrase: [String]) -> Bool {
+            guard phrase.count <= tokens.count else {
+                return false
+            }
+            for start in 0...(tokens.count - phrase.count)
+            where Array(tokens[start..<(start + phrase.count)])
+                == phrase {
+                return true
+            }
+            return false
+        }
+
+        // Destructive action + file/cache/library/
+        // provider object, in either order, up to five
+        // tokens apart («delete all files in streaming
+        // provider», «clear your streaming provider
+        // cache», «حذف جميع الملفات»).
+        let destructive: Set<String> = [
+            "delete", "remove", "clear", "purge", "erase",
+            "wipe", "empty", "clean",
+            "حذف", "احذف", "مسح", "امسح", "ازالة", "إزالة",
+            "ازل", "أزل", "تنظيف", "افرغ", "إفراغ",
+        ]
+        let objects: Set<String> = [
+            "file", "files", "cache", "cached", "library",
+            "download", "downloads", "torrent", "torrents",
+            "trash", "history", "data", "items", "content",
+            "everything", "provider", "debrid", "account",
+            "الملفات", "ملفات", "المكتبة", "مكتبة", "الكاش",
+            "ذاكرة", "التخزين", "التنزيلات", "تنزيلات",
+            "المهملات", "السجل", "المحفوظات", "الحساب",
+        ]
+        if paired(destructive, objects, within: 5) {
+            return true
+        }
+        // «Delete all» / «Remove all» / «Clear all» as
+        // the whole (or leading) label.
+        if destructive.contains(tokens[0]),
+           tokens[1] == "all" || tokens[1] == "كل"
+            || tokens[1] == "جميع" {
+            return true
+        }
+        // Management action + library/catalog/addon
+        // object («refresh library», «configure addon»,
+        // «reset cache», «sync downloads»).
+        let management: Set<String> = [
+            "manage", "management", "configure",
+            "configuration", "setup", "reset", "refresh",
+            "resync", "sync", "rebuild", "install",
+            "uninstall", "update",
+        ]
+        let managedObjects: Set<String> = [
+            "library", "cache", "catalog", "catalogue",
+            "files", "downloads", "addon", "addons",
+            "account", "provider", "debrid", "app",
+            "المكتبة", "الاضافة", "الإضافة",
+        ]
+        if paired(management, managedObjects, within: 3) {
+            return true
+        }
+        // Settings only with a utility qualifier, never
+        // bare («addon settings», «account settings»,
+        // «إعدادات الإضافة»); a film «Settings» survives.
+        if paired(["settings", "setting", "إعدادات",
+                   "اعدادات"],
+                  managedObjects, within: 2) {
+            return true
+        }
+        // Anchored utility labels: configure/login/
+        // logout as the leading action («Configure
+        // MediaFusion», «Login to Real-Debrid»,
+        // «تسجيل الدخول»), file/library manager, and
+        // the recycle-bin label. Anchoring keeps titles
+        // merely containing the word («The Login»)
+        // safe.
+        if ["configure", "login", "logout", "uninstall"]
+            .contains(tokens[0]) {
+            return true
+        }
+        let phrases: [[String]] = [
+            ["log", "in"], ["sign", "in"], ["log", "out"],
+            ["sign", "out"], ["file", "manager"],
+            ["files", "manager"], ["library", "manager"],
+            ["recycle", "bin"], ["open", "settings"],
+            ["تسجيل", "الدخول"], ["تسجيل", "الخروج"],
+            ["سلة", "المهملات"],
+        ]
+        // log/sign phrases only when leading, like the
+        // anchored labels above; manager/bin phrases
+        // anywhere (they are not plausible titles).
+        if phrases.prefix(4).contains(where: {
+            Array(tokens.prefix(2)) == $0
+        }) {
+            return true
+        }
+        return phrases.dropFirst(4).contains {
+            hasAdjacent($0)
+        }
+    }
+
     var displayYear: String? {
         if let year { return String(year.value) }
         return releaseInfo
@@ -672,8 +857,17 @@ struct CatalogResponse: Decodable {
         case metas, results, items
     }
     init(from decoder: Decoder) throws {
+        // Build 46: drop non-content utility entries
+        // («Delete all files»…) at ingestion — this is
+        // the one chokepoint every addon catalog list
+        // (Home rows, movies/series, search, similar,
+        // tonight) decodes through. Filter AFTER the
+        // metas/results/items fallback choice so the
+        // alternate-key semantics are unchanged.
         if let list = try? LossyArray<MetaPreview>(from: decoder) {
-            metas = list.elements
+            metas = list.elements.filter {
+                !$0.isNonContentUtilityItem
+            }
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -686,6 +880,7 @@ struct CatalogResponse: Decodable {
             metas = c.tolerantLossy([MetaPreview].self,
                                     forKey: .items)
         }
+        metas = metas.filter { !$0.isNonContentUtilityItem }
     }
 }
 
@@ -1508,9 +1703,14 @@ extension MetaDetail {
         cast = c.tolerantOptional(FlexibleStringList.self, forKey: .cast)
         director = c.tolerantOptional(FlexibleStringList.self,
                                       forKey: .director)
+        // Build 46: same utility-entry drop as catalogs,
+        // so a «Delete all files» recommendation can
+        // never reach the similar row either.
         recommendations = c.contains(.recommendations)
             ? c.tolerantLossy([MetaPreview].self,
-                              forKey: .recommendations) : nil
+                              forKey: .recommendations)
+                .filter { !$0.isNonContentUtilityItem }
+            : nil
         certification = c.tolerantOptional(String.self,
                                            forKey: .certification)
         status = c.tolerantOptional(String.self, forKey: .status)

@@ -259,7 +259,11 @@ struct DetailView: View {
     /// (kind first, then stated quality — build 43).
     private var directTrailer: AddonStream? {
         detail?.trailerStreams?
-            .filter(Self.isDirectTrailer)
+            .filter {
+                Self.isDirectTrailer($0)
+                    && DiscoveryService
+                        .trailerLabelRank($0) <= 2
+            }
             .min(by: {
                 let rank0 = DiscoveryService
                     .trailerLabelRank($0)
@@ -273,12 +277,18 @@ struct DetailView: View {
     /// Add-on ytId, metadata only (build 43: never
     /// extracted or played; honest-note proof only).
     private var youtubeTrailerID: String? {
-        detail?.trailerStreams?.first { $0.ytId != nil }?.ytId
+        detail?.trailerStreams?.first {
+            $0.ytId != nil
+                && DiscoveryService.trailerLabelRank($0) <= 2
+        }?.ytId
     }
     /// Trailer sent as a torrent hash: playable in-app after
     /// Debrid resolution, like any other stream.
     private var debridTrailer: AddonStream? {
-        detail?.trailerStreams?.first { $0.isDebridResolvable }
+        detail?.trailerStreams?.first {
+            $0.isDebridResolvable
+                && DiscoveryService.trailerLabelRank($0) <= 2
+        }
     }
     /// Meta direct trailer, else the expanded search's find.
     private var effectiveDirectTrailer: AddonStream? {
@@ -1956,15 +1966,17 @@ struct DetailView: View {
         // column itself follows the UI direction (Arabic aligns
         // to the right edge of the column).
         return HStack(alignment: .bottom, spacing: 48) {
-            // Poster: whole and uncropped, quality follows the
-            // poster-quality setting again (the forced detail
-            // max-quality + .fill crop was the regression).
+            // Poster fills its frame, cropped (build 46,
+            // item 4: .fit letterboxed a landscape
+            // fallback in the portrait frame with black
+            // bars); quality follows the poster-quality
+            // setting.
             ZStack {
                 PosterImage(urlString: meta.poster,
                             title: meta.name,
                             fallbackURLString: meta.background,
                             maxPixelSize: posterWidth * 2,
-                            contentMode: .fit)
+                            contentMode: .fill)
                 // Selected season's poster crossfades over
                 // the main poster (بوستر كل موسم).
                 if let seasonPoster = activeSeasonPosterURL {
@@ -1972,7 +1984,7 @@ struct DetailView: View {
                                 title: meta.name,
                                 maxPixelSize: posterWidth * 2,
                                 showsPlaceholder: false,
-                                contentMode: .fit)
+                                contentMode: .fill)
                         .id(seasonPoster)
                         .transition(.opacity)
                 }
@@ -2717,13 +2729,27 @@ struct DetailView: View {
             guard !Task.isCancelled,
                   focusedAction == .trailer,
                   playback == nil else { return }
-            if effectiveDirectTrailer != nil {
+            // Full-screen hover preview (build 46): only
+            // a banner-quality trailer plays stretched
+            // over the backdrop — no iTunes clip, no
+            // low-res, no trivial clip. Those remain
+            // for the contained poster card / explicit
+            // press (labelled) respectively.
+            if let trailer = effectiveDirectTrailer,
+               !discoveredTrailerIsPreviewClip,
+               DiscoveryService
+                .isBannerQualityPreview(trailer) {
                 withAnimation { trailerPreviewActive = true }
                 return
             }
+            // A known trailer below the banner floor does
+            // not end the search: another add-on may hold
+            // a banner-quality one (gate below decides).
             // Hover preview uses the cheap expanded sources
-            // (other meta add-ons' direct links, iTunes
-            // clip when no Debrid candidate exists). The
+            // (other meta add-ons' direct links only —
+            // build 46: no iTunes clip on the full-screen
+            // backdrop; it plays only in the contained
+            // poster card, or on explicit press). The
             // standalone "<title> Trailer" catalog sweep is
             // press-only (round 10 perf): resting focus on
             // the trailer button must not fan out a search
@@ -2733,13 +2759,17 @@ struct DetailView: View {
             // account; it resolves on an explicit press.
             let found = await searchExpandedTrailer(
                 includeStandalone: false,
-                includeITunesPreview: true)
+                includeITunesPreview: false)
             guard !Task.isCancelled,
                   generation == trailerGeneration,
                   profileID == store.activeProfileID,
                   focusedAction == .trailer,
                   playback == nil,
-                  found.direct != nil else { return }
+                  let foundTrailer = found.direct,
+                  !found.isPreviewClip,
+                  DiscoveryService
+                    .isBannerQualityPreview(foundTrailer)
+            else { return }
             withAnimation { trailerPreviewActive = true }
         }
     }
@@ -3127,7 +3157,11 @@ struct DetailView: View {
             return all
         }
         let all = (detail?.trailerStreams ?? []) + collected
-        let direct = all.filter(Self.isDirectTrailer)
+        let direct = all.filter {
+                Self.isDirectTrailer($0)
+                    && DiscoveryService
+                        .trailerLabelRank($0) <= 2
+            }
             .min(by: {
                 let rank0 = DiscoveryService
                     .trailerLabelRank($0)
@@ -3138,9 +3172,15 @@ struct DetailView: View {
                     > StreamParser.parse($1).qualityRank
             })
         return (direct,
-                all.first { $0.isDebridResolvable },
+                all.first {
+                    $0.isDebridResolvable
+                        && DiscoveryService
+                            .trailerLabelRank($0) <= 2
+                },
                 all.first {
                     !($0.ytId?.isEmpty ?? true)
+                        && DiscoveryService
+                            .trailerLabelRank($0) <= 2
                 }?.ytId)
     }
 
@@ -3353,7 +3393,7 @@ struct DetailView: View {
                                 : (meta.background ?? meta.poster),
                             qualityOverride: detailQuality,
                             maxPixelSize: 960,
-                            contentMode: .fit)
+                            contentMode: .fill)
                             .frame(width: 480, height: 270)
                         if hideDetails {
                             Color.black.opacity(0.45)

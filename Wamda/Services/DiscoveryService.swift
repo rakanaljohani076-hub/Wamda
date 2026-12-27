@@ -541,14 +541,34 @@ enum DiscoveryService {
         return 1
     }
 
+    /// Where a focus preview will play (build 46).
+    /// The surface decides the quality floor: build 45
+    /// applied the banner floor to the shared lookup,
+    /// which killed poster previews too (series iTunes
+    /// rejected outright, diag fail=itunesnomatch, the
+    /// poster never expanded). Now: `.posterCard` is
+    /// the contained expanded card — iTunes 30-second
+    /// preview (series AND movie) and explicit
+    /// sub-720p official trailers may play there, at
+    /// card size, never stretched. `.banner` is the
+    /// full-screen hero — official/high-quality add-on
+    /// trailer only, no iTunes, no low-res. `.detail`
+    /// is the explicit trailer press (its standalone/
+    /// Debrid phases run before its own iTunes last
+    /// resort, so it opts out of the fallback here).
+    /// A labelled clip/featurette/spot/promo (rank 3)
+    /// is rejected on EVERY surface.
+    enum TrailerPreviewSurface {
+        case posterCard, banner, detail
+    }
+
     /// Playable trailer for a catalog item (build 43):
     /// add-on direct links first, official full trailer
     /// priority among them (kind, then quality); the
     /// iTunes 30-second preview is the fallback when
-    /// `includeITunesFallback` (poster/banner preview —
-    /// the detail press path runs its standalone/Debrid
-    /// phases before iTunes, so it opts out). No YouTube
-    /// extraction, no TMDB/KinoCheck video lookup.
+    /// `includeITunesFallback` AND the surface is the
+    /// contained poster card. No YouTube extraction,
+    /// no TMDB/KinoCheck video lookup.
     /// Hits cache 30 min; misses only 5 min (build 44:
     /// a 30-minute negative cache kept a title trailer-
     /// less long after an add-on/token change that the
@@ -558,7 +578,8 @@ enum DiscoveryService {
     @MainActor
     static func directTrailer(
         for preview: MetaPreview, store: AppStore,
-        includeITunesFallback: Bool = true
+        includeITunesFallback: Bool = true,
+        surface: TrailerPreviewSurface = .posterCard
     ) async -> AddonStream? {
         let mode = store.settings.focusPreviewMode
         let delay = store.settings.trailerPreviewDelay
@@ -573,6 +594,11 @@ enum DiscoveryService {
             + "|\(preview.resolvedIMDbID ?? "")"
             + "|\(addonFingerprint)"
             + "|itunes:\(includeITunesFallback)"
+            // Surface in the key: a poster-card iTunes hit
+            // must never serve the banner, and a banner
+            // quality-floor miss must never block the
+            // contained poster preview (build 46).
+            + "|surface:\(surface)"
             + "|title:\(preview.name)"
         if let cached = trailerCache[key] {
             let ttl: TimeInterval = cached.stream == nil
@@ -675,15 +701,18 @@ enum DiscoveryService {
             if metaYear == nil { metaYear = year }
             for stream in streams {
                 let rank = Self.trailerLabelRank(stream)
-                // Build 45, item 13: a labelled clip /
-                // featurette / spot / promo is a trivial
-                // scene, not a preview — never play it on
-                // poster/banner. Explicit <=480p is below
-                // the quality floor too. Official trailer /
-                // trailer / teaser only; nothing beats a
-                // trivial low-quality clip.
+                // A labelled clip / featurette / spot /
+                // promo is a trivial scene, not a
+                // preview — never play it anywhere
+                // (build 45, kept). Explicit sub-720p is
+                // below the BANNER quality floor only
+                // (build 46): inside the contained
+                // expanded poster card it is not
+                // stretched, so it may play there; the
+                // full-screen banner rejects it.
                 guard rank <= 2,
-                      Self.trailerQualityRank(stream) != 1
+                      surface != .banner
+                        || Self.trailerQualityRank(stream) != 1
                 else { continue }
                 guard let current = addonBest else {
                     addonBest = (stream, rank)
@@ -707,7 +736,11 @@ enum DiscoveryService {
                 sawYTIDOnly
                     ? "poster-preview: addon ytId metadata only, no direct link"
                     : "poster-preview: no addon direct trailer")
-            if includeITunesFallback, !Task.isCancelled {
+            // iTunes ONLY inside the contained expanded
+            // poster card (build 46) — never stretched
+            // across the full-screen banner/detail hover.
+            if includeITunesFallback,
+               surface == .posterCard, !Task.isCancelled {
                 // Multi-title iTunes search (build 44):
                 // meta English name first, then TMDB
                 // English/original titles, display title
@@ -812,20 +845,23 @@ enum DiscoveryService {
         return 0
     }
 
-    /// Build 45, item 13 quality floor for the
-    /// full-screen banner: never upscale a low-res clip
-    /// across 1920pt. The iTunes 30-second preview
-    /// (low resolution by construction) and explicit
-    /// sub-720p links stay off the banner — the static
-    /// backdrop shows instead. An unlabelled add-on
-    /// direct trailer (CDN link, no resolution token)
-    /// is allowed: unknown is not proof of low quality,
-    /// and official trailers from add-ons are the
-    /// preferred source. Poster-card preview (smaller
-    /// rect) keeps the iTunes movie preview contained.
+    /// Quality floor for the full-screen banner (build
+    /// 45, kept in build 46): never upscale a low-res
+    /// clip across 1920pt. The iTunes 30-second preview
+    /// (low resolution by construction, series or
+    /// movie), explicit sub-720p links and labelled
+    /// clip/featurette/spot/promo stay off the banner
+    /// — the static backdrop shows instead. An
+    /// unlabelled add-on direct trailer (CDN link, no
+    /// resolution token) is allowed: unknown is not
+    /// proof of low quality, and official trailers
+    /// from add-ons are the preferred source. The
+    /// contained poster card is the one surface where
+    /// the iTunes preview may play.
     static func isBannerQualityPreview(
         _ stream: AddonStream) -> Bool {
         if stream.name == "Apple" { return false }
+        if trailerLabelRank(stream) > 2 { return false }
         let quality = trailerQualityRank(stream)
         return quality == 0 || quality >= 2
     }
@@ -837,6 +873,79 @@ enum DiscoveryService {
                 KeychainStore.Keys.tmdbToken),
               !token.isEmpty else { return nil }
         return token
+    }
+
+    /// TMDB artwork for a title whose add-on poster is
+    /// missing/broken (build 46, item 6: 'The Institute'
+    /// showed the icon+name placeholder). PosterCard's
+    /// chain is add-on poster -> this TMDB poster ->
+    /// backdrop (fill-cropped) -> placeholder last.
+    /// Existing token plumbing only (Keychain, tmdb:/tt
+    /// mapping via resolveTMDBID); no token / no mapping
+    /// / anime namespace = (nil, nil), uncached when
+    /// there is no token so saving one takes effect on
+    /// the next card. Hits cache 24 h (artwork is
+    /// stable), misses only 5 min so a transient TMDB/
+    /// network failure cannot pin the placeholder; the
+    /// key carries a token fingerprint.
+    @MainActor
+    private static var tmdbArtworkCache:
+        [String: (poster: String?, backdrop: String?,
+                  at: Date)] = [:]
+
+    @MainActor
+    static func tmdbArtworkFallback(
+        for preview: MetaPreview
+    ) async -> (poster: String?, backdrop: String?) {
+        let type = AddonResource.canonicalType(preview.type)
+        guard type == "series" || type == "movie",
+              let token = tmdbToken() else {
+            return (nil, nil)
+        }
+        let fingerprint = SHA256.hash(
+            data: Data(token.utf8)).prefix(4)
+            .map { String(format: "%02x", $0) }.joined()
+        let key = "\(type)|\(preview.id)"
+            + "|\(preview.resolvedIMDbID ?? "")"
+            + "|\(fingerprint)"
+        if let cached = tmdbArtworkCache[key] {
+            let hit = cached.poster != nil
+                || cached.backdrop != nil
+            let ttl: TimeInterval = hit ? 86_400 : 300
+            if Date().timeIntervalSince(cached.at) < ttl {
+                return (cached.poster, cached.backdrop)
+            }
+        }
+        let lookupID = preview.id.hasPrefix("tmdb:")
+            || normalizedIMDbID(preview.id) != nil
+            ? preview.id
+            : (preview.resolvedIMDbID ?? preview.id)
+        var poster: String?
+        var backdrop: String?
+        if let tmdbID = await resolveTMDBID(
+            metaID: lookupID, type: type, token: token),
+           let json = await tmdbGET(
+            path: "/\(type == "series" ? "tv" : "movie")"
+                + "/\(tmdbID)",
+            token: token) {
+            poster = imageURL(
+                json["poster_path"] as? String, size: "w500")
+            backdrop = imageURL(
+                json["backdrop_path"] as? String,
+                size: "w780")
+        }
+        if !Task.isCancelled {
+            if tmdbArtworkCache.count > 300 {
+                let oldest = tmdbArtworkCache.sorted {
+                    $0.value.at < $1.value.at
+                }.prefix(150).map(\.key)
+                for stale in oldest {
+                    tmdbArtworkCache.removeValue(forKey: stale)
+                }
+            }
+            tmdbArtworkCache[key] = (poster, backdrop, Date())
+        }
+        return (poster, backdrop)
     }
 
     /// TMDB identify cache (round 10 perf): cast, similar,
@@ -2478,7 +2587,11 @@ enum TrailerService {
         }
         let streams = detail.trailerStreams ?? []
         let addonDirect = streams
-            .filter(DiscoveryService.isDirectTrailer)
+            .filter {
+                DiscoveryService.isDirectTrailer($0)
+                    && DiscoveryService
+                        .trailerLabelRank($0) <= 2
+            }
             .min(by: {
                 let rank0 = DiscoveryService
                     .trailerLabelRank($0)
@@ -2490,7 +2603,11 @@ enum TrailerService {
             })
         // Best ytId by kind, metadata only.
         let ytMetadata = streams
-            .filter { !($0.ytId?.isEmpty ?? true) }
+            .filter {
+                !($0.ytId?.isEmpty ?? true)
+                    && DiscoveryService
+                        .trailerLabelRank($0) <= 2
+            }
             .min(by: {
                 DiscoveryService.trailerLabelRank($0)
                     < DiscoveryService.trailerLabelRank($1)
@@ -2535,7 +2652,8 @@ enum TrailerService {
                         store: AppStore) async -> TrailerInfo? {
         if let direct = await DiscoveryService.directTrailer(
             for: preview, store: store,
-            includeITunesFallback: false) {
+            includeITunesFallback: false,
+            surface: .detail) {
             return TrailerInfo(directStream: direct,
                                name: direct.title ?? direct.name)
         }
@@ -2657,7 +2775,11 @@ enum TrailerService {
                 mentionsTrailer($0)
             }
             if let direct = streams
-                .filter(DiscoveryService.isDirectTrailer)
+                .filter {
+                    DiscoveryService.isDirectTrailer($0)
+                        && DiscoveryService
+                            .trailerLabelRank($0) <= 2
+                }
                 .min(by: {
                     let rank0 = DiscoveryService
                         .trailerLabelRank($0)
@@ -2673,12 +2795,16 @@ enum TrailerService {
             if result.debrid == nil {
                 result.debrid = streams.first {
                     $0.isDebridResolvable
+                        && DiscoveryService
+                            .trailerLabelRank($0) <= 2
                 }
             }
             // ytId: metadata only, never played.
             if result.youtubeID == nil {
                 result.youtubeID = streams.first {
                     !($0.ytId?.isEmpty ?? true)
+                        && DiscoveryService
+                            .trailerLabelRank($0) <= 2
                 }?.ytId
             }
         }
@@ -2788,24 +2914,20 @@ enum TrailerService {
     /// route first and label this honestly when presenting.
     /// Exact title (+ year when known) matches only, so a
     /// same-named different work's clip never plays.
+    /// `forPreview` marks the contained poster-card
+    /// preview (build 46): series AND movie previews play
+    /// there, inside the expanded card at card size.
+    /// Build 45 rejected series previews outright, which
+    /// killed every series poster preview (diag
+    /// fail=itunesnomatch); the full-screen banner is
+    /// gated separately (surface + isBannerQualityPreview)
+    /// and never receives this clip.
     @MainActor
     static func iTunesPreview(
         titles: [String], year: Int?, type: String,
         forPreview: Bool = false
     ) async -> AddonStream? {
-        // Build 45, item 13: for a series the iTunes
-        // "preview" is a 30-second scene cut from an
-        // episode (a character walking through an
-        // office) at low resolution — trivial and
-        // useless as a poster/banner preview. Show
-        // nothing instead. The detail-page explicit
-        // trailer press keeps its last-resort fallback.
-        if forPreview,
-           AddonResource.canonicalType(type) == "series" {
-            logDiagnostic(
-                "itunes-preview: series episode scene rejected for preview")
-            return nil
-        }
+        _ = forPreview
         // Caller order is the priority (build 44: meta
         // English, TMDB English/original, display last);
         // Arabic spellings sink below non-Arabic ones

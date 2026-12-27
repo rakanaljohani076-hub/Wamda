@@ -2694,6 +2694,16 @@ final class PlayerBookkeeping {
     var pendingSkipSegment: SkipSegment? = nil
     var pendingSkipAutomatic = false
     var pendingSkipForceNext = false
+    /// Skip-seek verification (build 46, chunk A): a
+    /// skip seek is fire-and-forget on both engines
+    /// (remux nonce -> Task, native player.seek with
+    /// no completion), so a seek dropped by a
+    /// not-ready / reloading engine was final and the
+    /// segment replayed until a second press. The
+    /// press now verifies the playhead reached the
+    /// target and re-issues the SAME seek, bounded.
+    var skipSeekVerifyTask: Task<Void, Never>? = nil
+    var skipSeekGeneration = 0
     /// Logo session generation (item 7): bumped per
     /// presentation/profile/title check so a late logo
     /// can never write into another title's session.
@@ -3133,6 +3143,16 @@ struct PlayerView: View {
                     }
                     return
                 }
+                // Build 46, chunk A: an arrow press is
+                // manual navigation — the viewer has
+                // taken over, so a pending skip-seek
+                // verification must not re-issue its
+                // seek under them.
+                if type == .upArrow || type == .downArrow
+                    || type == .leftArrow
+                    || type == .rightArrow {
+                    cancelSkipSeekVerification()
+                }
                 // Build 45, item 1: an arrow press does
                 // NOT cancel a pending skip-pill steal
                 // and does not block later steals — the
@@ -3228,6 +3248,15 @@ struct PlayerView: View {
                         },
                         seekTarget: remuxSeekTarget,
                         seekNonce: remuxSeekNonce,
+                        // Build 46, chunk A: a manual
+                        // scrub/scan in the remux chrome
+                        // is a user seek — it cancels a
+                        // pending skip-seek verification
+                        // (host seekPlayback covers the
+                        // hidden-anchor and native paths).
+                        onManualSeek: {
+                            cancelSkipSeekVerification()
+                        },
                         subtitleSelectionName: subtitleSelectionName,
                         subtitleSelectionNonce: subtitleSelectionNonce,
                         subtitleDriftRate: subtitleDriftRate,
@@ -3642,6 +3671,7 @@ struct PlayerView: View {
             exitGeneration += 1
             book.controlsHideTask?.cancel()
             cancelSkipFocusSteal()
+            cancelSkipSeekVerification()
             book.logoGeneration += 1
             failureMessageTask?.cancel()
             startBadgeTask?.cancel()
@@ -3708,6 +3738,7 @@ struct PlayerView: View {
         stats = PlaybackStats()
         isPaused = false
         didHandleEnd = false
+        cancelSkipSeekVerification()
         book.pendingSeekTarget = nil
         book.lastProgressTime = nil
         book.lastProgressAt = Date()
@@ -3733,6 +3764,7 @@ struct PlayerView: View {
         subtitleSyncAttempted = false
         didHandleEnd = false
         isPaused = false
+        cancelSkipSeekVerification()
         book.lastProgressAt = Date()
         engineOverride = nil
         clearFailureMessage()
@@ -3813,6 +3845,7 @@ struct PlayerView: View {
         exitGeneration += 1
         playbackGeneration += 1
         let generation = exitGeneration
+        cancelSkipSeekVerification()
         book.controlsHideTask?.cancel()
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
@@ -4634,6 +4667,7 @@ struct PlayerView: View {
             autoSkippedSegments.insert(segment.kind)
         }
         guard currentEngineProgressed else {
+            cancelSkipSeekVerification()
             book.pendingSkipSegment = segment
             book.pendingSkipAutomatic = automatic
             book.pendingSkipForceNext = forceNextEpisode
@@ -4685,9 +4719,95 @@ struct PlayerView: View {
         // restart the segment. The segment's own window
         // check retires the pill, and focus restores.
         guard target > currentSeconds + 0.5
-        else { return }
+        else {
+            cancelSkipSeekVerification()
+            return
+        }
         seekPlayback(to: target)
         noteDiagSkipSeek(target: target)
+        // Build 46, chunk A: verify this press's seek
+        // actually landed (see PlayerBookkeeping).
+        // Success floor: target minus a few seconds,
+        // or past the (chained) segment's window end,
+        // whichever is later — a keyframe landing a
+        // little early still counts, a playhead still
+        // inside the segment does not.
+        let endSegment = chainedIntro ?? segment
+        startSkipSeekVerification(
+            target: target,
+            successFloor: min(
+                target,
+                max(endSegment.windowEnd, target - 5)),
+            kinds: chainedIntro == nil
+                ? [segment.kind]
+                : [segment.kind, .intro])
+    }
+
+    /// Verify-after-seek for one skip press (build 46,
+    /// chunk A), shared by recap / intro / outro and
+    /// by both engines (the host owns seekPlayback).
+    /// Checks at ~0.6 s, ~1.5 s and ~3 s after the
+    /// press: playhead at/past `successFloor` = the
+    /// seek landed, done. Still short of it (dropped
+    /// by a reloading/not-ready engine, reverted to
+    /// the press position, or stalled inside the
+    /// segment) = re-issue the SAME seek. At most
+    /// three re-issues, then the press is left as-is
+    /// (a second manual press still works, as before).
+    /// Cancelled by: a user seek (seekPlayback not
+    /// flagged as this retry, remux scrub/scan via
+    /// onManualSeek), manual arrow navigation, exit /
+    /// disappear / engine fallback, a newer skip
+    /// press, or a different skip segment becoming
+    /// active before this one landed.
+    private func startSkipSeekVerification(
+        target: Double, successFloor: Double,
+        kinds: [SkipSegmentKind]
+    ) {
+        cancelSkipSeekVerification()
+        book.skipSeekGeneration += 1
+        let generation = book.skipSeekGeneration
+        let seekEngine = engine
+        book.skipSeekVerifyTask = Task { @MainActor in
+            // Cumulative checkpoints: 0.6 / 1.5 / 3.0 s.
+            for delayMs: UInt64 in [600, 900, 1500] {
+                try? await Task.sleep(
+                    nanoseconds: delayMs * 1_000_000)
+                guard !Task.isCancelled,
+                      generation == book.skipSeekGeneration,
+                      !isExiting, engine == seekEngine,
+                      currentEngineProgressed
+                else { return }
+                if currentSeconds >= successFloor {
+                    break
+                }
+                // A different segment is now the active
+                // one and this press never landed: the
+                // content/viewer moved on — do not
+                // drag the playhead to a stale target.
+                if let active = activeSkipSegment,
+                   !kinds.contains(active.kind) {
+                    break
+                }
+                // Never seek backwards (same rule as
+                // applySkip): a playhead already past
+                // the target needs no re-issue.
+                guard target > currentSeconds + 0.5
+                else { break }
+                seekPlayback(to: target,
+                             isSkipSeekRetry: true)
+                noteDiagSkipSeek(target: target)
+            }
+            if generation == book.skipSeekGeneration {
+                book.skipSeekVerifyTask = nil
+            }
+        }
+    }
+
+    private func cancelSkipSeekVerification() {
+        book.skipSeekGeneration += 1
+        book.skipSeekVerifyTask?.cancel()
+        book.skipSeekVerifyTask = nil
     }
 
     /// First-progress application of a skip stored before
@@ -4758,8 +4878,19 @@ struct PlayerView: View {
         seekPlayback(to: base + delta)
     }
 
-    private func seekPlayback(to seconds: Double) {
+    private func seekPlayback(
+        to seconds: Double,
+        isSkipSeekRetry: Bool = false
+    ) {
         guard seconds.isFinite else { return }
+        // Any seek that is not the skip verification
+        // re-issuing its own press supersedes it: a
+        // user seek (hidden-anchor +/-10, a newer
+        // skip press) must never be fought by a
+        // pending retry landing afterwards.
+        if !isSkipSeekRetry {
+            cancelSkipSeekVerification()
+        }
         let upper = durationSeconds > 1
             ? durationSeconds - 1 : max(seconds, 0)
         let target = wamdaClamped(seconds, 0, upper)
@@ -7362,6 +7493,10 @@ struct RemuxPlayerView: View {
     /// Host-driven seek (skip segments): set target, bump nonce.
     var seekTarget: Double = 0
     var seekNonce: Int = 0
+    /// Manual scrub/scan started in this chrome
+    /// (build 46, chunk A): the host cancels any
+    /// pending skip-seek verification.
+    var onManualSeek: () -> Void = {}
     /// Subtitle track to select (chosen file trackName or embedded
     /// label); bump nonce to re-apply during playback.
     var subtitleSelectionName: String? = nil
@@ -7482,6 +7617,17 @@ struct RemuxPlayerView: View {
     @State private var loadCompleted = false
     @State private var engineOwnerID: UUID?
     @State private var seekTask: Task<Void, Never>?
+    /// Host seek (skip) that arrived while the engine
+    /// could not take it — audio-switch reload in
+    /// flight, recovery load not completed (build 46,
+    /// chunk A). It used to be silently DROPPED by
+    /// the seekNonce guard, which is how a recap
+    /// press at t=0 (original-audio switch reloading
+    /// underneath) replayed the recap until a second
+    /// press. Latest wins; applied when the switch /
+    /// load settles; cleared by a manual scrub/scan
+    /// and on stop.
+    @State private var pendingHostSeekTarget: Double?
     // Mid-playback audio switch (selectAudioTrack costs an
     // internal reload): tracked explicitly so a failed/wedged
     // reload is recovered in place instead of poisoning the
@@ -7538,6 +7684,7 @@ struct RemuxPlayerView: View {
         audioDelayWatchdogTask?.cancel()
         audioDelayWatchdogTask = nil
         seekTask?.cancel()
+        pendingHostSeekTarget = nil
         audioSwitchTask?.cancel()
         audioSwitchTask = nil
         let switchWasInFlight = audioSwitchTargetID != nil
@@ -7763,15 +7910,27 @@ struct RemuxPlayerView: View {
                         else { engine.play() }
                     }
                     .onChange(of: seekNonce) { _ in
-                        // A seek into the switch reload competes
-                        // with the engine's own repositioning.
-                        guard audioSwitchTargetID == nil else { return }
-                        cancelScrub()
                         guard seekTarget.isFinite else { return }
+                        cancelScrub()
                         let upper = duration > 1
                             ? duration - 1 : max(seekTarget, 0)
                         let target = wamdaClamped(
                             seekTarget, 0, upper)
+                        // A seek into the switch reload /
+                        // recovery load competes with the
+                        // engine's own repositioning — but
+                        // dropping it lost the skip press
+                        // entirely (build 46, chunk A).
+                        // Queue it (latest wins) and land
+                        // it when the switch/load settles
+                        // (finishAudioSwitch / load).
+                        guard audioSwitchTargetID == nil,
+                              loadCompleted,
+                              !isRecoveringAudioSwitch
+                        else {
+                            pendingHostSeekTarget = target
+                            return
+                        }
                         seekTask?.cancel()
                         seekTask = Task {
                             await engine.seek(to: target)
@@ -7985,6 +8144,11 @@ struct RemuxPlayerView: View {
             }
             applyTrackPreferences(engine)
             reportSubtitleTracks()
+            // A skip seek queued during this (recovery)
+            // load lands now — unless the preference
+            // pass just started an audio-switch reload,
+            // in which case finishAudioSwitch lands it.
+            applyPendingHostSeek()
             // Offset changed while this load was in flight
             // (debounced apply deferred): apply it now that
             // the session is settled.
@@ -8120,6 +8284,31 @@ struct RemuxPlayerView: View {
             if pending != engine.activeAudioTrackIndex {
                 requestAudioSwitch(engine, trackID: pending)
             }
+        }
+        // A skip seek queued behind this reload lands
+        // now (build 46, chunk A); if a queued audio
+        // pick just started another switch, the guard
+        // inside keeps it queued for that settle.
+        applyPendingHostSeek()
+    }
+
+    /// Land a host (skip) seek that arrived while an
+    /// audio-switch reload / recovery load owned the
+    /// engine. No-op until the engine can take it;
+    /// the queue survives past the host verification
+    /// window, so a long reload cannot lose the press.
+    private func applyPendingHostSeek() {
+        guard let target = pendingHostSeekTarget,
+              loadCompleted, audioSwitchTargetID == nil,
+              !isRecoveringAudioSwitch, !didStopEngine,
+              let engine else { return }
+        pendingHostSeekTarget = nil
+        let upper = duration > 1
+            ? duration - 1 : max(target, 0)
+        let clamped = wamdaClamped(target, 0, upper)
+        seekTask?.cancel()
+        seekTask = Task {
+            await engine.seek(to: clamped)
         }
     }
 
@@ -9359,6 +9548,10 @@ struct RemuxPlayerView: View {
     private func scrub(by baseStep: Double) {
         stopScan()
         onInteraction()
+        // User seek: cancel host skip verification
+        // and drop any queued skip seek (chunk A).
+        onManualSeek()
+        pendingHostSeekTarget = nil
         guard duration.isFinite, duration > 0,
               baseStep.isFinite, currentTime.isFinite
         else { return }
@@ -9408,6 +9601,8 @@ struct RemuxPlayerView: View {
     /// x1. Select or play/pause lands on the shown position.
     private func pressScan(_ direction: Int) {
         onInteraction()
+        onManualSeek()
+        pendingHostSeekTarget = nil
         guard duration.isFinite, duration > 0, currentTime.isFinite
         else { return }
         scanLevel = scanLevel * direction > 0

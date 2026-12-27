@@ -2199,6 +2199,22 @@ struct RootView: View {
         // NavPillLabel), so profile + logo + seven words
         // read as a single grouped menu instead of
         // scattering across the bar.
+        // Build 46 root cause of the words STILL
+        // scattering full-width in build 45: the gold
+        // underline was a bare Capsule in the label's
+        // VStack. A Shape with only a height frame is
+        // horizontally FLEXIBLE, so every pill button
+        // claimed an equal share of the row's spare
+        // width (the Spacer shrank to zero) and the
+        // words sat centred in seven equal cells —
+        // spacing/padding changes could never fix that.
+        // The underline is now an overlay on the text
+        // (NavPillLabel), so it cannot size the label,
+        // and the word cluster is fixed-size here so
+        // nothing in it can claim spare width either:
+        // the Spacer alone takes the rest of the row,
+        // pinning profile + logo + words to the
+        // leading corner (physical right in RTL).
         HStack(spacing: 14) {
             profileCircle
             logoButton
@@ -2207,6 +2223,7 @@ struct RootView: View {
                     pillButton(item)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 0)
         }
         .frame(minHeight: 64)
@@ -2306,6 +2323,9 @@ struct RootView: View {
         }
         .buttonStyle(WamdaScaleFocusButtonStyle(
             scale: 1.06, glassBorder: false))
+        // Build 46: a pill is exactly its word's width,
+        // never a share of the bar (see topBar note).
+        .fixedSize(horizontal: true, vertical: false)
         .focused($chromeFocus, equals: item.rawValue)
         // Native focus only: left/right walk the pill,
         // down enters Home content by geometry. The old
@@ -2926,39 +2946,54 @@ struct NavPillLabel: View {
         red: 233 / 255, green: 196 / 255, blue: 106 / 255)
 
     var body: some View {
-        VStack(spacing: 7) {
-            Text(title)
-                .font(design.font(size: fontSize,
-                                  weight: isSelected
-                                      || isFocused
-                                      ? .bold : .semibold))
-                .lineLimit(1)
-                .fixedSize()
-                .layoutPriority(1)
-            // Light, smooth, thin gold underline — the
-            // ONE cursor, following focus only. Selected
-            // section gets no underline/fill (that was
-            // the stuck second indicator on الرئيسية).
-            Capsule(style: .continuous)
-                .fill(Self.gold.opacity(isFocused ? 0.95 : 0))
-                .frame(height: 3)
-                .shadow(color: isFocused
-                        ? Self.gold.opacity(0.45) : .clear,
-                        radius: 8, y: 2)
-                .scaleEffect(x: isFocused ? 1 : 0.55)
-        }
-        .foregroundColor(.white.opacity(
-            isFocused || isSelected ? 1 : 0.72))
-        .shadow(color: .black.opacity(0.55),
-                radius: 8, y: 2)
-        // Build 45: side padding 4 (was 6) — with the
-        // top bar's inner spacing 1 the glyph-to-glyph
-        // gap between words is 9pt, one close group.
-        .padding(.horizontal, 4)
-        .padding(.vertical, 6)
-        .animation(.timingCurve(0.22, 0.61, 0.21, 1.0,
-                                duration: 0.32),
-                   value: isFocused)
+        // Build 46: the underline is an OVERLAY on the
+        // text, not a VStack sibling. As a sibling the
+        // bare Capsule (height frame only) was
+        // horizontally flexible and stretched every
+        // pill to an equal share of the bar — the
+        // scattered-words bug. As an overlay it takes
+        // exactly the word's width and cannot affect
+        // the label's size at all. The 10pt bottom
+        // padding reserves the old VStack geometry
+        // (7 gap + 3 underline) below the text.
+        Text(title)
+            .font(design.font(size: fontSize,
+                              weight: isSelected
+                                  || isFocused
+                                  ? .bold : .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .overlay(alignment: .bottom) {
+                // Light, smooth, thin gold underline —
+                // the ONE cursor, following focus only.
+                // Selected section gets no underline/
+                // fill (that was the stuck second
+                // indicator on الرئيسية).
+                Capsule(style: .continuous)
+                    .fill(Self.gold.opacity(
+                        isFocused ? 0.95 : 0))
+                    .frame(height: 3)
+                    .shadow(color: isFocused
+                            ? Self.gold.opacity(0.45)
+                            : .clear,
+                            radius: 8, y: 2)
+                    .scaleEffect(x: isFocused ? 1 : 0.55)
+                    .offset(y: 10)
+            }
+            .padding(.bottom, 10)
+            .foregroundColor(.white.opacity(
+                isFocused || isSelected ? 1 : 0.72))
+            .shadow(color: .black.opacity(0.55),
+                    radius: 8, y: 2)
+            // Build 45: side padding 4 (was 6) — with
+            // the top bar's inner spacing 1 the
+            // glyph-to-glyph gap between words is 9pt,
+            // one close group.
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+            .animation(.timingCurve(0.22, 0.61, 0.21, 1.0,
+                                    duration: 0.32),
+                       value: isFocused)
     }
 }
 

@@ -817,6 +817,13 @@ struct PosterImage: View {
     var kind: ArtworkKind = .poster
     /// Second-chance artwork when the primary is nil/broken.
     var fallbackURLString: String? = nil
+    /// Further candidates after the fallback, in order
+    /// (build 46 poster chain: add-on poster -> TMDB
+    /// poster -> backdrop -> TMDB backdrop). Candidates
+    /// may be inserted asynchronously (TMDB lookup);
+    /// artwork already on screen stays up while the
+    /// better candidate loads — no placeholder flash.
+    var additionalFallbackURLStrings: [String] = []
     /// Detail page forces max quality regardless of poster setting.
     var qualityOverride: PosterQuality? = nil
     /// Decode cap (longest side, px). Callers pass ~2x tile size;
@@ -832,8 +839,11 @@ struct PosterImage: View {
     /// its card is focused). Flipping back to false keeps any
     /// already-loaded image for the fade-out / next focus.
     var loadsArtwork: Bool = true
-    /// .fit shows the WHOLE image uncropped (poster cards,
-    /// item 3); .fill (default) covers full-bleed backdrops.
+    /// .fill (default) covers the frame, cropping
+    /// overflow — poster cards always fill (build 46:
+    /// .fit letterboxed a landscape image in a portrait
+    /// card with black bars). .fit remains only for
+    /// whole-artwork surfaces (detail backdrop, logos).
     var contentMode: ContentMode = .fill
     /// Focal anchor for .fill overflow (round 10 banner):
     /// .top keeps heads/faces in frame and crops the
@@ -841,11 +851,22 @@ struct PosterImage: View {
     /// matters when the artwork aspect differs from the
     /// frame; exact-aspect art is never cropped.
     var imageAlignment: Alignment = .center
+    /// Primary candidate failed its first load attempt
+    /// (build 46): PosterCard starts its TMDB artwork
+    /// lookup from here when the add-on poster URL is
+    /// present but broken. Fires once per candidate set.
+    var onPrimaryFailed: (() -> Void)? = nil
 
     @State private var image: UIImage?
     /// Task key the current `image` belongs to, so a recycled cell
     /// never shows the previous title's artwork.
     @State private var loadedKey: String?
+    /// Candidate URL the current `image` came from: when
+    /// a better candidate is inserted ahead of it (TMDB
+    /// poster arriving after the backdrop showed), the
+    /// image stays on screen instead of flashing the
+    /// placeholder while the new candidate loads.
+    @State private var loadedURL: String?
 
     private var quality: PosterQuality {
         qualityOverride ?? store.settings.posterQuality
@@ -858,7 +879,9 @@ struct PosterImage: View {
     /// left/right-arrow lag.
     private var candidates: [String] {
         var seen = Set<String>()
-        return [urlString, fallbackURLString]
+        let raw: [String?] = [urlString, fallbackURLString]
+            + additionalFallbackURLStrings.map { Optional($0) }
+        return raw
             .compactMap {
                 ArtworkURLMemo.upgraded($0, quality: quality,
                                         kind: kind)
@@ -875,16 +898,22 @@ struct PosterImage: View {
     }
 
     var body: some View {
-        ZStack(alignment: imageAlignment) {
-            // Placeholder only until artwork lands: with
-            // .fit posters it must not peek out around the
-            // uncropped image, and dropping it saves overdraw.
-            if showsPlaceholder,
-               image == nil || loadedKey != taskKey {
+        // Artwork on screen for the current candidate set,
+        // or for a candidate still in the set after a
+        // better one was inserted ahead of it (build 46).
+        let shownImage: UIImage? =
+            loadedKey == taskKey
+            || loadedURL.map({ candidates.contains($0) })
+                == true
+            ? image : nil
+        return ZStack(alignment: imageAlignment) {
+            // Placeholder only until artwork lands; dropping
+            // it once artwork shows saves overdraw.
+            if showsPlaceholder, shownImage == nil {
                 placeholder
             }
-            if let image, loadedKey == taskKey {
-                Image(uiImage: image)
+            if let shownImage {
+                Image(uiImage: shownImage)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
                     .transition(.opacity)
@@ -913,38 +942,45 @@ struct PosterImage: View {
             if taskKey == key {
                 image = nil
                 loadedKey = nil
+                loadedURL = nil
             }
+            onPrimaryFailed?()
             return
         }
         let cap = min(max(maxPixelSize, 200), 3840)
-        func publish(_ loaded: UIImage) -> Bool {
+        func publish(_ loaded: UIImage, url: String) -> Bool {
             guard !Task.isCancelled, taskKey == key
             else { return false }
             image = loaded
             loadedKey = key
+            loadedURL = url
             return true
         }
-        // Cached primary: done. A cached FALLBACK is only an
-        // interim picture — the old code returned it as final
-        // and never fetched the primary, so a poster that once
-        // fell back stayed on the wrong/low artwork for the
-        // whole mount.
-        if let cached = ArtworkImageCache.shared.cachedImage(
-            urlString: urls[0], maxPixelSize: cap) {
-            _ = publish(cached)
-            return
+        // Best cached candidate first: a cached FALLBACK
+        // is only an interim picture — the old code
+        // returned it as final and never fetched the
+        // primary, so a poster that once fell back stayed
+        // on the wrong/low artwork for the whole mount.
+        // Only candidates AHEAD of the one showing are
+        // still owed a fetch.
+        var showingIndex: Int?
+        for (index, url) in urls.enumerated() {
+            if let cached = ArtworkImageCache.shared
+                .cachedImage(urlString: url,
+                             maxPixelSize: cap) {
+                if publish(cached, url: url) {
+                    if index == 0 { return }
+                    showingIndex = index
+                }
+                break
+            }
         }
-        var showingFallback = false
-        if urls.count > 1,
-           let cached = ArtworkImageCache.shared.cachedImage(
-               urlString: urls[1], maxPixelSize: cap) {
-            showingFallback = publish(cached)
-        }
-        // Primary first, then fallback; then bounded retries
-        // of the primary (or of both when nothing showed) so
-        // a transient failure / negative-cache window does
-        // not pin the placeholder or the fallback forever
-        // while the cell stays on screen. Lazy cells cancel
+        // Candidates in order; then bounded retries of
+        // the ones ahead of whatever is showing (or of
+        // all when nothing showed) so a transient
+        // failure / negative-cache window does not pin
+        // the placeholder or a fallback forever while
+        // the cell stays on screen. Lazy cells cancel
         // this task when they scroll away.
         let retryDelays: [UInt64] = [
             0, 15_000_000_000, 45_000_000_000,
@@ -956,32 +992,38 @@ struct PosterImage: View {
                 guard !Task.isCancelled, taskKey == key
                 else { return }
             }
-            // Nothing on screen: retry both candidates.
-            // Fallback showing: retry only the primary.
-            let order = showingFallback ? [urls[0]] : urls
-            for url in order {
+            let order = showingIndex.map {
+                Array(0..<$0)
+            } ?? Array(urls.indices)
+            for index in order {
+                let url = urls[index]
                 let loaded = await ArtworkImageCache.shared
                     .image(urlString: url, maxPixelSize: cap)
                 guard !Task.isCancelled, taskKey == key
                 else { return }
                 if let loaded {
-                    if url == urls[0] {
-                        _ = publish(loaded)
-                        return
+                    if publish(loaded, url: url) {
+                        if index == 0 { return }
+                        showingIndex = index
                     }
-                    showingFallback = publish(loaded)
+                    // First success this attempt is the
+                    // best available now; later (worse)
+                    // candidates must not overwrite it.
+                    break
+                }
+                if index == 0, attempt == 0 {
+                    // Add-on poster present but broken:
+                    // let the card start its TMDB lookup
+                    // while the backdrop covers meanwhile.
+                    onPrimaryFailed?()
                 }
             }
-            if showingFallback, attempt == 0 {
-                // Fallback is on screen; keep retrying only
-                // the primary on the schedule above.
-                continue
-            }
         }
-        if !showingFallback, taskKey == key,
+        if showingIndex == nil, taskKey == key,
            !Task.isCancelled {
             image = nil
             loadedKey = nil
+            loadedURL = nil
         }
     }
 
@@ -1025,10 +1067,12 @@ struct PosterImage: View {
 /// call-site compatibility and are ignored. Year/duration
 /// badges still follow their settings (default off).
 ///
-/// Focused poster (item 3): NO morph to landscape, NO crop.
-/// The whole poster stays visible (aspect-fit) at rest;
-/// focus only scales it (button style) and lights the
-/// snowy-glass border/glow (item 8). Build 42: while the
+/// Focused poster: focus only scales it (button style)
+/// and lights the snowy-glass border/glow (item 8).
+/// Artwork ALWAYS fills the card frame, cropped
+/// (build 46, item 4: aspect-fit letterboxed a
+/// landscape image in a portrait card with black
+/// top/bottom bars). Build 42: while the
 /// focus preview plays, the card EXPANDS WIDE (animated
 /// width, height unchanged) and the trailer plays muted
 /// inside the expanded rect, like the reference clip;
@@ -1051,6 +1095,10 @@ struct PosterCard: View {
     /// portrait even when the global poster shape is
     /// landscape). Nil follows `settings.posterShape`.
     var shapeOverride: PosterShape? = nil
+    /// Card width override (build 46, item 7): search
+    /// results fit exactly three across beside the
+    /// keyboard, slightly under the row card width.
+    var widthOverride: CGFloat? = nil
 
     /// Height of the title block under the poster, so
     /// callers overlaying the card's bottom edge (Home
@@ -1082,6 +1130,16 @@ struct PosterCard: View {
     /// the timer, collapses the card and stops playback.
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
+    /// TMDB artwork fallback (build 46, item 6), fenced
+    /// to the title it was fetched for so a recycled
+    /// card never shows the previous title's poster.
+    /// `artworkFallbackKey` is set only when the lookup
+    /// SETTLES (hit or miss) for that title.
+    @State private var tmdbPosterURL: String?
+    @State private var tmdbBackdropURL: String?
+    @State private var artworkFallbackKey: String?
+    @State private var artworkLookupKey: String?
+    @State private var artworkTask: Task<Void, Never>?
 
     /// Round 10 (item 2): never a title under the poster,
     /// whatever the call site or the old setting says. The
@@ -1093,6 +1151,7 @@ struct PosterCard: View {
         shapeOverride ?? store.settings.posterShape
     }
     private var baseWidth: CGFloat {
+        if let widthOverride { return widthOverride }
         let portrait = WamdaMetrics.portraitWidth(store.settings)
         return effectiveShape == .landscape
             ? portrait * 1.5 : portrait
@@ -1116,6 +1175,39 @@ struct PosterCard: View {
     }
     private var artworkMaxPixelSize: CGFloat {
         max(baseWidth, height) * 2
+    }
+    private var hasAddonPoster: Bool {
+        !(meta.poster?.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+    /// Artwork candidate chain (build 46, item 6):
+    /// portrait — add-on poster -> TMDB poster ->
+    /// backdrop -> TMDB backdrop -> placeholder last.
+    /// Landscape/expanded — backdrop chain first for
+    /// the wide rect, posters after (fill-cropped).
+    /// TMDB entries count only once settled for THIS
+    /// title, so a recycled card cannot leak artwork.
+    private var artworkChain: [String?] {
+        let settled = artworkFallbackKey
+            == meta.typeScopedID
+        let tmdbPoster = settled ? tmdbPosterURL : nil
+        let tmdbBackdrop = settled ? tmdbBackdropURL : nil
+        if effectiveShape == .landscape || isExpanded {
+            return [meta.background, tmdbBackdrop,
+                    meta.poster, tmdbPoster]
+        }
+        return [meta.poster, tmdbPoster,
+                meta.background, tmdbBackdrop]
+    }
+    /// No icon+name placeholder flash while the TMDB
+    /// fallback for a poster-less title is still
+    /// loading (build 46): the plain dark card (or the
+    /// backdrop, when there is one) shows instead, and
+    /// the placeholder appears only once the whole
+    /// chain has settled with nothing.
+    private var artworkPlaceholderDeferred: Bool {
+        !hasAddonPoster
+            && artworkFallbackKey != meta.typeScopedID
     }
     /// Per-theme card treatment: Glass cards get a brighter
     /// glass edge and soft lift, OLED cards stay flat on true
@@ -1152,19 +1244,26 @@ struct PosterCard: View {
                 // artwork at every width and unfocusing never
                 // flashes a placeholder.
                 PosterImage(
-                    urlString: effectiveShape == .landscape
-                        || isExpanded
-                        ? (meta.background ?? meta.poster)
-                        : meta.poster,
+                    urlString: artworkChain.first ?? nil,
                     title: meta.name,
-                    fallbackURLString: effectiveShape
-                        == .landscape || isExpanded
-                        ? meta.poster : meta.background,
+                    fallbackURLString: artworkChain
+                        .dropFirst().first ?? nil,
+                    additionalFallbackURLStrings:
+                        artworkChain.dropFirst(2)
+                            .compactMap { $0 },
                     maxPixelSize: artworkMaxPixelSize,
-                    // Whole poster, never cropped at rest
-                    // (item 3); expanded, the backdrop fills
-                    // the landscape rect behind the trailer.
-                    contentMode: isExpanded ? .fill : .fit
+                    showsPlaceholder:
+                        !artworkPlaceholderDeferred,
+                    // ALWAYS fill the frame, cropped —
+                    // rest, expanded trailer state, rows
+                    // and grids (build 46, item 4). The
+                    // old rest-state .fit letterboxed a
+                    // landscape image in the portrait
+                    // card (black top/bottom bars).
+                    contentMode: .fill,
+                    onPrimaryFailed: {
+                        scheduleArtworkFallback()
+                    }
                 )
                 .frame(width: currentWidth, height: height)
                 // Trailer preview fills the same poster rect
@@ -1218,8 +1317,9 @@ struct PosterCard: View {
                     .allowsHitTesting(false)
                 }
             }
-            // Black behind the aspect-fit poster so any
-            // letterbox sliver reads as part of the card.
+            // Black behind the fill-cropped artwork while
+            // it loads (and while the TMDB fallback for a
+            // poster-less title is pending).
             .background(Color.black)
             .frame(width: currentWidth, height: height)
             .clipShape(RoundedRectangle(
@@ -1385,7 +1485,21 @@ struct PosterCard: View {
         }
         .onChange(of: meta.typeScopedID) { _, _ in
             stopTrailerPreview()
+            artworkTask?.cancel()
+            artworkTask = nil
+            artworkLookupKey = nil
             if isFocused { scheduleTrailerPreview() }
+        }
+        // Poster-less title: start the TMDB artwork
+        // lookup on appear (build 46, item 6) instead of
+        // settling on the placeholder. Present-but-broken
+        // posters start it from onPrimaryFailed. The
+        // service caches hits 24 h / misses 5 min, and
+        // the settled key stops repeat lookups per card.
+        .task(id: meta.typeScopedID) {
+            if !hasAddonPoster {
+                await lookupArtworkFallback()
+            }
         }
         .onChange(of: store.settings.trailerPreviewDelay) {
             _, _ in
@@ -1397,7 +1511,45 @@ struct PosterCard: View {
             stopTrailerPreview()
             if isFocused { scheduleTrailerPreview() }
         }
-        .onDisappear { stopTrailerPreview() }
+        .onDisappear {
+            stopTrailerPreview()
+            artworkTask?.cancel()
+            artworkTask = nil
+        }
+    }
+
+    /// TMDB artwork lookup for this exact title, once
+    /// per mount (service-side cache across mounts).
+    @MainActor
+    private func lookupArtworkFallback() async {
+        let key = meta.typeScopedID
+        guard artworkFallbackKey != key,
+              artworkLookupKey != key else { return }
+        artworkLookupKey = key
+        let found = await DiscoveryService
+            .tmdbArtworkFallback(for: meta)
+        guard !Task.isCancelled,
+              meta.typeScopedID == key else {
+            if artworkLookupKey == key {
+                artworkLookupKey = nil
+            }
+            return
+        }
+        tmdbPosterURL = found.poster
+        tmdbBackdropURL = found.backdrop
+        artworkFallbackKey = key
+        artworkLookupKey = nil
+    }
+
+    private func scheduleArtworkFallback() {
+        let key = meta.typeScopedID
+        guard artworkFallbackKey != key,
+              artworkLookupKey != key else { return }
+        artworkTask?.cancel()
+        artworkTask = Task { @MainActor in
+            guard meta.typeScopedID == key else { return }
+            await lookupArtworkFallback()
+        }
     }
 
     /// Wait the configured delay with focus resting on this
@@ -2453,7 +2605,7 @@ private struct MyListFlightThumbnail: View {
     var body: some View {
         PosterImage(urlString: event.poster, title: event.title,
                     maxPixelSize: 300,
-                    contentMode: .fit)
+                    contentMode: .fill)
             .frame(width: thumbSize.width,
                    height: thumbSize.height)
             .clipShape(RoundedRectangle(cornerRadius: 12,
