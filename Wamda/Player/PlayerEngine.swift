@@ -3442,6 +3442,7 @@ struct PlayerView: View {
                     subtitleDriftAnchorSeconds:
                         subtitleDriftAnchorSeconds,
                     subtitleOffNonce: subtitleOffNonce,
+                    subtitlesExplicitlyOff: subtitleManuallyOff,
                     onSubtitleTracks: { labels, active in
                         if embeddedSubtitleLabels != labels {
                             embeddedSubtitleLabels = labels
@@ -8131,6 +8132,9 @@ struct RemuxPlayerView: View {
     /// Host "subtitles off" command (picker): bump to
     /// clear the active track.
     var subtitleOffNonce: Int = 0
+    /// Explicit viewer off: reassertion must never
+    /// resurrect a track against it.
+    var subtitlesExplicitlyOff: Bool = false
     var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
     var onSubtitleCues: ([SubtitleCueTiming]) -> Void = { _ in }
     var onProgress: (Double, Double) -> Void = { _, _ in }
@@ -8174,6 +8178,12 @@ struct RemuxPlayerView: View {
     @State private var subtitleDriftSourceDelta: Double? = nil
     @State private var activeAudioID: Int?
     @State private var activeSubtitleID: Int?
+    /// Persistent desired subtitle track (build 50):
+    /// survives audio-switch reloads / recovery loads
+    /// that clear the engine's active track. Identity
+    /// by name+label, id only as a same-load hint.
+    @State private var desiredSubtitleName: String?
+    @State private var desiredSubtitleLabel: String?
     @State private var cues: [SubtitleCue] = []
     @State private var hasFirstFrame = false
     @State private var loadError: String?
@@ -8413,12 +8423,13 @@ struct RemuxPlayerView: View {
                         // active cue set actually changes (or
                         // 1/s with no cues), instead of redrawing
                         // the whole chrome at clock rate.
-                        if cues.isEmpty {
-                            if Int(time) != Int(sourceTime) {
-                                sourceTime = time
-                            }
-                        } else if cueSignature(at: time)
-                            != cueSignature(at: sourceTime) {
+                        // Never freeze: a long cue / gap
+                        // keeps the same signature, and a
+                        // frozen sourceTime then strands
+                        // the overlay on stale timing.
+                        if abs(time - sourceTime) >= 0.5
+                            || cueSignature(at: time)
+                                != cueSignature(at: sourceTime) {
                             sourceTime = time
                         }
                     }
@@ -8471,6 +8482,7 @@ struct RemuxPlayerView: View {
                         if loadCompleted {
                             reportSubtitleTracks()
                             applySubtitleSelection(engine)
+                            reassertDesiredSubtitle(engine)
                             applySubtitleFormatPreference(
                                 engine, tracks: tracks)
                         }
@@ -8485,16 +8497,24 @@ struct RemuxPlayerView: View {
                         if activeSubtitleID != $0 {
                             activeSubtitleID = $0
                         }
+                        if let id = $0,
+                           !subtitlesExplicitlyOff,
+                           let track = engine.subtitleTracks
+                               .first(where: { $0.id == id }) {
+                            desiredSubtitleName = track.name
+                            desiredSubtitleLabel = trackLabel(
+                                [track], activeID: track.id,
+                                fallback: "")
+                        } else if $0 == nil,
+                                  audioSwitchTargetID == nil {
+                            reassertDesiredSubtitle(engine)
+                        }
                         reportSubtitleTracks()
                     }
                     .onReceive(engine.$subtitleCues) { newCues in
                         guard loadCompleted else { return }
-                        let signature = newCues.map {
-                            "\($0.startTime)-\($0.endTime)"
-                        }.joined(separator: ",")
-                        let current = cues.map {
-                            "\($0.startTime)-\($0.endTime)"
-                        }.joined(separator: ",")
+                        let signature = Self.cueSetSignature(newCues)
+                        let current = Self.cueSetSignature(cues)
                         if signature != current {
                             cues = newCues
                             sourceTime = engine.clock.sourceTime
@@ -8578,13 +8598,16 @@ struct RemuxPlayerView: View {
                         sourceTime = engine.clock.sourceTime
                     }
                     .onChange(of: subtitleOffNonce) { _ in
+                        desiredSubtitleName = nil
+                        desiredSubtitleLabel = nil
+                        cues = []
                         engine.clearSubtitle()
                         activeSubtitleID = nil
                         reportSubtitleTracks()
                     }
-                    .onChange(of: subtitleDriftRate) { _ in
-                        subtitleDriftSourceDelta =
-                            sourceTime - currentTime
+                    .onChange(of: subtitleDriftRate) { rate in
+                        subtitleDriftSourceDelta = rate == 0
+                            ? nil : sourceTime - currentTime
                         sourceTime = engine.clock.sourceTime
                     }
                     .onChange(of: subtitleFileFocusNonce) { _ in
@@ -8780,6 +8803,7 @@ struct RemuxPlayerView: View {
                 engine.pause()
             }
             applyTrackPreferences(engine)
+            reassertDesiredSubtitle(engine)
             reportSubtitleTracks()
             // A skip seek queued during this (recovery)
             // load lands now — unless the preference
@@ -8910,6 +8934,7 @@ struct RemuxPlayerView: View {
         audioSwitchPreviousID = nil
         audioSwitchStartedAt = nil
         audioSwitchWasPaused = false
+        reassertDesiredSubtitle(engine)
         // Re-arm both watchdog deadlines from the settled
         // switch: the reload may have reset the first-frame
         // latch, and the original load start is long past.
@@ -9350,12 +9375,38 @@ struct RemuxPlayerView: View {
                     == wanted
         }) {
             lastAppliedSubtitleNonce = subtitleSelectionNonce
+            desiredSubtitleName = track.name
+            desiredSubtitleLabel = trackLabel(
+                [track], activeID: track.id, fallback: "")
             if track.id != engine.activeSubtitleTrackIndex {
                 engine.selectSubtitleTrack(index: track.id)
             }
         }
         // Track not in the list yet: leave the nonce unapplied
         // so the next track-list publish retries.
+    }
+
+    /// Reassert the persistent desired track after an
+    /// audio-switch reload / recovery load cleared it.
+    /// Explicit off always wins; no desired = no-op.
+    private func reassertDesiredSubtitle(
+        _ engine: AetherEngine) {
+        guard loadCompleted, !subtitlesExplicitlyOff,
+              !didStopEngine else { return }
+        let wanted = subtitleSelectionName
+            ?? desiredSubtitleName ?? desiredSubtitleLabel
+        guard let wanted, !wanted.isEmpty else { return }
+        if let track = engine.subtitleTracks.first(where: {
+            ($0.name ?? "") == wanted
+                || trackLabel([$0], activeID: $0.id,
+                              fallback: "") == wanted
+                || ($0.name ?? "") == desiredSubtitleName
+                || trackLabel([$0], activeID: $0.id,
+                              fallback: "")
+                    == desiredSubtitleLabel
+        }), track.id != engine.activeSubtitleTrackIndex {
+            engine.selectSubtitleTrack(index: track.id)
+        }
     }
 
     private func applyTrackPreferences(_ engine: AetherEngine) {
@@ -9649,24 +9700,37 @@ struct RemuxPlayerView: View {
             subtitleOffsetMs)) / 1000
         var effective = wamdaFinite(source) - offset
         if subtitleDriftRate != 0,
+           abs(subtitleDriftRate) <= 0.05,
            let delta = subtitleDriftSourceDelta {
             let playhead = wamdaFinite(source) - delta
             let term = subtitleDriftRate
                 * (playhead - subtitleDriftAnchorSeconds)
-            effective += min(max(term, -900), 900)
+            // Cap at the sync offset ceiling: a stale
+            // anchor must never push cues minutes away.
+            effective += min(max(term, -15), 15)
         }
         return effective
     }
 
+    /// Cue identity: id + timing + text, so a same-timing
+    /// text change (track switch / corrected file) is
+    /// never mistaken for the old cue set.
+    private static func cueSetSignature(
+        _ cues: [SubtitleCue]) -> String {
+        cues.map {
+            "\($0.id)|\($0.startTime)-\($0.endTime)|\($0.text ?? "")"
+        }.joined(separator: ",")
+    }
+
     private func cueSignature(at time: Double) -> String {
         let effective = effectiveSubtitleTime(time)
-        return cues.filter {
+        let active = cues.filter {
             $0.startTime.isFinite && $0.endTime.isFinite
                 && $0.endTime > $0.startTime
                 && $0.startTime <= effective
                 && effective <= $0.endTime
-        }.map { "\($0.startTime)-\($0.endTime)" }
-            .joined(separator: ",")
+        }
+        return Self.cueSetSignature(active)
     }
 
     @ViewBuilder
