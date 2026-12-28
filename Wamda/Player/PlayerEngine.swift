@@ -10943,9 +10943,9 @@ struct RemuxPlayerView: View {
                 if ticks % 5 == 0 {
                     attachThumbnailProvider()
                     thumbnailProvider.request(
-                        time: target, tolerance: 5,
-                        direction: direction,
-                        step: abs(step) * 5)
+                        time: target, tolerance: 5.0,
+                        direction: Double(direction),
+                        step: abs(step) * 5.0)
                     onInteraction()
                 }
                 // Episode bound or 60 s ceiling:

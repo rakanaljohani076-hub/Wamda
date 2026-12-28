@@ -498,6 +498,115 @@ struct HomeView: View {
                        value: value,
                        episodeSourceID: episodeSourceID)
         }
+        // Next-episode continuation (build 52): finishing
+        // an episode removes its in-progress entry
+        // (setWatched / progress >= 0.95), and nothing
+        // replaced it with the NEXT episode — a followed
+        // series watched through E2 and now on E3 had no
+        // continue entry at all, so the whole row vanished
+        // when it was the only title. Synthesize the row
+        // entry from state that already exists: watched
+        // episodes + the latest local viewing session,
+        // with name/poster from library/watchlist/history.
+        // Per-profile only (active profile's own watched /
+        // history / lists), so separate lists and the
+        // Trakt-owner rule are untouched; a manual hide
+        // newer than the last session still wins.
+        let seriesTypes: Set<String> = [
+            "series", "tv", "show", "tvshow"]
+        var followedMeta: [String: (name: String,
+                                    poster: String?)] = [:]
+        for item in profile.library + profile.watchlist
+        where seriesTypes.contains(item.type.lowercased()) {
+            if followedMeta[item.metaID] == nil {
+                followedMeta[item.metaID] =
+                    (item.name, item.poster)
+            }
+        }
+        var latestSession: [String: WatchEvent] = [:]
+        for event in profile.watchHistory
+        where seriesTypes.contains(event.type.lowercased()) {
+            if let current = latestSession[event.metaID],
+               current.date >= event.date { continue }
+            latestSession[event.metaID] = event
+        }
+        let watchedSet = Set(profile.watchedVideoIDs)
+        func episodeParts(_ videoID: String)
+            -> (metaID: String, season: Int,
+                episode: Int)? {
+            let parts = videoID.split(
+                separator: ":", omittingEmptySubsequences: false)
+            guard parts.count >= 3,
+                  let season = Int(parts[parts.count - 2]),
+                  let episode = Int(parts[parts.count - 1]),
+                  (0...99).contains(season),
+                  (0...999).contains(episode),
+                  parts.count >= 4
+                    || parts[0].lowercased().hasPrefix("tt")
+            else { return nil }
+            return (parts.dropLast(2).joined(separator: ":"),
+                    season, episode)
+        }
+        var furthestWatched: [String: (season: Int,
+                                       episode: Int)] = [:]
+        for videoID in profile.watchedVideoIDs {
+            guard let parsed = episodeParts(videoID)
+            else { continue }
+            let current = furthestWatched[parsed.metaID]
+            if current == nil
+                || (parsed.season, parsed.episode)
+                    > (current!.season, current!.episode) {
+                furthestWatched[parsed.metaID] =
+                    (parsed.season, parsed.episode)
+            }
+        }
+        let candidateIDs = Set(followedMeta.keys)
+            .union(latestSession.keys)
+            .union(furthestWatched.keys)
+        let orderedCandidates = candidateIDs.sorted {
+            (latestSession[$0]?.date ?? 0)
+                > (latestSession[$1]?.date ?? 0)
+        }
+        for metaID in orderedCandidates.prefix(20) {
+            let key = "series|" + metaID
+            guard !seen.contains(key) else { continue }
+            let session = latestSession[metaID]
+            let furthest = furthestWatched[metaID]
+            // A followed title never started stays out;
+            // only watched/session evidence puts it here.
+            guard session != nil || furthest != nil
+            else { continue }
+            if let hiddenAt = profile.hiddenContinue[key],
+               hiddenAt >= (session?.date ?? 0) {
+                continue
+            }
+            let nextSourceID: String
+            if let session,
+               !watchedSet.contains(session.videoID),
+               episodeParts(session.videoID) != nil {
+                // Latest session is an unfinished episode
+                // whose progress entry is gone: that
+                // episode itself is the continuation.
+                nextSourceID = session.videoID
+            } else if let furthest {
+                nextSourceID = "\(metaID):\(furthest.season)"
+                    + ":\(furthest.episode + 1)"
+            } else if let session,
+                      let parsed = episodeParts(
+                        session.videoID) {
+                nextSourceID = "\(metaID):\(parsed.season)"
+                    + ":\(parsed.episode + 1)"
+            } else {
+                continue
+            }
+            guard seen.insert(key).inserted else { continue }
+            appendItem(
+                id: metaID, type: "series",
+                name: followedMeta[metaID]?.name
+                    ?? session?.name ?? metaID,
+                poster: followedMeta[metaID]?.poster,
+                value: 0, episodeSourceID: nextSourceID)
+        }
         items = store.kidsFiltered(items.filter {
             !profile.isHiddenFromContinue(
                 type: $0.type, metaID: $0.id)
@@ -1663,6 +1772,15 @@ struct HomeView: View {
             hasher.combine(item.type)
             hasher.combine(item.metaID)
         }
+        // Watched/history drive next-episode continuation:
+        // finishing E2 must rebuild the row even though
+        // continueItems only lost an entry.
+        hasher.combine(profile.watchedVideoIDs.count)
+        hasher.combine(profile.watchedVideoIDs.last)
+        hasher.combine(profile.watchHistory.count)
+        hasher.combine(profile.watchHistory.last?.videoID)
+        hasher.combine(Int(
+            profile.watchHistory.last?.date ?? 0))
         for collection in profile.collections {
             hasher.combine(collection.id)
             hasher.combine(collection.name)
