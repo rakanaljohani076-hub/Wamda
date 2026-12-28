@@ -3248,13 +3248,8 @@ struct PlayerView: View {
             .foregroundColor(.white)
             .shadow(color: .black.opacity(0.8),
                     radius: 6, y: 1)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 9)
-            .playerSolid(cornerRadius: 999)
             .padding(.top, 56)
-            // Leading 150 clears the close X, which sits
-            // at the physical left in Arabic (RTL top bar).
-            .padding(.leading, 150)
+            .padding(.leading, 60)
             .frame(maxWidth: .infinity,
                    maxHeight: .infinity,
                    alignment: .topLeading)
@@ -3273,10 +3268,15 @@ struct PlayerView: View {
               !isExiting else { return }
         book.startBadgeShown = true
         let info = StreamParser.parse(request.stream)
-        let label = [info.qualityLabel, info.audioLabel]
+        // Photo-exact top-left, no box: 4K Dolby Vision
+        // E-AC-3 5.1 (only stated parts, never guessed).
+        let audio = [info.audioLabel, info.audioChannels]
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        let label = [info.qualityLabel,
+                     info.hdr.isHDR ? info.hdr.label : "",
+                     audio]
             .filter { !$0.isEmpty }
-            .map { $0 + " (source)" }
-            .joined(separator: " \u{2022} ")
+            .joined(separator: "   ")
         guard !label.isEmpty else { return }
         startBadgeLabel = label
         withAnimation(.easeOut(duration: 0.25)) {
@@ -3759,7 +3759,7 @@ struct PlayerView: View {
                     let restore = [book.preSkipFocus,
                                    book.lastBarFocus]
                         .compactMap { $0 }
-                        .first { (0...9).contains($0) }
+                        .first { $0 != 10 && $0 != 11 }
                     playerFocus = controlsVisible
                         ? (restore ?? 0) : 11
                 }
@@ -3781,7 +3781,7 @@ struct PlayerView: View {
             // subtitle panel / picker is open, focus
             // landing on the chrome (timeline etc.) is
             // pulled back inside; only Back/close exits.
-            if let focus, (0...10).contains(focus),
+            if let focus, focus != 11,
                showSubtitlePanel
                 || subtitlePickerSnapshot != nil
                 || subtitlePickerPending {
@@ -7850,6 +7850,53 @@ struct MenuTrackItem: Equatable {
 /// excluded), SwiftUI skips re-rendering the anchors entirely
 /// while a menu is open; they update only when track lists,
 /// the active track, or labels actually change.
+/// Photo bar pill: grey circle icon-only at rest;
+/// focused expands smoothly into a red capsule with
+/// the option name. No gold, no outline ring.
+struct PlayerBarPill: View {
+    @Environment(\.isFocused) private var isFocused
+    let symbol: String
+    let title: String
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 27, weight: .semibold))
+            if isFocused {
+                Text(title)
+                    .font(.readex(size: 24, weight: .bold))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .foregroundColor(.white)
+        .frame(minWidth: 64, minHeight: 64)
+        .padding(.horizontal, isFocused ? 24 : 0)
+        .background(
+            isFocused
+                ? Color(red: 0.93, green: 0.08, blue: 0.14)
+                : Color.white.opacity(0.18),
+            in: Capsule())
+        .overlay(Capsule().stroke(
+            Color.white.opacity(isFocused ? 0 : 0.35),
+            lineWidth: 1))
+        .shadow(color: isFocused
+                    ? Color.red.opacity(0.55)
+                    : .black.opacity(0.35),
+                radius: isFocused ? 14 : 5, y: 2)
+        .animation(.easeOut(duration: 0.22), value: isFocused)
+    }
+}
+
+struct PlayerBarButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .focusEffectDisabled()
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.easeOut(duration: 0.08),
+                       value: configuration.isPressed)
+    }
+}
+
 struct BelowBarMenuRow: View, Equatable {
     var audioItems: [MenuTrackItem]
     var subtitleItems: [MenuTrackItem]
@@ -7863,7 +7910,22 @@ struct BelowBarMenuRow: View, Equatable {
     var audioEmptyLabel: String
     var sourceNoteLabel: String
     var subtitleFileLabel: String
+    var isPaused: Bool
+    var nextEnabled: Bool
+    var previousEnabled: Bool
+    var pauseLabel: String
+    var nextLabel: String
+    var restartLabel: String
+    var subtitleLabel: String
+    var audioLabel: String
+    var sourcesLabel: String
+    var episodesLabel: String
+    var previousLabel: String
     var focusedControl: FocusState<Int?>.Binding
+    var onTogglePlay: () -> Void
+    var onNextEpisode: () -> Void
+    var onRestart: () -> Void
+    var onPreviousEpisode: () -> Void
     var onSelectAudio: (Int) -> Void
     /// Opens the host's one custom subtitle picker
     /// (items 5+6+7b) — no system Menu here anymore.
@@ -7884,32 +7946,85 @@ struct BelowBarMenuRow: View, Equatable {
             && lhs.audioEmptyLabel == rhs.audioEmptyLabel
             && lhs.sourceNoteLabel == rhs.sourceNoteLabel
             && lhs.subtitleFileLabel == rhs.subtitleFileLabel
+            && lhs.isPaused == rhs.isPaused
+            && lhs.nextEnabled == rhs.nextEnabled
+            && lhs.previousEnabled == rhs.previousEnabled
+            && lhs.pauseLabel == rhs.pauseLabel
+            && lhs.nextLabel == rhs.nextLabel
+            && lhs.restartLabel == rhs.restartLabel
+            && lhs.subtitleLabel == rhs.subtitleLabel
+            && lhs.audioLabel == rhs.audioLabel
+            && lhs.sourcesLabel == rhs.sourcesLabel
+            && lhs.episodesLabel == rhs.episodesLabel
+            && lhs.previousLabel == rhs.previousLabel
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            sourceMenu
+        // Photo order, left to right: pause, next,
+        // restart, subtitle (merged arrows), audio,
+        // sources, episodes. Focused expands red with
+        // its name; one press acts / opens, and system
+        // menus + the host panel trap focus inside.
+        HStack(spacing: 14) {
+            barButton(symbol: isPaused ? "play.fill"
+                          : "pause.fill",
+                      title: pauseLabel, focus: 12,
+                      action: onTogglePlay)
+            barButton(symbol: "chevron.right",
+                      title: nextLabel, focus: 4,
+                      enabled: nextEnabled,
+                      action: onNextEpisode)
+            barButton(symbol: "arrow.counterclockwise",
+                      title: restartLabel, focus: 13,
+                      action: onRestart)
             subtitleFileButton
             audioMenu
+            sourceMenu
+            episodesMenu
         }
         .font(.readex(size: 22, weight: .semibold))
         .foregroundColor(.white)
-        // Build 45, item 11: below-bar icons focus at
-        // 1.38 (skip pill stays 1.18).
-        .buttonStyle(PlayerFocusButtonStyle(
-            cornerRadius: 999, scale: 1.38))
+        .buttonStyle(PlayerBarButtonStyle())
+        .environment(\.layoutDirection, .leftToRight)
+        .animation(.easeOut(duration: 0.22),
+                   value: focusedControl.wrappedValue)
+    }
+
+    private func barButton(symbol: String, title: String,
+                           focus: Int, enabled: Bool = true,
+                           action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            PlayerBarPill(symbol: symbol, title: title)
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .focused(focusedControl, equals: focus)
+        .accessibilityLabel(title)
     }
 
     private func pill(_ title: String,
                       symbol: String) -> some View {
-        // Transparent, icons only (approved mockup).
-        Image(systemName: symbol)
-            .font(.system(size: 34))
-            .foregroundColor(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .shadow(color: .black.opacity(0.8), radius: 6, y: 1)
+        PlayerBarPill(symbol: symbol, title: title)
             .accessibilityLabel(title)
+    }
+
+    private var episodesMenu: some View {
+        Menu {
+            if previousEnabled {
+                Button(previousLabel) { onPreviousEpisode() }
+            }
+            if nextEnabled {
+                Button(nextLabel) { onNextEpisode() }
+            }
+            if !previousEnabled && !nextEnabled {
+                Text(episodesLabel)
+            }
+        } label: {
+            pill(episodesLabel, symbol: "list.bullet")
+        }
+        .focused(focusedControl, equals: 14)
+        .accessibilityLabel(episodesLabel)
     }
 
     private var audioMenu: some View {
@@ -7927,7 +8042,7 @@ struct BelowBarMenuRow: View, Equatable {
                 }
             }
         } label: {
-            pill(audioPillLabel, symbol: "speaker.wave.2.fill")
+            pill(audioLabel, symbol: "waveform")
         }
         .focused(focusedControl, equals: 5)
         .opacity(audioItems.isEmpty ? 0.45 : 1)
@@ -7940,7 +8055,7 @@ struct BelowBarMenuRow: View, Equatable {
         Button {
             onSubtitleFileTap()
         } label: {
-            pill(subtitleFileLabel,
+            pill(subtitleLabel,
                  symbol: "arrow.left.arrow.right")
         }
         .focused(focusedControl, equals: 8)
@@ -7956,7 +8071,7 @@ struct BelowBarMenuRow: View, Equatable {
             Divider()
             Text(sourceNoteLabel)
         } label: {
-            pill(sourcePillLabel,
+            pill(sourcesLabel,
                  symbol: "square.stack.3d.up.fill")
         }
         .focused(focusedControl, equals: 7)
@@ -8074,7 +8189,7 @@ struct RemuxPlayerView: View {
     /// to a fixed button. Default back-10 (2) before any
     /// transport visit; validated against episode-button
     /// availability at the Down move.
-    @State private var lastTransportFocus = 2
+    @State private var lastTransportFocus = 12
     // Audio-delay application (item 3): debounced/coalesced,
     // last-applied tracking, wedge watchdog + recovery.
     @State private var audioDelayTask: Task<Void, Never>?
@@ -8504,9 +8619,6 @@ struct RemuxPlayerView: View {
                 topBar
                 Spacer()
                 transportBar
-                belowBarRow
-                    .padding(.top,
-                             PlayerChromeLayout.belowRowSpacing)
             }
             .frame(maxWidth: PlayerChromeLayout.barMaxWidth)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -8537,11 +8649,11 @@ struct RemuxPlayerView: View {
                 let previous = previousFocusedControl
                 previousFocusedControl = control
                 if let control,
-                   [1, 2, 3, 4].contains(control) {
+                   [12, 4, 13, 8, 5, 7, 14].contains(control) {
                     lastTransportFocus = control
                 }
                 if control == nil, controlsVisible,
-                   let previous, [5, 6, 7].contains(previous) {
+                   let previous, [5, 7, 14].contains(previous) {
                     onMenuOpenChange(true)
                 } else if control != nil {
                     onMenuOpenChange(false)
@@ -8554,7 +8666,7 @@ struct RemuxPlayerView: View {
                 // BY hideControls / the steal, and
                 // counting it called showControls, which
                 // resurrected the bar on a 4 s loop.
-                if let control, (0...9).contains(control),
+                if let control, control != 10, control != 11,
                    controlsVisible {
                     onInteraction()
                 }
@@ -9702,22 +9814,15 @@ struct RemuxPlayerView: View {
                 playerFocus.wrappedValue =
                     skipPillVisible ? 10 : 9
             case .down:
-                // Last transport button, validated: a
-                // remembered previous/next whose episode
-                // button is absent/disabled falls back to
-                // the nearest ±10 button.
-                if lastTransportFocus == 1,
-                   onPreviousEpisode == nil {
-                    playerFocus.wrappedValue = 2
-                } else if lastTransportFocus == 4,
-                          onNextEpisode == nil {
-                    playerFocus.wrappedValue = 3
-                } else if [1, 2, 3, 4]
+                if lastTransportFocus == 4,
+                   onNextEpisode == nil {
+                    playerFocus.wrappedValue = 12
+                } else if [12, 4, 13, 8, 5, 7, 14]
                     .contains(lastTransportFocus) {
                     playerFocus.wrappedValue =
                         lastTransportFocus
                 } else {
-                    playerFocus.wrappedValue = 2
+                    playerFocus.wrappedValue = 12
                 }
             @unknown default:
                 break
@@ -9842,60 +9947,21 @@ struct RemuxPlayerView: View {
             }
             HStack(spacing: 16) {
                 progressBar
-                Text("-" + Self.formatTime(
-                        max(duration - displayTime, 0)))
+                Text(Self.formatTime(displayTime) + " / "
+                        + Self.formatTime(duration))
                     .font(.system(size: 20, design: .monospaced))
                     .shadow(color: .black.opacity(0.8),
                             radius: 5, y: 1)
                     .frame(minWidth: 92, alignment: .trailing)
                     .accessibilityLabel(store.tr(
-                        "الوقت المتبقي", "Time remaining"))
+                        "الوقت", "Time"))
             }
             .foregroundColor(.white)
 
-            HStack(spacing: 10) {
-                if request.type == "series" {
-                    transportButton(
-                        symbol: "backward.end.fill", focus: 1,
-                        label: store.tr("الحلقة السابقة",
-                                        "Previous Episode"),
-                        enabled: onPreviousEpisode != nil) {
-                        onPreviousEpisode?()
-                    }
-                }
-                transportButton(
-                    symbol: "gobackward.10", focus: 2,
-                    label: store.tr("رجوع ١٠ ثوانٍ",
-                                    "Back 10 seconds")) {
-                    scrub(by: -10)
-                }
-                // No play/pause button (item 11): the
-                // remote play/pause press toggles playback
-                // (host onPlayPauseCommand -> togglePlayNonce).
-                transportButton(
-                    symbol: "goforward.10", focus: 3,
-                    label: store.tr("تقديم ١٠ ثوانٍ",
-                                    "Forward 10 seconds")) {
-                    scrub(by: 10)
-                }
-                if request.type == "series" {
-                    transportButton(
-                        symbol: "forward.end.fill", focus: 4,
-                        label: store.tr("الحلقة التالية",
-                                        "Next Episode"),
-                        enabled: onNextEpisode != nil) {
-                        onNextEpisode?()
-                    }
-                }
-            }
-            .font(.readex(size: 30))
-            .foregroundColor(.white)
-            // Build 45, item 11: transport icons focus
-            // at 1.38, no outline/colour/fill added.
-            .buttonStyle(PlayerFocusButtonStyle(
-                cornerRadius: 14, scale: 1.38))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .focusSection()
+            belowBarMenus
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
+                .focusSection()
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
@@ -9913,34 +9979,6 @@ struct RemuxPlayerView: View {
                    value: isPausedState)
         .opacity(store.cinemaModeActive ? 0.85 : 1)
         .environment(\.layoutDirection, .leftToRight)
-    }
-
-    /// Row directly BELOW the bar: remaining / ends-at at the
-    /// left; audio, subtitles and source pills grouped at the
-    /// physical right (audio rightmost), switchable
-    /// mid-episode without leaving playback.
-    private var belowBarRow: some View {
-        HStack(spacing: 12) {
-            if duration > 0, !request.isTrailer {
-                // Isolated clock component (item 8): the
-                // 1 s tick redraws only this text.
-                let remaining = max(duration - displayTime, 0)
-                PlayerRemainingClockView(
-                    remainingSeconds: Int(remaining),
-                    finishMinute: Int(Date()
-                        .addingTimeInterval(
-                            remaining / max(speed, 0.1))
-                        .timeIntervalSince1970 / 60),
-                    arabic: store.settings.language == .arabic,
-                    fontSize: 20)
-                    .equatable()
-            }
-            Spacer()
-            belowBarMenus
-        }
-        .frame(height: PlayerChromeLayout.belowRowHeight)
-        .environment(\.layoutDirection, .leftToRight)
-        .focusSection()
     }
 
     private static func clockText(_ date: Date) -> String {
@@ -10035,7 +10073,29 @@ struct RemuxPlayerView: View {
             subtitleFileLabel: store.tr(
                 "ملف الترجمة وموازنتها",
                 "Subtitle file and balance"),
+            isPaused: isPausedState,
+            nextEnabled: onNextEpisode != nil,
+            previousEnabled: onPreviousEpisode != nil,
+            pauseLabel: isPausedState
+                ? store.tr("تشغيل", "Play")
+                : store.tr("إيقاف مؤقت", "Pause"),
+            nextLabel: store.tr("الحلقة التالية",
+                                 "Next Episode"),
+            restartLabel: store.tr("تشغيل من البداية",
+                                    "Play from Start"),
+            subtitleLabel: store.tr("الترجمة",
+                                     "Subtitles"),
+            audioLabel: store.tr("الصوت", "Audio"),
+            sourcesLabel: store.tr("المصادر", "Sources"),
+            episodesLabel: store.tr("الحلقات",
+                                     "Episodes"),
+            previousLabel: store.tr("الحلقة السابقة",
+                                     "Previous Episode"),
             focusedControl: playerFocus,
+            onTogglePlay: { togglePlayback() },
+            onNextEpisode: { onNextEpisode?() },
+            onRestart: { restartPlayback() },
+            onPreviousEpisode: { onPreviousEpisode?() },
             onSelectAudio: { trackID in
                 // Manual choice persists for the episode
                 // (item 12): auto original/codec picks
@@ -10077,25 +10137,25 @@ struct RemuxPlayerView: View {
                           fallback: fallback)
     }
 
-    private func transportButton(
-        symbol: String, focus: Int, label: String,
-        enabled: Bool = true,
-        action: @escaping () -> Void) -> some View {
-        Button {
-            onInteraction()
-            action()
-        } label: {
-            Image(systemName: symbol)
-                .foregroundColor(.white)
-                .shadow(color: .black.opacity(0.8),
-                        radius: 6, y: 1)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-        }
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.35)
-        .focused(playerFocus, equals: focus)
-        .accessibilityLabel(label)
+    /// Bar pause/play: one press, same landing rules
+    /// as the remote play/pause press.
+    private func togglePlayback() {
+        onInteraction()
+        if scanLevel != 0 { commitScrub(); return }
+        if scrubTarget != nil { commitScrub() }
+        if isPlaying { engine?.pause() }
+        else { engine?.play() }
+    }
+
+    /// Bar restart: one press seeks to zero at once.
+    private func restartPlayback() {
+        onInteraction()
+        onManualSeek()
+        pendingHostSeekTarget = nil
+        guard duration.isFinite, duration > 0 else { return }
+        scrubStartTime = currentTime
+        scrubTarget = 0
+        commitScrub()
     }
 
     // MARK: Transport helpers
