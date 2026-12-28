@@ -1211,6 +1211,12 @@ struct SubtitleCandidateAnalysis {
     var offsetSeconds2: Double? = nil
     var driftSlope2: Double? = nil
     var driftSpan2: Double = 0
+    /// Matched onset pairs behind each correlation
+    /// (build 52): a translated file merges/splits
+    /// cues, so pair count + span distinguish a real
+    /// near-zero alignment from a weak coincidence.
+    var matchedPairs: Int = 0
+    var matchedPairs2: Int = 0
 
     var isUsable: Bool { downloaded && cues.count >= 10 }
     var finalScore: Double {
@@ -1938,38 +1944,47 @@ enum BestSubtitlePipeline {
         subtitles: [AddonSubtitle], stream: AddonStream
     ) async -> [AddonSubtitle] {
         await Task.detached(priority: .utility) {
-            var scored: [(subtitle: AddonSubtitle,
-                          score: Double)] = []
+            var plain: [(subtitle: AddonSubtitle,
+                         score: Double)] = []
+            var sdh: [(subtitle: AddonSubtitle,
+                       score: Double)] = []
             for subtitle in subtitles {
                 let text = candidateText(subtitle)
                 let english = wamdaLanguageMatches(
                         subtitle.lang, preferred: "en")
                     || wamdaLanguageMatches(text,
                                             preferred: "en")
-                guard english, !isSDHOrForced(text)
-                else { continue }
+                guard english else { continue }
                 let score = metadataScore(
                     subtitle: subtitle, stream: stream,
                     learned: nil)
-                if score >= 0 {
-                    scored.append((subtitle, score))
+                if isSDHOrForced(text) {
+                    // SDH onsets are mostly dialogue;
+                    // as a FALLBACK reference they beat
+                    // no reference at all (build 52).
+                    // The -35 SDH penalty is already in
+                    // the score, so -20 means the rest
+                    // of the release match was decent.
+                    if score >= -20 {
+                        sdh.append((subtitle, score))
+                    }
+                } else if score >= 0 {
+                    plain.append((subtitle, score))
                 }
             }
-            scored.sort { $0.score > $1.score }
-            guard let first = scored.first else { return [] }
-            var result = [first.subtitle]
-            let firstTokens = Set(
-                meaningfulFileTokens(first.subtitle))
-            for candidate in scored.dropFirst()
-            where candidate.subtitle.url != first.subtitle.url
-                && candidate.score >= 10
-                && (candidate.subtitle.source
-                        != first.subtitle.source
-                    || Set(meaningfulFileTokens(
-                            candidate.subtitle))
-                        != firstTokens) {
-                result.append(candidate.subtitle)
-                break
+            plain.sort { $0.score > $1.score }
+            sdh.sort { $0.score > $1.score }
+            // Up to six ranked references (build 52):
+            // verification promotes the first two that
+            // actually download and parse, instead of
+            // giving up when the top pick is a dead
+            // link / zip / HTML error page.
+            var seen = Set<String>()
+            var result: [AddonSubtitle] = []
+            for entry in plain + sdh
+            where seen.insert(entry.subtitle.url).inserted {
+                result.append(entry.subtitle)
+                if result.count >= 6 { break }
             }
             return result
         }.value
@@ -2386,6 +2401,7 @@ enum BestSubtitlePipeline {
                     analysed[index].offsetSeconds = result.offset
                     analysed[index].driftSlope = result.slope
                     analysed[index].driftSpan = result.span
+                    analysed[index].matchedPairs = result.pairs
                 }
                 if let secondReferenceCues,
                    secondReferenceCues.count >= 20,
@@ -2398,6 +2414,7 @@ enum BestSubtitlePipeline {
                     analysed[index].offsetSeconds2 = result.offset
                     analysed[index].driftSlope2 = result.slope
                     analysed[index].driftSpan2 = result.span
+                    analysed[index].matchedPairs2 = result.pairs
                 }
             }
             return analysed
@@ -2527,7 +2544,7 @@ enum BestSubtitlePipeline {
         reference: [SubtitleCueTiming],
         playhead: Double
     ) -> (score: Double, offset: Double, slope: Double,
-          span: Double)? {
+          span: Double, pairs: Int)? {
         guard candidate.count >= 20, reference.count >= 20
         else { return nil }
         let refOnsets = reference.map(\.start)
@@ -2585,8 +2602,15 @@ enum BestSubtitlePipeline {
         let matchedDiffs = pairs.map { $0.cand - $0.ref }
             .sorted()
         let medianOffset = matchedDiffs[matchedDiffs.count / 2]
+        // Candidate coverage (build 52): the Arabic
+        // file merges/splits dialogue, so dividing by
+        // the smaller cue count punished exactly the
+        // well-timed translations. What matters is how
+        // much of the DISPLAYED file aligns at one
+        // consistent offset; pair count + span guard
+        // against a sparse subset faking it.
         let score = Double(pairs.count)
-            / Double(min(candidate.count, reference.count))
+            / Double(candidate.count)
 
         // Drift: least-squares candidate = a + slope·reference
         // over matched pairs spanning enough of the runtime.
@@ -2621,7 +2645,7 @@ enum BestSubtitlePipeline {
         let span = (pairs.last?.ref ?? 0)
             - (pairs.first?.ref ?? 0)
         return (min(max(score, 0), 1), offsetAtPlayhead,
-                slope, max(span, 0))
+                slope, max(span, 0), pairs.count)
     }
 }
 
@@ -3776,9 +3800,18 @@ struct PlayerView: View {
                 .onMoveCommand { direction in
                     switch direction {
                     case .left:
-                        seekPlayback(by: -10)
+                        // Remux: the press observer owns
+                        // tap/hold seek (build 52) — this
+                        // anchor seeking too doubled every
+                        // hidden-chrome arrow. Native has
+                        // no observer seek, so it seeks here.
+                        if engine == .native {
+                            seekPlayback(by: -10)
+                        }
                     case .right:
-                        seekPlayback(by: 10)
+                        if engine == .native {
+                            seekPlayback(by: 10)
+                        }
                     default:
                         break
                     }
@@ -5576,7 +5609,11 @@ struct PlayerView: View {
                 matching: chosen.trackName)
             let fileVerified = await fileOK
             let activeVerified = await activeOK
-            guard fileVerified, activeVerified else {
+            // Active-track proof required before any
+            // sync claim; the range probe is only a
+            // load hint and never substitutes for it.
+            _ = fileVerified
+            guard activeVerified else {
                 return .unverified
             }
             guard generation == playbackGeneration,
@@ -5749,7 +5786,7 @@ struct PlayerView: View {
         var references = await BestSubtitlePipeline
             .bestReferences(subtitles: request.subtitles,
                             stream: request.stream)
-        if references.isEmpty {
+        if references.count < 2 {
             let fetched = await store.addonClient
                 .allSubtitles(
                     addons: store.enabledAddons,
@@ -5770,7 +5807,11 @@ struct PlayerView: View {
               let result = BestSubtitlePipeline.correlate(
                 candidate: timings, reference: refCues,
                 playhead: currentSeconds),
-              result.score >= 0.45,
+              result.score >= 0.45
+                || (result.score >= 0.30
+                    && result.pairs >= 80
+                    && result.span >= 300
+                    && abs(result.offset) <= 0.5),
               abs(result.offset)
                 <= Double(SubtitleOffsetStore.capMs) / 1000,
               generation == playbackGeneration,
@@ -5831,7 +5872,7 @@ struct PlayerView: View {
         var references = await BestSubtitlePipeline
             .bestReferences(subtitles: request.subtitles,
                             stream: request.stream)
-        if references.isEmpty {
+        if references.count < 2 {
             // Internal English reference (build 50,
             // item 9): the viewer's add-on config may
             // return Arabic only, leaving nothing to
@@ -5870,6 +5911,15 @@ struct PlayerView: View {
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
+        // Promote references that actually downloaded
+        // and parsed (build 52): a dead top pick no
+        // longer wastes the primary slot.
+        references.sort { a, b in
+            let aOK = ((downloads[a.url] ?? nil)?.count ?? 0) >= 20
+            let bOK = ((downloads[b.url] ?? nil)?.count ?? 0) >= 20
+            if aOK != bOK { return aOK }
+            return false
+        }
         // Auto-sync application (swap/offset/toast) is
         // deferred while the picker is open (item 5);
         // picker time does not eat the time cap.
@@ -5884,7 +5934,8 @@ struct PlayerView: View {
         // Time cap: verification that lands late keeps
         // the provisional file and reports unverified
         // rather than swapping mid-scene.
-        guard Date().timeIntervalSince(startedAt) <= 14
+        guard Date().timeIntervalSince(startedAt)
+            <= (allowSwap ? 14 : 25)
         else { finish(.unverified); return }
 
         func referenceCues(
@@ -5924,7 +5975,7 @@ struct PlayerView: View {
               offset: Double, driftRate: Double) {
             var refs: [(correlation: Double?,
                         offset: Double?, slope: Double?,
-                        span: Double)] = []
+                        span: Double, pairs: Int)] = []
             for (index, reference) in references.enumerated()
             where reference.url != analysis.subtitle.url {
                 guard let cues = referenceCues(index),
@@ -5933,12 +5984,14 @@ struct PlayerView: View {
                     refs.append((analysis.correlation,
                                  analysis.offsetSeconds,
                                  analysis.driftSlope,
-                                 analysis.driftSpan))
+                                 analysis.driftSpan,
+                                 analysis.matchedPairs))
                 } else {
                     refs.append((analysis.correlation2,
                                  analysis.offsetSeconds2,
                                  analysis.driftSlope2,
-                                 analysis.driftSpan2))
+                                 analysis.driftSpan2,
+                                 analysis.matchedPairs2))
                 }
             }
             let measured = refs.contains {
@@ -5950,9 +6003,25 @@ struct PlayerView: View {
             // it is itself strong (>= 0.60) AND disagrees
             // on offset by > 1.5 s. It no longer nukes a
             // good primary by merely existing weaker.
-            let usableRefs = refs.filter {
-                ($0.correlation ?? 0) >= 0.45
-                    && $0.offset?.isFinite == true
+            let usableRefs = refs.filter { ref in
+                guard ref.offset?.isFinite == true,
+                      let offset = ref.offset else {
+                    return false
+                }
+                let corr = ref.correlation ?? 0
+                if corr >= 0.45 { return true }
+                // Measured near-zero alignment over
+                // many pairs / a wide span IS synced
+                // (build 52) — a merged-cue Arabic
+                // file scoring 0.30-0.44 was reported
+                // unverified while its timing was
+                // excellent on screen.
+                if corr >= 0.30, ref.pairs >= 80,
+                   ref.span >= 300, abs(offset) <= 0.5 {
+                    return true
+                }
+                return corr >= 0.35 && ref.pairs >= 120
+                    && ref.span >= 600
             }
             guard analysis.isUsable, !usableRefs.isEmpty
             else { return (false, measured, 0, 0) }
@@ -5975,7 +6044,12 @@ struct PlayerView: View {
                     - primaryOffset) <= 0.75
             }
             let offsets = agreeing.compactMap { $0.offset }
-            let slopes = agreeing.map { $0.slope ?? 1 }
+            // Slope-fit noise around 1.0 is not drift
+            // disagreement (build 52).
+            let slopes = agreeing.map { ref -> Double in
+                let slope = ref.slope ?? 1
+                return abs(slope - 1) <= 0.002 ? 1 : slope
+            }
             guard let minSlope = slopes.min(),
                   let maxSlope = slopes.max(),
                   maxSlope - minSlope <= 0.0025
@@ -6138,7 +6212,7 @@ struct PlayerView: View {
     private func waitForActiveSubtitle(
         matching wanted: String
     ) async -> Bool {
-        for _ in 0..<12 {
+        for _ in 0..<20 {
             if Task.isCancelled { return false }
             if let activeSubtitleLabel,
                activeSubtitleLabel == wanted
@@ -6199,6 +6273,11 @@ struct PlayerView: View {
                 "جارٍ المزامنة…",
                 "Checking subtitle sync…")
         case .synced(let offsetMs):
+            if abs(offsetMs) <= 350 {
+                return store.tr(
+                    "الترجمة متزامنة — التوقيت مضبوط",
+                    "Subtitles synced — timing is aligned")
+            }
             let seconds = String(
                 format: "%+.1f", Double(offsetMs) / 1000)
             return store.tr(
@@ -8163,16 +8242,18 @@ struct PlayerBarPill: View {
         .padding(.horizontal, isFocused ? 24 : 0)
         .background(
             isFocused
-                ? Color(red: 0.93, green: 0.08, blue: 0.14)
-                : Color.black.opacity(0.55),
+                ? Color(red: 0.85, green: 0.07, blue: 0.12)
+                    .opacity(0.96)
+                : Color.black.opacity(0.78),
             in: Capsule())
         .overlay(Capsule().stroke(
-            Color.white.opacity(isFocused ? 0 : 0.55),
+            Color.white.opacity(isFocused ? 0.22 : 0.16),
             lineWidth: 1))
-        .shadow(color: isFocused
-                    ? Color.red.opacity(0.55)
-                    : .black.opacity(0.35),
-                radius: isFocused ? 14 : 5, y: 2)
+        // No red glow (build 52): a small neutral
+        // shadow only, so the pill sits IN the scene
+        // instead of looking printed over it.
+        .shadow(color: .black.opacity(0.45),
+                radius: 6, y: 2)
         .animation(.easeOut(duration: 0.22), value: isFocused)
     }
 }
@@ -8282,6 +8363,34 @@ struct BelowBarMenuRow: View, Equatable {
                    value: focusedControl.wrappedValue)
     }
 
+    /// Visual order, left to right (build 52):
+    /// play, next, restart, subtitle, audio,
+    /// sources, episodes. Left/right walk THIS
+    /// order one step, never wrap or jump ends;
+    /// Up returns to the timeline.
+    private func moveBarFocus(from focus: Int,
+                              direction: MoveCommandDirection) {
+        let order = nextEnabled
+            ? [12, 4, 13, 8, 5, 7, 14]
+            : [12, 13, 8, 5, 7, 14]
+        guard let index = order.firstIndex(of: focus)
+        else { return }
+        switch direction {
+        case .left:
+            if index > 0 {
+                focusedControl.wrappedValue = order[index - 1]
+            }
+        case .right:
+            if index < order.count - 1 {
+                focusedControl.wrappedValue = order[index + 1]
+            }
+        case .up:
+            focusedControl.wrappedValue = 0
+        default:
+            break
+        }
+    }
+
     private func barButton(symbol: String, title: String,
                            focus: Int, enabled: Bool = true,
                            action: @escaping () -> Void)
@@ -8292,6 +8401,8 @@ struct BelowBarMenuRow: View, Equatable {
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
         .focused(focusedControl, equals: focus)
+        .onMoveCommand { moveBarFocus(from: focus,
+                                      direction: $0) }
         .accessibilityLabel(title)
     }
 
@@ -8306,6 +8417,8 @@ struct BelowBarMenuRow: View, Equatable {
             pill(episodesLabel, symbol: "list.bullet")
         }
         .focused(focusedControl, equals: 14)
+        .onMoveCommand { moveBarFocus(from: 14,
+                                      direction: $0) }
         .accessibilityLabel(episodesLabel)
     }
 
@@ -8327,6 +8440,8 @@ struct BelowBarMenuRow: View, Equatable {
             pill(audioLabel, symbol: "waveform")
         }
         .focused(focusedControl, equals: 5)
+        .onMoveCommand { moveBarFocus(from: 5,
+                                      direction: $0) }
         .opacity(audioItems.isEmpty ? 0.45 : 1)
         .accessibilityLabel(audioPillLabel)
     }
@@ -8341,6 +8456,8 @@ struct BelowBarMenuRow: View, Equatable {
                  symbol: "arrow.left.arrow.right")
         }
         .focused(focusedControl, equals: 8)
+        .onMoveCommand { moveBarFocus(from: 8,
+                                      direction: $0) }
         .accessibilityLabel(subtitleFileLabel)
     }
 
@@ -8350,6 +8467,8 @@ struct BelowBarMenuRow: View, Equatable {
                  symbol: "square.stack.3d.up.fill")
         }
         .focused(focusedControl, equals: 7)
+        .onMoveCommand { moveBarFocus(from: 7,
+                                      direction: $0) }
         .accessibilityLabel(sourcePillLabel)
     }
 }
@@ -8475,7 +8594,7 @@ struct RemuxPlayerView: View {
     /// to a fixed button. Default back-10 (2) before any
     /// transport visit; validated against episode-button
     /// availability at the Down move.
-    @State private var lastTransportFocus = 12
+    @State private var lastTransportFocus = 14
     // Audio-delay application (item 3): debounced/coalesced,
     // last-applied tracking, wedge watchdog + recovery.
     @State private var audioDelayTask: Task<Void, Never>?
@@ -8500,6 +8619,15 @@ struct RemuxPlayerView: View {
     @State private var arrowHoldTask: Task<Void, Never>?
     @State private var arrowPressBeganAt = Date.distantPast
     @State private var arrowHoldStarted = false
+    /// Build 52 arrow ownership: one physical press,
+    /// one owner. Repeated pressesBegan / move
+    /// commands while held are the SAME press, never
+    /// new taps; the preview stops advancing the
+    /// moment the arrow is released.
+    @State private var arrowPressDirection = 0
+    @State private var arrowPressSeekValid = false
+    @State private var scrubAutoCommitTask: Task<Void, Never>?
+    @State private var lastSwipeSeekAt = Date.distantPast
     @StateObject private var thumbnailProvider =
         SeekThumbnailProvider()
     /// Engine stopped once per presentation: the host exit
@@ -8904,6 +9032,25 @@ struct RemuxPlayerView: View {
                     .id(engineSurfaceGeneration)
             }
 
+            // Cinematic bottom fade (build 52): the
+            // chrome sits in a gradient that dissolves
+            // into the scene instead of floating
+            // printed over it. Under the subtitles,
+            // never hit-testable, fades with chrome.
+            VStack(spacing: 0) {
+                Spacer()
+                LinearGradient(
+                    colors: [.clear,
+                             Color.black.opacity(0.55),
+                             Color.black.opacity(0.88)],
+                    startPoint: .top, endPoint: .bottom)
+                    .frame(height: 460)
+            }
+            .ignoresSafeArea()
+            .opacity(controlsVisible ? 1 : 0)
+            .animation(.easeOut(duration: 0.25),
+                       value: controlsVisible)
+            .allowsHitTesting(false)
             subtitleOverlay
             RemotePressObserver(onPress: { type in
                 handleArrowPressBegan(type)
@@ -8970,7 +9117,7 @@ struct RemuxPlayerView: View {
                    controlsVisible {
                     onInteraction()
                 }
-                if control != 0, scanLevel != 0 { commitScrub() }
+                if control != 0, scanLevel != 0 { stopScan() }
             }
             .onChange(of: controlsVisible) { visible in
                 if visible {
@@ -10140,30 +10287,43 @@ struct RemuxPlayerView: View {
         .onMoveCommand { direction in
             switch direction {
             case .left:
-                // Press path handles tap/hold; a bare
-                // swipe (no press) is a 10 s tap.
-                if Date().timeIntervalSince(
-                    arrowPressBeganAt) > 0.4 {
+                // Press path owns tap/hold (build 52).
+                // Repeated move commands during a hold
+                // used to fire extra ±10 taps on top of
+                // the scan — minutes of jump from one
+                // press. Only a bare swipe (no press
+                // active, debounced) is a 10 s tap.
+                if arrowPressDirection == 0,
+                   Date().timeIntervalSince(
+                       lastSwipeSeekAt) > 0.6 {
+                    lastSwipeSeekAt = Date()
                     tapSeek(-10)
                 }
             case .right:
-                if Date().timeIntervalSince(
-                    arrowPressBeganAt) > 0.4 {
+                if arrowPressDirection == 0,
+                   Date().timeIntervalSince(
+                       lastSwipeSeekAt) > 0.6 {
+                    lastSwipeSeekAt = Date()
                     tapSeek(10)
                 }
             case .up:
                 playerFocus.wrappedValue =
                     skipPillVisible ? 10 : 9
             case .down:
+                // Down lands on the LAST transport
+                // button used (build 52); before any
+                // use that is the rightmost (episodes),
+                // so traversal goes right then left —
+                // never a direct drop to bottom-left.
                 if lastTransportFocus == 4,
                    onNextEpisode == nil {
-                    playerFocus.wrappedValue = 12
-                } else if [12, 13, 8, 5, 7]
+                    playerFocus.wrappedValue = 14
+                } else if [12, 4, 13, 8, 5, 7, 14]
                     .contains(lastTransportFocus) {
                     playerFocus.wrappedValue =
                         lastTransportFocus
                 } else {
-                    playerFocus.wrappedValue = 12
+                    playerFocus.wrappedValue = 14
                 }
             @unknown default:
                 break
@@ -10575,20 +10735,52 @@ struct RemuxPlayerView: View {
         onInteraction()
         onManualSeek()
         pendingHostSeekTarget = nil
-        guard duration.isFinite, duration > 0,
-              currentTime.isFinite else { return }
+        guard duration.isFinite, duration > 0 else { return }
+        // Exact playhead from the engine clock, not
+        // the 1 s-throttled drawn clock (build 52).
+        let exact = engine?.clock.currentTime
+        let playhead = (exact?.isFinite == true)
+            ? max(exact ?? currentTime, 0) : currentTime
+        guard playhead.isFinite else { return }
+        let adjustingPreview = scrubTarget != nil
+            && scrubAutoCommitTask != nil
         if scrubTarget == nil {
-            scrubStartTime = currentTime
+            scrubStartTime = playhead
         }
-        let base = scrubTarget ?? currentTime
+        let base = scrubTarget ?? playhead
         scrubTarget = min(max(base + delta, 0),
                           max(duration - 1, 0))
         attachThumbnailProvider()
         thumbnailProvider.request(
-            time: scrubTarget ?? currentTime,
+            time: scrubTarget ?? playhead,
             tolerance: 3,
             direction: delta >= 0 ? 1 : -1, step: 10)
-        commitScrub()
+        if adjustingPreview {
+            // Tap nudges an open hold-preview by
+            // exactly 10 s; OK (or the idle timer)
+            // still commits it.
+            scheduleScrubAutoCommit()
+        } else {
+            commitScrub()
+        }
+    }
+
+    /// Hold-preview idle commit (build 52): the
+    /// preview never advances after release; one
+    /// light OK commits at once, otherwise it lands
+    /// by itself after a short idle pause so it can
+    /// never hang over playback.
+    private func scheduleScrubAutoCommit() {
+        scrubAutoCommitTask?.cancel()
+        let generation = scrubGeneration
+        scrubAutoCommitTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled,
+                  generation == scrubGeneration,
+                  scrubTarget != nil else { return }
+            commitScrub()
+        }
     }
 
     /// Press began (build 50, items 7-8): Select lands
@@ -10603,7 +10795,12 @@ struct RemuxPlayerView: View {
     ) {
         let focus = playerFocus.wrappedValue
         if type == .select {
-            if scanLevel != 0 || scrubTarget != nil {
+            // One light OK commits an open preview —
+            // only from the timeline / hidden anchor,
+            // so OK on a bar button never both commits
+            // AND activates that button (build 52).
+            if scrubTarget != nil,
+               focus == 0 || focus == 11 {
                 commitScrub()
             }
             return
@@ -10611,13 +10808,24 @@ struct RemuxPlayerView: View {
         guard type == .leftArrow || type == .rightArrow,
               focus == 0 || focus == 11 else { return }
         let direction = type == .rightArrow ? 1 : -1
+        // Repeated began events while held are the
+        // same physical press (build 52): they must
+        // not restart the hold timer or raise the
+        // scan speed — that was the runaway.
+        guard arrowPressDirection != direction else {
+            return
+        }
+        arrowPressDirection = direction
+        arrowPressSeekValid = true
         arrowPressBeganAt = Date()
         arrowHoldStarted = false
         arrowHoldTask?.cancel()
         arrowHoldTask = Task { @MainActor in
             try? await Task.sleep(
-                nanoseconds: 350_000_000)
-            guard !Task.isCancelled else { return }
+                nanoseconds: 450_000_000)
+            guard !Task.isCancelled,
+                  arrowPressDirection == direction
+            else { return }
             arrowHoldStarted = true
             onInteraction()
             pressScan(direction)
@@ -10629,31 +10837,49 @@ struct RemuxPlayerView: View {
     ) {
         guard type == .leftArrow || type == .rightArrow
         else { return }
+        let direction = type == .rightArrow ? 1 : -1
+        guard arrowPressDirection == direction else {
+            return
+        }
+        arrowPressDirection = 0
+        let seekValid = arrowPressSeekValid
+        arrowPressSeekValid = false
         arrowHoldTask?.cancel()
         arrowHoldTask = nil
-        // Hold already became a scan: it keeps running
-        // until Select (item 7), release does not land it.
-        guard !arrowHoldStarted else { return }
-        let focus = playerFocus.wrappedValue
-        guard focus == 0 || focus == 11 else { return }
-        tapSeek(type == .rightArrow ? 10 : -10)
+        if arrowHoldStarted {
+            // Release stops the preview advancing at
+            // once (build 52). It stays shown; one
+            // light OK commits, or the idle timer
+            // lands it. No scan-after-release.
+            arrowHoldStarted = false
+            stopScan()
+            onInteraction()
+            scheduleScrubAutoCommit()
+            return
+        }
+        guard seekValid else { return }
+        tapSeek(direction > 0 ? 10 : -10)
     }
 
-    /// Netflix-style scan: each press in the same direction adds
-    /// one speed step (x1...x4); the other direction restarts at
-    /// x1. Select or play/pause lands on the shown position.
+    /// Hold scan (build 52): advances ONLY while
+    /// the arrow is physically held, at a capped
+    /// rate (12 s/s, then 30, max 60). Release
+    /// stops it; OK / idle timer commits.
     private func pressScan(_ direction: Int) {
         onInteraction()
         onManualSeek()
         pendingHostSeekTarget = nil
-        guard duration.isFinite, duration > 0, currentTime.isFinite
-        else { return }
-        scanLevel = scanLevel * direction > 0
-            ? direction * min(abs(scanLevel) + 1, 4)
-            : direction
+        guard duration.isFinite, duration > 0 else { return }
+        scrubAutoCommitTask?.cancel()
+        scrubAutoCommitTask = nil
+        scanLevel = direction
         if scrubTarget == nil {
-            scrubStartTime = currentTime
-            scrubTarget = currentTime
+            let exact = engine?.clock.currentTime
+            let playhead = (exact?.isFinite == true)
+                ? max(exact ?? currentTime, 0)
+                : currentTime
+            scrubStartTime = playhead
+            scrubTarget = playhead
         }
         scrubCommitTask?.cancel()
         scrubGeneration += 1
@@ -10661,31 +10887,36 @@ struct RemuxPlayerView: View {
         scanTask = Task { @MainActor in
             var ticks = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                // Exit/stop kills the loop even if cancellation
-                // was missed; 60 s cap lands the seek so the
-                // preview bubble can never hang forever (item 9).
-                guard !Task.isCancelled, scanLevel != 0,
+                try? await Task.sleep(
+                    nanoseconds: 100_000_000)
+                guard !Task.isCancelled,
+                      scanLevel != 0,
+                      arrowPressDirection == direction,
                       !didStopEngine else { return }
-                if ticks >= 600 {
-                    commitScrub()
-                    return
-                }
-                let rates: [Double] = [0, 10, 30, 90, 180]
-                let step = rates[abs(scanLevel)] * 0.1
-                    * (scanLevel > 0 ? 1 : -1)
-                let target = min(max((scrubTarget ?? currentTime) + step, 0),
-                                 max(duration - 1, 0))
-                scrubTarget = target
                 ticks += 1
-                // Thumbnails twice a second keep the bar smooth.
+                // 12 s/s for 2 s, 30 s/s to 4 s,
+                // then a hard 60 s/s ceiling.
+                let rate: Double = ticks <= 20 ? 12
+                    : ticks <= 40 ? 30 : 60
+                let step = rate * 0.1
+                    * (direction > 0 ? 1 : -1)
+                let target = min(
+                    max((scrubTarget ?? currentTime) + step, 0),
+                    max(duration - 1, 0))
+                scrubTarget = target
                 if ticks % 5 == 0 {
                     attachThumbnailProvider()
                     thumbnailProvider.request(
                         time: target, tolerance: 5,
-                        direction: scanLevel > 0 ? 1 : -1,
+                        direction: direction,
                         step: abs(step) * 5)
                     onInteraction()
+                }
+                // Held a full minute: land it.
+                if ticks >= 600 {
+                    arrowHoldStarted = false
+                    commitScrub()
+                    return
                 }
             }
         }
@@ -10702,6 +10933,8 @@ struct RemuxPlayerView: View {
     /// back to the pre-scrub position in between.
     private func commitScrub() {
         stopScan()
+        scrubAutoCommitTask?.cancel()
+        scrubAutoCommitTask = nil
         // No seek into a running audio-switch reload.
         guard audioSwitchTargetID == nil else {
             cancelScrub()
@@ -10740,6 +10973,13 @@ struct RemuxPlayerView: View {
 
     private func cancelScrub() {
         stopScan()
+        scrubAutoCommitTask?.cancel()
+        scrubAutoCommitTask = nil
+        arrowHoldTask?.cancel()
+        arrowHoldTask = nil
+        arrowPressDirection = 0
+        arrowPressSeekValid = false
+        arrowHoldStarted = false
         scrubCommitTask?.cancel()
         scrubCommitTask = nil
         scrubGeneration += 1
