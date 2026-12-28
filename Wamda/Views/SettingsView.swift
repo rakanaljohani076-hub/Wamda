@@ -3541,8 +3541,8 @@ struct SettingsView: View {
                  "Wamda hosts and provides no content, and is not affiliated with Stremio, Nuvio, Trakt, Real-Debrid, TorBox or Infuse — independent services you use with your own accounts.")
             subheader("المصادر المفتوحة", "Open Source")
             Text(store.tr(
-                "مشغّل الريمكس مبني على AetherEngine 7.84.0 (LGPL-3.0 مع استثناء متاجر التطبيقات): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0 — وFFmpeg (LGPL-2.1+) كأطر ديناميكية من FFmpegBuild، وlibdovi (MIT) © quietvoid، وAnime4K (MIT) © bloc97. التفاصيل الكاملة في ملف LICENSES.md مع المشروع.",
-                "The remux player is built on AetherEngine 7.84.0 (LGPL-3.0 with App Store exception): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0 — FFmpeg (LGPL-2.1+) as dynamic frameworks from FFmpegBuild, libdovi (MIT) © quietvoid, Anime4K (MIT) © bloc97. Full details in LICENSES.md with the project."))
+                "مشغّل الريمكس مبني على AetherEngine 7.86.0 (LGPL-3.0 مع استثناء متاجر التطبيقات): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.86.0 — وFFmpeg (LGPL-2.1+) كأطر ديناميكية من FFmpegBuild، وlibdovi (MIT) © quietvoid، وAnime4K (MIT) © bloc97. التفاصيل الكاملة في ملف LICENSES.md مع المشروع.",
+                "The remux player is built on AetherEngine 7.86.0 (LGPL-3.0 with App Store exception): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.86.0 — FFmpeg (LGPL-2.1+) as dynamic frameworks from FFmpegBuild, libdovi (MIT) © quietvoid, Anime4K (MIT) © bloc97. Full details in LICENSES.md with the project."))
                 .foregroundColor(store.palette.secondaryText)
                 .font(scaledFont(SettingsMetrics.captionSize))
                 .lineSpacing(4)

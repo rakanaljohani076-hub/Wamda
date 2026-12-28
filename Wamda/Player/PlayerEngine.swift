@@ -12,7 +12,7 @@ import AetherEngine
 //    already handles: HLS, MP4/MOV with H.264/HEVC, Dolby Vision
 //    Profile 5 / 8.1, E-AC-3 Atmos. System UI, system HDR handling.
 //
-// 2. Remux (AetherEngine 7.84.0) — FFmpeg demux + VideoToolbox decode +
+// 2. Remux (AetherEngine 7.86.0) — FFmpeg demux + VideoToolbox decode +
 //    AVPlayer presentation. This is the priority engine for heavy 4K UHD
 //    remux files: MKV, Dolby Vision Profile 7 (FEL folded into the
 //    Profile 8.1 RPU via the DolbyVisionFelCurves trait), HDR10/HLG,

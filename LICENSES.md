@@ -1,10 +1,10 @@
 # Open-source licenses — ومضة | Wamda
 
 Wamda's remux player is built on **AetherEngine**, pinned to the exact tag
-**7.84.0**: https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0
+**7.86.0**: https://github.com/superuser404notfound/AetherEngine/releases/tag/7.86.0
 
 Per AetherEngine's licensing guide
-(https://github.com/superuser404notfound/AetherEngine/blob/7.84.0/docs/licensing.md):
+(https://github.com/superuser404notfound/AetherEngine/blob/7.86.0/docs/licensing.md):
 
 | Component | License | How it reaches the app | Obligation |
 |---|---|---|---|
