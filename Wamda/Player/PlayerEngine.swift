@@ -10756,7 +10756,7 @@ struct RemuxPlayerView: View {
             scrubStartTime = playhead
         }
         let base = scrubTarget ?? playhead
-        scrubTarget = min(max(base + delta, 0),
+        scrubTarget = min(max(base + delta, 0.0),
                           max(duration - 1, 0))
         attachThumbnailProvider()
         thumbnailProvider.request(
@@ -10935,10 +10935,10 @@ struct RemuxPlayerView: View {
                 let rates: [Double] = [0, 10, 30, 60, 120]
                 let rate = rates[min(abs(scanLevel), 4)]
                 let step = rate * 0.1
-                    * (direction > 0 ? 1 : -1)
+                    * Double(direction)
                 let raw = (scrubTarget ?? currentTime) + step
                 let target = min(
-                    max(raw, 0), max(duration - 1, 0))
+                    max(raw, 0.0), max(duration - 1, 0.0))
                 scrubTarget = target
                 if ticks % 5 == 0 {
                     attachThumbnailProvider()
