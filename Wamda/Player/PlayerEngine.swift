@@ -10748,7 +10748,7 @@ struct RemuxPlayerView: View {
         // the 1 s-throttled drawn clock (build 52).
         let exact = engine?.clock.currentTime
         let playhead = (exact?.isFinite == true)
-            ? max(exact ?? currentTime, 0) : currentTime
+            ? max(exact ?? currentTime, 0.0) : currentTime
         guard playhead.isFinite else { return }
         let adjustingPreview = scrubTarget != nil
             && scrubAutoCommitTask != nil
@@ -10900,7 +10900,7 @@ struct RemuxPlayerView: View {
         if scrubTarget == nil {
             let exact = engine?.clock.currentTime
             let playhead = (exact?.isFinite == true)
-                ? max(exact ?? currentTime, 0)
+                ? max(exact ?? currentTime, 0.0)
                 : currentTime
             scrubStartTime = playhead
             scrubTarget = playhead
