@@ -26,7 +26,6 @@ import CoreImage.CIFilterBuiltins
 /// person works: adaptive repeats the row card width
 /// across the available width (same geometry as
 /// WamdaMetrics.posterGridColumns since round 10).
-@MainActor
 /// Build 50: vertical hold step inside a poster grid:
 /// move focus one grid row (same column) via the
 /// screen's FocusState, instantiating lazy cells.
@@ -64,6 +63,7 @@ private func posterGridColumns(
         / (width + WamdaMetrics.itemSpacing)))
 }
 
+@MainActor
 private func sideBySidePosterColumns(
     _ store: AppStore) -> [GridItem] {
     let width = WamdaMetrics.posterWidth(store.settings)

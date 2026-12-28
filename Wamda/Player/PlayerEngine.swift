@@ -3288,6 +3288,344 @@ struct PlayerView: View {
         }
     }
 
+    private func handleRemotePress(
+        _ type: UIPress.PressType) {
+        book.lastRemotePressType = type
+        book.lastRemotePressAt = Date()
+        noteDiagPress(
+            type == .select ? "select"
+            : type == .playPause ? "playPause"
+            : type == .upArrow ? "up"
+            : type == .downArrow ? "down"
+            : type == .leftArrow ? "left"
+            : type == .rightArrow ? "right"
+            : "press")
+        if menuOpen {
+            // Browsing inside an open menu is
+            // activity: it extends the menu-open
+            // expiry, and the chrome is already
+            // pinned by setMenuOpen. Build 44,
+            // item 8: the inference can never
+            // stick over hidden chrome — if the
+            // chrome is somehow gone, the state
+            // is stale by definition: zero it
+            // and bring the bar back.
+            book.lastMenuActivityAt = Date()
+            if !controlsVisible {
+                clearMenuOpen()
+                showControls()
+            }
+            return
+        }
+        // Build 46, chunk A: an arrow press is
+        // manual navigation — the viewer has
+        // taken over, so a pending skip-seek
+        // verification must not re-issue its
+        // seek under them.
+        if type == .upArrow || type == .downArrow
+            || type == .leftArrow
+            || type == .rightArrow {
+            cancelSkipSeekVerification()
+        }
+        // Build 45, item 1: an arrow press does
+        // NOT cancel a pending skip-pill steal
+        // and does not block later steals — the
+        // pill always takes focus when it
+        // appears (menu/panel/picker/exiting
+        // excepted). Once it has landed the
+        // viewer can still arrow away freely;
+        // no pending steal remains to fight.
+        showControls()
+    }
+
+    @ViewBuilder
+    private var engineSurface: some View {
+        if !engineReady {
+            Color.black.ignoresSafeArea()
+        } else if let urlString = request.stream.url, let url = URL(string: urlString) {
+            switch engine {
+            case .native:
+                NativePlayerView(
+                    url: url,
+                    headers: request.stream.requestHeaders,
+                    hdrHintLabel: cachedHDRHint,
+                    startPosition: book.resumeSeconds,
+                    controller: nativeController,
+                    speed: speed,
+                    // Build 45, item 12: original
+                    // dialogue language wins while the
+                    // setting is on and known.
+                    preferredAudioLanguage:
+                        originalAudioCode
+                        ?? store.settings
+                            .preferredAudioLanguage,
+                    preferredSubtitleLanguage:
+                        store.settings.preferredSubtitleLanguage,
+                    // Build 43, item 10 (fast engine,
+                    // conservative): AVKit's transport
+                    // is NEVER hidden for the skip pill
+                    // — hiding it would cut the audio /
+                    // subtitle menus. The pill is a
+                    // focusable host button above it;
+                    // chrome visibility alone drives
+                    // showsPlaybackControls, as before.
+                    controlsVisible: controlsVisible,
+                    statsVisible: controlsVisible
+                        && showStats,
+                    matchContentEnabled:
+                        store.settings.matchContentEnabled,
+                    onSubtitleCues: { timings in
+                        activeCueTimings = timings
+                    },
+                    onProgress: { time, duration in
+                        recordProgress(currentTime: time,
+                                       duration: duration,
+                                       from: .native)
+                    },
+                    onFailure: { handleFailure(of: .native) },
+                    onStats: { if engine == .native, controlsVisible,
+                               showStats,
+                               stats != $0 { stats = $0 } },
+                    onPlayingChange: { playing in
+                        if engine == .native, engineReady,
+                           isPaused == playing {
+                            isPaused = !playing
+                        }
+                    }
+                )
+                .ignoresSafeArea()
+                .id(engineMountGeneration)
+            case .remux:
+                RemuxPlayerView(
+                    request: request,
+                    url: url,
+                    startPosition: book.resumeSeconds,
+                    speed: speed,
+                    subtitleOffsetMs: subtitleOffsetMs,
+                    audioOffsetMs: audioOffsetMs,
+                    pauseCommand: pauseCommand,
+                    togglePlayNonce: togglePlayNonce,
+                    controlsVisible: controlsVisible,
+                    playerFocus: $playerFocus,
+                    skipPillVisible: activeSkipSegment
+                        .map { skipPillIsManual($0) }
+                        ?? false,
+                    logoImage: logoImage,
+                    statsVisible: showStats,
+                    // Build 45, item 5: a remux
+                    // interaction ping may only restart
+                    // the hide timer while chrome is
+                    // up; it can never resurrect a
+                    // hidden bar. Waking is the press
+                    // observer's / hidden anchor's job.
+                    onInteraction: {
+                        if controlsVisible {
+                            showControls()
+                        }
+                    },
+                    seekTarget: remuxSeekTarget,
+                    seekNonce: remuxSeekNonce,
+                    // Build 46, chunk A: a manual
+                    // scrub/scan in the remux chrome
+                    // is a user seek — it cancels a
+                    // pending skip-seek verification
+                    // (host seekPlayback covers the
+                    // hidden-anchor and native paths).
+                    onManualSeek: {
+                        cancelSkipSeekVerification()
+                    },
+                    subtitleSelectionName: subtitleSelectionName,
+                    subtitleSelectionNonce: subtitleSelectionNonce,
+                    subtitleDriftRate: subtitleDriftRate,
+                    subtitleDriftAnchorSeconds:
+                        subtitleDriftAnchorSeconds,
+                    subtitleOffNonce: subtitleOffNonce,
+                    onSubtitleTracks: { labels, active in
+                        if embeddedSubtitleLabels != labels {
+                            embeddedSubtitleLabels = labels
+                        }
+                        if activeSubtitleLabel != active {
+                            activeSubtitleLabel = active
+                        }
+                    },
+                    onProgress: { time, duration in
+                        recordProgress(currentTime: time,
+                                       duration: duration,
+                                       from: .remux)
+                    },
+                    onFailure: { handleFailure(of: .remux) },
+                    onPlayingChange: { playing in
+                        if engine == .remux, engineReady,
+                           isPaused == playing {
+                            isPaused = !playing
+                        }
+                    },
+                    stopNonce: remuxStopNonce,
+                    onMenuOpenChange: { open in
+                        setMenuOpen(open)
+                    },
+                    onSubtitleFileTap: {
+                        toggleSubtitlePanel()
+                    },
+                    onSubtitlePickerTap: {
+                        openSubtitlePicker(returnTo: .bar)
+                    },
+                    subtitleFileFocusNonce:
+                        subtitleFileFocusNonce,
+                    onNextEpisode: onNextEpisode.map {
+                        next in {
+                            exitPlayer(next,
+                                       advancingToNext: true)
+                        }
+                    },
+                    onPreviousEpisode:
+                        onPreviousEpisode.map {
+                            previous in
+                            { exitPlayer(previous) }
+                        },
+                    onClose: { exitPlayer { dismiss() } },
+                    onStats: { if engine == .remux, controlsVisible,
+                              showStats,
+                              stats != $0 { stats = $0 } }
+                )
+                .ignoresSafeArea()
+                .id(engineMountGeneration)
+            }
+        } else {
+            unplayableView
+        }
+    }
+
+    @ViewBuilder
+    private var playerOverlays: some View {
+        // Pre-playback loading (item 5): dimmed backdrop +
+        // large clearlogo until the first frame. The remux
+        // path draws its own (it owns hasFirstFrame); the
+        // host covers engine-not-ready and the native path,
+        // whose first progress tick is the first-frame
+        // signal available here.
+        if !isExiting, !bothEnginesFailed,
+           !engineReady
+            || (engine == .native
+                && !currentEngineProgressed) {
+            PlayerLoadingArtworkView(request: request,
+                                     logoImage: logoImage)
+        }
+        // Pause emblem cancelled by Rakan — do not display.
+        skipSegmentOverlay
+        subtitleSyncToast
+        topChromeOverlay
+            .opacity(controlsVisible ? 1 : 0)
+            // Never .disabled a container that may
+            // hold focus (item 6): focus is relocated
+            // to the anchor/skip pill on hide instead.
+            .allowsHitTesting(controlsVisible)
+        if showSubtitlePanel, controlsVisible, !isExiting {
+            subtitleFilePanel
+        }
+        if let subtitlePickerSnapshot, !isExiting {
+            // Frozen snapshot + Equatable view: the
+            // 1 s clock rebuilds the host, not this.
+            SubtitlePickerView(
+                snapshot: subtitlePickerSnapshot,
+                onSelect: { entry in
+                    selectSubtitlePickerEntry(entry)
+                },
+                onClose: {
+                    closeSubtitlePicker(refocus: true)
+                })
+                .equatable()
+                .id(subtitlePickerSnapshot.id)
+                .transition(.opacity)
+        }
+        if showStats, controlsVisible,
+           !store.cinemaModeActive { statsOverlay }
+        // Remux shows remaining / ends-at in the row under
+        // its glass bar; the badge remains for the native
+        // (AVKit) path, which has no custom bar.
+        if engine == .native, controlsVisible,
+           !request.isTrailer {
+            VStack(alignment: .leading, spacing: 6) {
+                Spacer()
+                // Build 45, item 4: ALWAYS the
+                // clearlogo (title text only inside
+                // the logo view when no logo loaded),
+                // paused large / playing smaller —
+                // never logo-when-paused vs
+                // plain-text-when-playing. Reserved
+                // height keeps the episode line from
+                // jumping while the logo loads.
+                PlayerClearLogoView(
+                    image: logoImage,
+                    title: request.title,
+                    maxWidth: isPaused ? 820 : 560,
+                    maxHeight: isPaused ? 170 : 76,
+                    titleFontSize: isPaused ? 56 : 44)
+                    .frame(height: isPaused ? 170 : 76,
+                           alignment: .bottomLeading)
+                if !request.subtitleLine.isEmpty {
+                    Text(request.subtitleLine)
+                        .font(.readex(size: 24, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 90).padding(.bottom, PlayerChromeLayout.skipBottomPaddingVisible)
+            .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+            .animation(.easeOut(duration: 0.25),
+                       value: isPaused)
+            .allowsHitTesting(false)
+        }
+        if engine == .native, durationSeconds > 0,
+           !request.isTrailer {
+            finishTimeBadge
+                .opacity(controlsVisible ? 1 : 0)
+        }
+        if startBadgeVisible, !isExiting {
+            startBadge
+        }
+        // Exit fade: picture + chrome dissolve to black
+        // over 0.25 s before teardown/dismissal, so
+        // leaving an episode never cuts abruptly to a
+        // black hang (see exitPlayer).
+        Color.black
+            .ignoresSafeArea()
+            .opacity(isExiting ? 1 : 0)
+            .animation(.easeInOut(duration: 0.25),
+                       value: isExiting)
+            .allowsHitTesting(false)
+        if let failureMessage, !isExiting {
+            VStack {
+                Text(failureMessage)
+                    .font(.readex(size: 22, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 16)
+                    .playerSolid(cornerRadius: 16)
+                Spacer()
+            }
+            .padding(.horizontal, 90)
+            .padding(.top, 60)
+            .allowsHitTesting(bothEnginesFailed)
+        }
+        if bothEnginesFailed, !isExiting {
+            VStack {
+                Spacer()
+                Button(store.tr("إعادة المحاولة", "Retry")) {
+                    retryAfterFailure()
+                }
+                .font(.readex(size: 27, weight: .semibold))
+                .buttonStyle(PlayerFocusButtonStyle(
+                    cornerRadius: 14, scale: 1.06))
+                .foregroundColor(.white)
+            }
+            .padding(.bottom, 120)
+        }
+        if diagnosticsEnabled {
+            diagnosticsOverlay
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -3299,210 +3637,12 @@ struct PlayerView: View {
             // real focused button; Select skips only when
             // focus is actually on it, natively, once.
             RemotePressObserver { type in
-                book.lastRemotePressType = type
-                book.lastRemotePressAt = Date()
-                noteDiagPress(
-                    type == .select ? "select"
-                    : type == .playPause ? "playPause"
-                    : type == .upArrow ? "up"
-                    : type == .downArrow ? "down"
-                    : type == .leftArrow ? "left"
-                    : type == .rightArrow ? "right"
-                    : "press")
-                if menuOpen {
-                    // Browsing inside an open menu is
-                    // activity: it extends the menu-open
-                    // expiry, and the chrome is already
-                    // pinned by setMenuOpen. Build 44,
-                    // item 8: the inference can never
-                    // stick over hidden chrome — if the
-                    // chrome is somehow gone, the state
-                    // is stale by definition: zero it
-                    // and bring the bar back.
-                    book.lastMenuActivityAt = Date()
-                    if !controlsVisible {
-                        clearMenuOpen()
-                        showControls()
-                    }
-                    return
-                }
-                // Build 46, chunk A: an arrow press is
-                // manual navigation — the viewer has
-                // taken over, so a pending skip-seek
-                // verification must not re-issue its
-                // seek under them.
-                if type == .upArrow || type == .downArrow
-                    || type == .leftArrow
-                    || type == .rightArrow {
-                    cancelSkipSeekVerification()
-                }
-                // Build 45, item 1: an arrow press does
-                // NOT cancel a pending skip-pill steal
-                // and does not block later steals — the
-                // pill always takes focus when it
-                // appears (menu/panel/picker/exiting
-                // excepted). Once it has landed the
-                // viewer can still arrow away freely;
-                // no pending steal remains to fight.
-                showControls()
+                handleRemotePress(type)
             }
             .frame(width: 1, height: 1)
             .opacity(0.01)
             .allowsHitTesting(false)
-            if !engineReady {
-                Color.black.ignoresSafeArea()
-            } else if let urlString = request.stream.url, let url = URL(string: urlString) {
-                switch engine {
-                case .native:
-                    NativePlayerView(
-                        url: url,
-                        headers: request.stream.requestHeaders,
-                        hdrHintLabel: cachedHDRHint,
-                        startPosition: book.resumeSeconds,
-                        controller: nativeController,
-                        speed: speed,
-                        // Build 45, item 12: original
-                        // dialogue language wins while the
-                        // setting is on and known.
-                        preferredAudioLanguage:
-                            originalAudioCode
-                            ?? store.settings
-                                .preferredAudioLanguage,
-                        preferredSubtitleLanguage:
-                            store.settings.preferredSubtitleLanguage,
-                        // Build 43, item 10 (fast engine,
-                        // conservative): AVKit's transport
-                        // is NEVER hidden for the skip pill
-                        // — hiding it would cut the audio /
-                        // subtitle menus. The pill is a
-                        // focusable host button above it;
-                        // chrome visibility alone drives
-                        // showsPlaybackControls, as before.
-                        controlsVisible: controlsVisible,
-                        statsVisible: controlsVisible
-                            && showStats,
-                        matchContentEnabled:
-                            store.settings.matchContentEnabled,
-                        onSubtitleCues: { timings in
-                            activeCueTimings = timings
-                        },
-                        onProgress: { time, duration in
-                            recordProgress(currentTime: time,
-                                           duration: duration,
-                                           from: .native)
-                        },
-                        onFailure: { handleFailure(of: .native) },
-                        onStats: { if engine == .native, controlsVisible,
-                                   showStats,
-                                   stats != $0 { stats = $0 } },
-                        onPlayingChange: { playing in
-                            if engine == .native, engineReady,
-                               isPaused == playing {
-                                isPaused = !playing
-                            }
-                        }
-                    )
-                    .ignoresSafeArea()
-                    .id(engineMountGeneration)
-                case .remux:
-                    RemuxPlayerView(
-                        request: request,
-                        url: url,
-                        startPosition: book.resumeSeconds,
-                        speed: speed,
-                        subtitleOffsetMs: subtitleOffsetMs,
-                        audioOffsetMs: audioOffsetMs,
-                        pauseCommand: pauseCommand,
-                        togglePlayNonce: togglePlayNonce,
-                        controlsVisible: controlsVisible,
-                        playerFocus: $playerFocus,
-                        skipPillVisible: activeSkipSegment
-                            .map { skipPillIsManual($0) }
-                            ?? false,
-                        logoImage: logoImage,
-                        statsVisible: showStats,
-                        // Build 45, item 5: a remux
-                        // interaction ping may only restart
-                        // the hide timer while chrome is
-                        // up; it can never resurrect a
-                        // hidden bar. Waking is the press
-                        // observer's / hidden anchor's job.
-                        onInteraction: {
-                            if controlsVisible {
-                                showControls()
-                            }
-                        },
-                        seekTarget: remuxSeekTarget,
-                        seekNonce: remuxSeekNonce,
-                        // Build 46, chunk A: a manual
-                        // scrub/scan in the remux chrome
-                        // is a user seek — it cancels a
-                        // pending skip-seek verification
-                        // (host seekPlayback covers the
-                        // hidden-anchor and native paths).
-                        onManualSeek: {
-                            cancelSkipSeekVerification()
-                        },
-                        subtitleSelectionName: subtitleSelectionName,
-                        subtitleSelectionNonce: subtitleSelectionNonce,
-                        subtitleDriftRate: subtitleDriftRate,
-                        subtitleDriftAnchorSeconds:
-                            subtitleDriftAnchorSeconds,
-                        subtitleOffNonce: subtitleOffNonce,
-                        onSubtitleTracks: { labels, active in
-                            if embeddedSubtitleLabels != labels {
-                                embeddedSubtitleLabels = labels
-                            }
-                            if activeSubtitleLabel != active {
-                                activeSubtitleLabel = active
-                            }
-                        },
-                        onProgress: { time, duration in
-                            recordProgress(currentTime: time,
-                                           duration: duration,
-                                           from: .remux)
-                        },
-                        onFailure: { handleFailure(of: .remux) },
-                        onPlayingChange: { playing in
-                            if engine == .remux, engineReady,
-                               isPaused == playing {
-                                isPaused = !playing
-                            }
-                        },
-                        stopNonce: remuxStopNonce,
-                        onMenuOpenChange: { open in
-                            setMenuOpen(open)
-                        },
-                        onSubtitleFileTap: {
-                            toggleSubtitlePanel()
-                        },
-                        onSubtitlePickerTap: {
-                            openSubtitlePicker(returnTo: .bar)
-                        },
-                        subtitleFileFocusNonce:
-                            subtitleFileFocusNonce,
-                        onNextEpisode: onNextEpisode.map {
-                            next in {
-                                exitPlayer(next,
-                                           advancingToNext: true)
-                            }
-                        },
-                        onPreviousEpisode:
-                            onPreviousEpisode.map {
-                                previous in
-                                { exitPlayer(previous) }
-                            },
-                        onClose: { exitPlayer { dismiss() } },
-                        onStats: { if engine == .remux, controlsVisible,
-                                  showStats,
-                                  stats != $0 { stats = $0 } }
-                    )
-                    .ignoresSafeArea()
-                    .id(engineMountGeneration)
-                }
-            } else {
-                unplayableView
-            }
+            engineSurface
 
             // Invisible focus anchor while chrome is hidden, so any
             // remote press lands somewhere we can react to (show
@@ -3538,132 +3678,7 @@ struct PlayerView: View {
                 }
             }
 
-            // Pre-playback loading (item 5): dimmed backdrop +
-            // large clearlogo until the first frame. The remux
-            // path draws its own (it owns hasFirstFrame); the
-            // host covers engine-not-ready and the native path,
-            // whose first progress tick is the first-frame
-            // signal available here.
-            if !isExiting, !bothEnginesFailed,
-               !engineReady
-                || (engine == .native
-                    && !currentEngineProgressed) {
-                PlayerLoadingArtworkView(request: request,
-                                         logoImage: logoImage)
-            }
-            // Pause emblem cancelled by Rakan — do not display.
-            skipSegmentOverlay
-            subtitleSyncToast
-            topChromeOverlay
-                .opacity(controlsVisible ? 1 : 0)
-                // Never .disabled a container that may
-                // hold focus (item 6): focus is relocated
-                // to the anchor/skip pill on hide instead.
-                .allowsHitTesting(controlsVisible)
-            if showSubtitlePanel, controlsVisible, !isExiting {
-                subtitleFilePanel
-            }
-            if let subtitlePickerSnapshot, !isExiting {
-                // Frozen snapshot + Equatable view: the
-                // 1 s clock rebuilds the host, not this.
-                SubtitlePickerView(
-                    snapshot: subtitlePickerSnapshot,
-                    onSelect: { entry in
-                        selectSubtitlePickerEntry(entry)
-                    },
-                    onClose: {
-                        closeSubtitlePicker(refocus: true)
-                    })
-                    .equatable()
-                    .id(subtitlePickerSnapshot.id)
-                    .transition(.opacity)
-            }
-            if showStats, controlsVisible,
-               !store.cinemaModeActive { statsOverlay }
-            // Remux shows remaining / ends-at in the row under
-            // its glass bar; the badge remains for the native
-            // (AVKit) path, which has no custom bar.
-            if engine == .native, controlsVisible,
-               !request.isTrailer {
-                VStack(alignment: .leading, spacing: 6) {
-                    Spacer()
-                    // Build 45, item 4: ALWAYS the
-                    // clearlogo (title text only inside
-                    // the logo view when no logo loaded),
-                    // paused large / playing smaller —
-                    // never logo-when-paused vs
-                    // plain-text-when-playing. Reserved
-                    // height keeps the episode line from
-                    // jumping while the logo loads.
-                    PlayerClearLogoView(
-                        image: logoImage,
-                        title: request.title,
-                        maxWidth: isPaused ? 820 : 560,
-                        maxHeight: isPaused ? 170 : 76,
-                        titleFontSize: isPaused ? 56 : 44)
-                        .frame(height: isPaused ? 170 : 76,
-                               alignment: .bottomLeading)
-                    if !request.subtitleLine.isEmpty {
-                        Text(request.subtitleLine)
-                            .font(.readex(size: 24, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.85))
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 90).padding(.bottom, PlayerChromeLayout.skipBottomPaddingVisible)
-                .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
-                .animation(.easeOut(duration: 0.25),
-                           value: isPaused)
-                .allowsHitTesting(false)
-            }
-            if engine == .native, durationSeconds > 0,
-               !request.isTrailer {
-                finishTimeBadge
-                    .opacity(controlsVisible ? 1 : 0)
-            }
-            if startBadgeVisible, !isExiting {
-                startBadge
-            }
-            // Exit fade: picture + chrome dissolve to black
-            // over 0.25 s before teardown/dismissal, so
-            // leaving an episode never cuts abruptly to a
-            // black hang (see exitPlayer).
-            Color.black
-                .ignoresSafeArea()
-                .opacity(isExiting ? 1 : 0)
-                .animation(.easeInOut(duration: 0.25),
-                           value: isExiting)
-                .allowsHitTesting(false)
-            if let failureMessage, !isExiting {
-                VStack {
-                    Text(failureMessage)
-                        .font(.readex(size: 22, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 32)
-                        .padding(.vertical, 16)
-                        .playerSolid(cornerRadius: 16)
-                    Spacer()
-                }
-                .padding(.horizontal, 90)
-                .padding(.top, 60)
-                .allowsHitTesting(bothEnginesFailed)
-            }
-            if bothEnginesFailed, !isExiting {
-                VStack {
-                    Spacer()
-                    Button(store.tr("إعادة المحاولة", "Retry")) {
-                        retryAfterFailure()
-                    }
-                    .font(.readex(size: 27, weight: .semibold))
-                    .buttonStyle(PlayerFocusButtonStyle(
-                        cornerRadius: 14, scale: 1.06))
-                    .foregroundColor(.white)
-                }
-                .padding(.bottom, 120)
-            }
-            if diagnosticsEnabled {
-                diagnosticsOverlay
-            }
+            playerOverlays
         }
         .background(Color.black)
         // Back (build 44, item 9): an open menu / panel /
