@@ -874,6 +874,10 @@ struct CustomizationSettings: Codable, Hashable {
     var dialogueBoost: Bool = true
     /// Loudness normalization target for quiet remux mixes.
     var loudnessNormalization: Bool = false
+    /// Build 50: ignore Siri Remote touch-surface swipes
+    /// app-wide (focus moves by arrow presses/click only).
+    /// Default OFF; older saves decode to OFF.
+    var disableRemoteTouch: Bool = false
 
     // Accounts & sync
     var activeProvider: AccountProvider = .stremio
@@ -1072,6 +1076,7 @@ struct CustomizationSettings: Codable, Hashable {
         routeProfile7ToInfuse = c.tolerant(Bool.self, forKey: .routeProfile7ToInfuse, default: d.routeProfile7ToInfuse)
         dialogueBoost = c.tolerant(Bool.self, forKey: .dialogueBoost, default: d.dialogueBoost)
         loudnessNormalization = c.tolerant(Bool.self, forKey: .loudnessNormalization, default: d.loudnessNormalization)
+        disableRemoteTouch = c.tolerant(Bool.self, forKey: .disableRemoteTouch, default: d.disableRemoteTouch)
         activeProvider = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)
         traktSyncEnabled = c.tolerant(Bool.self, forKey: .traktSyncEnabled, default: d.traktSyncEnabled)
         traktScrobbleEnabled = c.tolerant(Bool.self, forKey: .traktScrobbleEnabled, default: d.traktScrobbleEnabled)

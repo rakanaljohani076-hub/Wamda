@@ -387,6 +387,90 @@ private final class HoldDirectionGestureRecognizer:
     }
 }
 
+/// Build 50: optional Siri Remote touch blocker. A
+/// window-level pan recognizer for indirect touches
+/// only; when enabled it wins over scroll/focus swipe
+/// handling and cancels the touch, so swipes do
+/// nothing anywhere in the app or player. Arrow
+/// presses and clickpad clicks are presses, not pans,
+/// and keep working untouched.
+private struct RemoteTouchBlocker: UIViewRepresentable {
+    var enabled: Bool
+
+    final class Coordinator: NSObject,
+        UIGestureRecognizerDelegate {
+        private var recognizer: UIPanGestureRecognizer?
+        private var detached = false
+
+        func attach(to view: UIView, enabled: Bool) {
+            guard !detached, let window = view.window
+            else { return }
+            if recognizer == nil {
+                let pan = UIPanGestureRecognizer(
+                    target: nil, action: nil)
+                pan.allowedTouchTypes = [
+                    NSNumber(
+                        value: UITouch.TouchType
+                            .indirect.rawValue)
+                ]
+                pan.cancelsTouchesInView = true
+                pan.delegate = self
+                window.addGestureRecognizer(pan)
+                recognizer = pan
+            }
+            recognizer?.isEnabled = enabled
+        }
+
+        func detach() {
+            detached = true
+            if let recognizer {
+                recognizer.view?
+                    .removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith
+                other: UIGestureRecognizer
+        ) -> Bool { false }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy
+                other: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        DispatchQueue.main.async {
+            context.coordinator.attach(
+                to: view, enabled: enabled)
+        }
+        return view
+    }
+
+    func updateUIView(
+        _ view: UIView, context: Context
+    ) {
+        DispatchQueue.main.async {
+            context.coordinator.attach(
+                to: view, enabled: enabled)
+        }
+    }
+
+    static func dismantleUIView(
+        _ view: UIView, coordinator: Coordinator
+    ) {
+        coordinator.detach()
+    }
+}
+
 /// Invisible mount point that wires the hold observer to
 /// the key window for as long as RootView is alive.
 private struct HoldToScrollObserver: UIViewRepresentable {
@@ -1696,6 +1780,10 @@ struct RootView: View {
         // the skip button there), playback (arrows seek),
         // PIN entry and the screensaver.
         .background(
+            ZStack {
+            RemoteTouchBlocker(
+                enabled: store.settings
+                    .disableRemoteTouch)
             HoldToScrollObserver(
                 enabled: (!store.settings.splashEnabled
                             || introGateDone)
@@ -1715,7 +1803,8 @@ struct RootView: View {
                         return
                     }
                     disarmExit()
-                }))
+                })
+            })
         .onChange(of: chromeFocus) { _, newValue in
             idle.note()
             // Focus entered/left/moved within the chrome:

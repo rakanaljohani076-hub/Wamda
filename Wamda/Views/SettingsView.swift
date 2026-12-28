@@ -2035,6 +2035,14 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showNextEpisode)).labelsHidden()
             }
 
+            row("تعطيل اللمس داخل التطبيق",
+                "Disable Touch in App",
+                description: ("يتجاهل سحب وحركات لمس الريموت داخل ومضة والمشغّل، والتنقل يبقى بالأسهم والضغط بس. مغلق افتراضيًا.",
+                              "Ignores Siri Remote touch swipes inside Wamda and the player; navigation stays on arrow presses and clicks only. Off by default.")) {
+                Toggle("", isOn: bind(\.disableRemoteTouch))
+                    .labelsHidden()
+            }
+
             subheader("جودة المحتوى", "Content Quality")
             popupRow("جودة المحتوى", "Content Quality",
                      value: contentQualityLabel,
