@@ -1,0 +1,51 @@
+version: 2.1
+
+jobs:
+  build-unsigned-ipa:
+    macos:
+      xcode: "27.3"
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run:
+          name: Verify Xcode and intro assets
+          command: |
+            set -euo pipefail
+            xcodebuild -version
+            test -s "Wamda/Resources/Intro/intro.mp4"
+            test -s "Wamda/Resources/Intro/intro-poster.jpg"
+            ls -lh "Wamda/Resources/Intro/"
+      - run:
+          name: Build unsigned Wamda tvOS app build 51
+          command: |
+            set -euo pipefail
+            xcodebuild -project Wamda.xcodeproj -scheme Wamda -configuration Release -sdk appletvos -destination 'generic/platform=tvOS' -derivedDataPath build/DerivedData SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" clean build
+      - run:
+          name: Package unsigned IPA artifact
+          command: |
+            set -euo pipefail
+            APP_PATH="build/Release-appletvos/Wamda.app"
+            test -d "$APP_PATH"
+            BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")"
+            echo "CFBundleVersion=$BUILD_NUMBER"
+            test "$BUILD_NUMBER" = "51"
+            ls -la "$APP_PATH/PlugIns/"
+            test -d "$APP_PATH/PlugIns/WamdaTopShelf.appex"
+            test -s "$APP_PATH/intro.mp4"
+            test -s "$APP_PATH/intro-poster.jpg"
+            rm -rf Payload artifacts
+            mkdir -p Payload artifacts
+            cp -R "$APP_PATH" Payload/
+            ditto -c -k --sequesterRsrc --keepParent Payload artifacts/Wamda-unsigned-build51.ipa
+            ls -lh artifacts/
+      - store_artifacts:
+          path: artifacts
+          destination: wamda-unsigned-build51
+
+workflows:
+  build:
+    jobs:
+      - build-unsigned-ipa:
+          filters:
+            branches:
+              only: feature/intro-login
