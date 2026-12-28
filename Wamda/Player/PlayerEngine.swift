@@ -8628,6 +8628,11 @@ struct RemuxPlayerView: View {
     @State private var arrowPressSeekValid = false
     @State private var scrubAutoCommitTask: Task<Void, Never>?
     @State private var lastSwipeSeekAt = Date.distantPast
+    /// Last hold-scan level/direction (build 52):
+    /// a further long press in the same direction
+    /// while the preview is open raises the level.
+    @State private var scrubScanLevel = 0
+    @State private var scrubScanDirection = 0
     @StateObject private var thumbnailProvider =
         SeekThumbnailProvider()
     /// Engine stopped once per presentation: the host exit
@@ -9117,7 +9122,10 @@ struct RemuxPlayerView: View {
                    controlsVisible {
                     onInteraction()
                 }
-                if control != 0, scanLevel != 0 { stopScan() }
+                if control != 0, scanLevel != 0 {
+                    stopScan()
+                    scheduleScrubAutoCommit()
+                }
             }
             .onChange(of: controlsVisible) { visible in
                 if visible {
@@ -10847,24 +10855,30 @@ struct RemuxPlayerView: View {
         arrowHoldTask?.cancel()
         arrowHoldTask = nil
         if arrowHoldStarted {
-            // Release stops the preview advancing at
-            // once (build 52). It stays shown; one
-            // light OK commits, or the idle timer
-            // lands it. No scan-after-release.
+            // Approved spec (build 52): the hold scan
+            // keeps running at its level after release
+            // until one light OK commits it. What made
+            // it run away before was taps/repeats
+            // feeding it, not the scan itself.
             arrowHoldStarted = false
-            stopScan()
             onInteraction()
-            scheduleScrubAutoCommit()
             return
         }
         guard seekValid else { return }
         tapSeek(direction > 0 ? 10 : -10)
     }
 
-    /// Hold scan (build 52): advances ONLY while
-    /// the arrow is physically held, at a capped
-    /// rate (12 s/s, then 30, max 60). Release
-    /// stops it; OK / idle timer commits.
+    /// Hold scan (build 52): four progressive
+    /// speed levels — x1 10 s/s, x2 30, x3 60,
+    /// x4 120 — shown in the preview bubble.
+    /// Holding raises the level over time; a
+    /// further long press in the same direction
+    /// while the preview is open raises it too.
+    /// After release the scan continues at its
+    /// level until one light OK commits (approved
+    /// spec), bounded by the episode ends and a
+    /// 60 s ceiling. A light tap is never a scan:
+    /// it is exactly ±10 s, once.
     private func pressScan(_ direction: Int) {
         onInteraction()
         onManualSeek()
@@ -10872,7 +10886,17 @@ struct RemuxPlayerView: View {
         guard duration.isFinite, duration > 0 else { return }
         scrubAutoCommitTask?.cancel()
         scrubAutoCommitTask = nil
-        scanLevel = direction
+        let startLevel: Int
+        if scrubTarget != nil,
+           scrubScanDirection == direction,
+           scrubScanLevel > 0 {
+            startLevel = min(scrubScanLevel + 1, 4)
+        } else {
+            startLevel = 1
+        }
+        scrubScanDirection = direction
+        scrubScanLevel = startLevel
+        scanLevel = direction * startLevel
         if scrubTarget == nil {
             let exact = engine?.clock.currentTime
             let playhead = (exact?.isFinite == true)
@@ -10883,26 +10907,38 @@ struct RemuxPlayerView: View {
         }
         scrubCommitTask?.cancel()
         scrubGeneration += 1
-        guard scanTask == nil else { return }
+        let generation = scrubGeneration
+        scanTask?.cancel()
         scanTask = Task { @MainActor in
             var ticks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(
                     nanoseconds: 100_000_000)
                 guard !Task.isCancelled,
+                      generation == scrubGeneration,
                       scanLevel != 0,
-                      arrowPressDirection == direction,
                       !didStopEngine else { return }
                 ticks += 1
-                // 12 s/s for 2 s, 30 s/s to 4 s,
-                // then a hard 60 s/s ceiling.
-                let rate: Double = ticks <= 20 ? 12
-                    : ticks <= 40 ? 30 : 60
+                // Level rises only while physically
+                // held; after release it freezes at
+                // the level reached.
+                if arrowPressDirection == direction {
+                    let heldLevel = ticks <= 15 ? 1
+                        : ticks <= 30 ? 2
+                        : ticks <= 50 ? 3 : 4
+                    let level = max(startLevel, heldLevel)
+                    if level != scrubScanLevel {
+                        scrubScanLevel = level
+                        scanLevel = direction * level
+                    }
+                }
+                let rates: [Double] = [0, 10, 30, 60, 120]
+                let rate = rates[min(abs(scanLevel), 4)]
                 let step = rate * 0.1
                     * (direction > 0 ? 1 : -1)
+                let raw = (scrubTarget ?? currentTime) + step
                 let target = min(
-                    max((scrubTarget ?? currentTime) + step, 0),
-                    max(duration - 1, 0))
+                    max(raw, 0), max(duration - 1, 0))
                 scrubTarget = target
                 if ticks % 5 == 0 {
                     attachThumbnailProvider()
@@ -10912,9 +10948,9 @@ struct RemuxPlayerView: View {
                         step: abs(step) * 5)
                     onInteraction()
                 }
-                // Held a full minute: land it.
-                if ticks >= 600 {
-                    arrowHoldStarted = false
+                // Episode bound or 60 s ceiling:
+                // land the preview, never run past.
+                if target != raw || ticks >= 600 {
                     commitScrub()
                     return
                 }
@@ -10933,6 +10969,8 @@ struct RemuxPlayerView: View {
     /// back to the pre-scrub position in between.
     private func commitScrub() {
         stopScan()
+        scrubScanLevel = 0
+        scrubScanDirection = 0
         scrubAutoCommitTask?.cancel()
         scrubAutoCommitTask = nil
         // No seek into a running audio-switch reload.
@@ -10973,6 +11011,8 @@ struct RemuxPlayerView: View {
 
     private func cancelScrub() {
         stopScan()
+        scrubScanLevel = 0
+        scrubScanDirection = 0
         scrubAutoCommitTask?.cancel()
         scrubAutoCommitTask = nil
         arrowHoldTask?.cancel()
