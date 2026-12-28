@@ -185,6 +185,10 @@ struct DetailView: View {
     /// تخطي النهاية asked for the next episode: auto-play its best
     /// stream as soon as its streams finish loading.
     @State private var pendingAutoPlayNext = false
+    /// Black transition cover while the next/previous
+    /// episode's streams load and autoplay resolves, so
+    /// dismissing the player never flashes this page.
+    @State private var episodeTransitionCover = false
     /// Chosen subtitle file URL (اختيار ملف الترجمة); nil = automatic
     /// preferred-language sync. Restored from per-title memory.
     @State private var selectedSubtitleURL: String?
@@ -1139,6 +1143,7 @@ struct DetailView: View {
     /// lands in the source list instead of a dead end).
     private func moveToEpisode(_ video: MetaVideo?) {
         guard let video else { return }
+        episodeTransitionCover = true
         playback = nil
         playInFlight = false
         selectEpisode(video)
@@ -1320,6 +1325,42 @@ struct DetailView: View {
                 similarPanel
                     .transition(.opacity)
             }
+            if episodeTransitionCover, playback == nil,
+               !showSourcesPanel {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    VStack(spacing: 24) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text(store.tr(
+                            "جارٍ تجهيز الحلقة التالية…",
+                            "Preparing the next episode…"))
+                            .font(.readex(size: 28,
+                                          weight: .semibold))
+                            .foregroundColor(.white)
+                        Button {
+                            episodeTransitionCover = false
+                            pendingAutoPlayNext = false
+                            openSourcesPanel(
+                                returnEpisodeID:
+                                    activeVideoID)
+                        } label: {
+                            Text(store.tr(
+                                "اختيار مصدر يدوياً",
+                                "Choose a source manually"))
+                                .font(.readex(size: 24,
+                                              weight: .semibold))
+                                .padding(.horizontal, 28)
+                                .padding(.vertical, 14)
+                        }
+                        .buttonStyle(
+                            SnowyGlassFocusButtonStyle(
+                                cornerRadius: 999,
+                                scale: 1.04))
+                    }
+                }
+                .transition(.opacity)
+            }
         }
         // Menu/back closes the sources panel first (focus
         // returns to the episode/action that opened it);
@@ -1343,6 +1384,12 @@ struct DetailView: View {
                 .environmentObject(store)
                 .environment(\.detailWorkTint, nil)
                 .environment(\.detailWorkOnTint, nil)
+        }
+        .onChange(of: playback?.id) { _, id in
+            if id != nil { episodeTransitionCover = false }
+        }
+        .onChange(of: showSourcesPanel) { _, shown in
+            if shown { episodeTransitionCover = false }
         }
         .sheet(isPresented: $showComparison) {
             ServerComparisonView(

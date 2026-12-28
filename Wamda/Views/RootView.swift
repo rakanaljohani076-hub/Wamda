@@ -1782,8 +1782,8 @@ struct RootView: View {
         .background(
             ZStack {
             RemoteTouchBlocker(
-                enabled: store.settings
-                    .disableRemoteTouch)
+                enabled: !store.settings
+                    .enableRemoteTouch)
             HoldToScrollObserver(
                 enabled: (!store.settings.splashEnabled
                             || introGateDone)

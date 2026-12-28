@@ -2641,7 +2641,9 @@ struct SubtitlePickerView: View, Equatable {
                                         size: 23,
                                         weight: .bold))
                                     .foregroundColor(
-                                        .white.opacity(0.65))
+                                        Color(red: 233 / 255,
+                                              green: 196 / 255,
+                                              blue: 106 / 255))
                                     .padding(.top, 8)
                             }
                             row(entry)
@@ -3081,6 +3083,9 @@ struct PlayerView: View {
     @State private var bothEnginesFailed = false
     @State private var didMarkWatched = false
     @State private var didHandleEnd = false
+    @State private var nextEpisodeCountdown: Int? = nil
+    @State private var nextEpisodeCountdownTask:
+        Task<Void, Never>? = nil
     @State private var engineMountGeneration = 0
     /// THE single focus owner for the whole player
     /// (build 43, items 6+10; build 44 remap, no play
@@ -3374,9 +3379,6 @@ struct PlayerView: View {
                         && showStats,
                     matchContentEnabled:
                         store.settings.matchContentEnabled,
-                    onSubtitleCues: { timings in
-                        activeCueTimings = timings
-                    },
                     onProgress: { time, duration in
                         recordProgress(currentTime: time,
                                        duration: duration,
@@ -3448,6 +3450,9 @@ struct PlayerView: View {
                             activeSubtitleLabel = active
                         }
                     },
+                    onSubtitleCues: { timings in
+                        activeCueTimings = timings
+                    },
                     onProgress: { time, duration in
                         recordProgress(currentTime: time,
                                        duration: duration,
@@ -3513,6 +3518,7 @@ struct PlayerView: View {
         }
         // Pause emblem cancelled by Rakan — do not display.
         skipSegmentOverlay
+        nextEpisodeCountdownOverlay
         subtitleSyncToast
         topChromeOverlay
             .opacity(controlsVisible ? 1 : 0)
@@ -4065,6 +4071,9 @@ struct PlayerView: View {
         playbackGeneration += 1
         let generation = exitGeneration
         cancelSkipSeekVerification()
+        nextEpisodeCountdownTask?.cancel()
+        nextEpisodeCountdownTask = nil
+        nextEpisodeCountdown = nil
         book.controlsHideTask?.cancel()
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
@@ -4844,6 +4853,62 @@ struct PlayerView: View {
                 .animation(.easeOut(duration: 0.25),
                            value: controlsVisible)
             }
+        }
+    }
+
+    private func startNextEpisodeCountdown() {
+        nextEpisodeCountdownTask?.cancel()
+        nextEpisodeCountdown = 3
+        nextEpisodeCountdownTask = Task { @MainActor in
+            for value in [2, 1] {
+                try? await Task.sleep(
+                    nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, !isExiting,
+                      nextEpisodeCountdown != nil
+                else { return }
+                nextEpisodeCountdown = value
+            }
+            try? await Task.sleep(
+                nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, !isExiting,
+                  nextEpisodeCountdown != nil,
+                  let onNextEpisode else { return }
+            nextEpisodeCountdown = nil
+            nextEpisodeCountdownTask = nil
+            exitPlayer(onNextEpisode,
+                       advancingToNext: true)
+        }
+    }
+
+    private func cancelNextEpisodeCountdown() {
+        nextEpisodeCountdownTask?.cancel()
+        nextEpisodeCountdownTask = nil
+        nextEpisodeCountdown = nil
+    }
+
+    @ViewBuilder
+    private var nextEpisodeCountdownOverlay: some View {
+        if let nextEpisodeCountdown {
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    Text(store.tr(
+                        "الحلقة التالية خلال \(nextEpisodeCountdown)",
+                        "Next episode in \(nextEpisodeCountdown)"))
+                        .font(.readex(size: 24,
+                                      weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .background(
+                            Color.black.opacity(0.72),
+                            in: Capsule())
+                }
+            }
+            .padding(.horizontal, 60)
+            .padding(.bottom, 150)
+            .allowsHitTesting(false)
         }
     }
 
@@ -6050,7 +6115,8 @@ struct PlayerView: View {
     private var subtitleMenuRows: some View {
         VStack(alignment: .leading, spacing: 12) {
             Button {
-                openSubtitlePicker(returnTo: .panel)
+                openSubtitlePicker(returnTo: .panel,
+                                   section: .embedded)
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -6071,13 +6137,33 @@ struct PlayerView: View {
                        alignment: .leading)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
+           
+                .background(
+                    Color(red: 233 / 255,
+                          green: 196 / 255,
+                          blue: 106 / 255)
+                        .opacity(0.12),
+                    in: RoundedRectangle(
+                        cornerRadius: 16,
+                        style: .continuous))
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: 16,
+                        style: .continuous)
+                        .stroke(
+                            Color(red: 233 / 255,
+                                  green: 196 / 255,
+                                  blue: 106 / 255)
+                                .opacity(0.35),
+                            lineWidth: 1))
             }
             .buttonStyle(PlayerFocusButtonStyle(
                 cornerRadius: 16, scale: 1.03))
             .foregroundColor(.white)
             .focused($subtitleFileMenuFocused)
             Button {
-                openSubtitlePicker(returnTo: .panel)
+                openSubtitlePicker(returnTo: .panel,
+                                   section: .addon)
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -6097,6 +6183,25 @@ struct PlayerView: View {
                        alignment: .leading)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
+           
+                .background(
+                    Color(red: 233 / 255,
+                          green: 196 / 255,
+                          blue: 106 / 255)
+                        .opacity(0.12),
+                    in: RoundedRectangle(
+                        cornerRadius: 16,
+                        style: .continuous))
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: 16,
+                        style: .continuous)
+                        .stroke(
+                            Color(red: 233 / 255,
+                                  green: 196 / 255,
+                                  blue: 106 / 255)
+                                .opacity(0.35),
+                            lineWidth: 1))
             }
             .buttonStyle(PlayerFocusButtonStyle(
                 cornerRadius: 16, scale: 1.03))
@@ -6113,6 +6218,25 @@ struct PlayerView: View {
                            alignment: .leading)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 14)
+           
+                .background(
+                    Color(red: 233 / 255,
+                          green: 196 / 255,
+                          blue: 106 / 255)
+                        .opacity(0.12),
+                    in: RoundedRectangle(
+                        cornerRadius: 16,
+                        style: .continuous))
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: 16,
+                        style: .continuous)
+                        .stroke(
+                            Color(red: 233 / 255,
+                                  green: 196 / 255,
+                                  blue: 106 / 255)
+                                .opacity(0.35),
+                            lineWidth: 1))
             }
             .buttonStyle(PlayerFocusButtonStyle(
                 cornerRadius: 16, scale: 1.03))
@@ -6140,7 +6264,8 @@ struct PlayerView: View {
     /// with no expiry watchdog, and auto-sync defers
     /// until it closes.
     private func openSubtitlePicker(
-        returnTo: SubtitlePickerReturn) {
+        returnTo: SubtitlePickerReturn,
+        section: SubtitlePickerEntry.Kind? = nil) {
         guard subtitlePickerSnapshot == nil,
               !subtitlePickerPending, !isExiting else { return }
         subtitlePickerReturn = returnTo
@@ -6208,7 +6333,33 @@ struct PlayerView: View {
                 clearMenuOpen()
                 return
             }
-            subtitlePickerSnapshot = snapshot
+            // One merged subtitle button, no doubled
+            // options: «مدمجة» lists embedded files
+            // only, «من الإضافات» lists add-on files
+            // only (automatic/off stay reachable in
+            // the add-on list; off also in embedded).
+            var filtered = snapshot
+            if let section {
+                filtered.entries = snapshot.entries
+                    .filter { entry in
+                        entry.kind == section
+                            || entry.kind == .off
+                            || (section == .addon
+                                && entry.kind
+                                    == .automatic)
+                    }
+                if !filtered.entries.contains(
+                    where: {
+                        $0.id == filtered.selectedID
+                    }) {
+                    filtered.selectedID =
+                        filtered.entries.first(
+                            where: { $0.isActive })?.id
+                        ?? filtered.entries.first?.id
+                        ?? filtered.selectedID
+                }
+            }
+            subtitlePickerSnapshot = filtered
         }
     }
 
@@ -6230,8 +6381,8 @@ struct PlayerView: View {
                 else { return }
                 switch returnTo {
                 case .bar:
-                    // Build 44 focus map: subtitles = 6.
-                    playerFocus = 6
+                    // One merged subtitle button (⇄).
+                    playerFocus = 8
                 case .panel:
                     subtitleFileMenuFocused = true
                 }
@@ -6411,10 +6562,19 @@ struct PlayerView: View {
                 sleepOption = .off
                 sleepDeadline = nil
                 pausePlayback()
+            } else if request.hasNextEpisode,
+                      store.settings.showNextEpisode,
+                      onNextEpisode != nil, !isExiting {
+                // Timeline reached its end without the
+                // credits badge being pressed: only now
+                // show a small 3-second countdown, then
+                // advance directly to the next episode.
+                startNextEpisodeCountdown()
             }
             isPaused = true
-        } else if duration - currentTime > 30 {
+        } else if duration - currentTime > 5 {
             didHandleEnd = false
+            cancelNextEpisodeCountdown()
         }
         let fraction = wamdaClamped(currentTime / duration, 0, 1)
         book.lastFraction = fraction
@@ -6623,6 +6783,10 @@ struct PlayerView: View {
                             "الترجمة العربية",
                             "Arabic Subtitles"))
                             .font(.readex(size: 28, weight: .bold))
+                            .foregroundColor(
+                                Color(red: 233 / 255,
+                                      green: 196 / 255,
+                                      blue: 106 / 255))
                         Spacer()
                         Button {
                             closeSubtitlePanel(refocus: true)
@@ -7726,7 +7890,6 @@ struct BelowBarMenuRow: View, Equatable {
         HStack(spacing: 12) {
             sourceMenu
             subtitleFileButton
-            subtitlesButton
             audioMenu
         }
         .font(.readex(size: 22, weight: .semibold))
@@ -7769,22 +7932,6 @@ struct BelowBarMenuRow: View, Equatable {
         .focused(focusedControl, equals: 5)
         .opacity(audioItems.isEmpty ? 0.45 : 1)
         .accessibilityLabel(audioPillLabel)
-    }
-
-    /// Subtitle button (focus 9): opens the host's
-    /// custom picker, which lands focus on the selected
-    /// row. The old system Menu always landed on the
-    /// first row and rebuilt under the clock tick.
-    private var subtitlesButton: some View {
-        Button {
-            onSubtitlePickerTap()
-        } label: {
-            pill(subtitlePillLabel,
-                 symbol: "captions.bubble.fill")
-        }
-        .focused(focusedControl, equals: 6)
-        .opacity(subtitleItems.isEmpty ? 0.45 : 1)
-        .accessibilityLabel(subtitlePillLabel)
     }
 
     /// ⇄ subtitle-file button (item 3): opens the host panel

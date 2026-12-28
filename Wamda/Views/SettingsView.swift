@@ -2035,11 +2035,11 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showNextEpisode)).labelsHidden()
             }
 
-            row("تعطيل اللمس داخل التطبيق",
-                "Disable Touch in App",
-                description: ("يتجاهل سحب وحركات لمس الريموت داخل ومضة والمشغّل، والتنقل يبقى بالأسهم والضغط بس. مغلق افتراضيًا.",
-                              "Ignores Siri Remote touch swipes inside Wamda and the player; navigation stays on arrow presses and clicks only. Off by default.")) {
-                Toggle("", isOn: bind(\.disableRemoteTouch))
+            row("تفعيل اللمس داخل التطبيق",
+                "Enable Touch in App",
+                description: ("اللمس معطّل تلقائيًا داخل ومضة والمشغّل، والتنقل بالأسهم والضغط بس. فعّل ذا الخيار يدويًا إذا بغيت سحب وحركات لمس الريموت.",
+                              "Touch is disabled automatically inside Wamda and the player; navigation uses arrow presses and clicks only. Turn this on manually to allow Siri Remote touch swipes.")) {
+                Toggle("", isOn: bind(\.enableRemoteTouch))
                     .labelsHidden()
             }
 
