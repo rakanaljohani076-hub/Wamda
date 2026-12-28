@@ -76,6 +76,59 @@ struct PlaybackRequest: Identifiable, Hashable {
     /// when the metadata knows it; nil = unknown, and
     /// original-audio preference simply does not apply.
     var originalLanguageCode: String? = nil
+
+    /// Canonical content type. Add-ons spell series as
+    /// tv/show/tvshow and movie as film; every player gate
+    /// (skip badge, chapters, episode controls) must see
+    /// one spelling or a "tv" episode silently loses its
+    /// تخطي المقدمة badge. Canonicalized on init below and
+    /// re-derived here so a later mutation cannot reopen
+    /// the hole.
+    var canonicalType: String {
+        AddonResource.canonicalType(type)
+    }
+    var isSeries: Bool { canonicalType == "series" }
+
+    init(stream: AddonStream,
+         title: String,
+         subtitleLine: String = "",
+         type: String,
+         videoID: String,
+         metaID: String? = nil,
+         poster: String? = nil,
+         logo: String? = nil,
+         backdrop: String? = nil,
+         resumeSeconds: Double = 0,
+         subtitles: [AddonSubtitle] = [],
+         genres: [String] = [],
+         isTrailer: Bool = false,
+         hasNextEpisode: Bool = false,
+         hasPreviousEpisode: Bool = false,
+         preferredSubtitleURL: String? = nil,
+         subtitleMemoryKey: String? = nil,
+         preferredSubtitleTrackName: String? = nil,
+         originalLanguageCode: String? = nil) {
+        self.stream = stream
+        self.title = title
+        self.subtitleLine = subtitleLine
+        self.type = AddonResource.canonicalType(type)
+        self.videoID = videoID
+        self.metaID = metaID
+        self.poster = poster
+        self.logo = logo
+        self.backdrop = backdrop
+        self.resumeSeconds = resumeSeconds
+        self.subtitles = subtitles
+        self.genres = genres
+        self.isTrailer = isTrailer
+        self.hasNextEpisode = hasNextEpisode
+        self.hasPreviousEpisode = hasPreviousEpisode
+        self.preferredSubtitleURL = preferredSubtitleURL
+        self.subtitleMemoryKey = subtitleMemoryKey
+        self.preferredSubtitleTrackName =
+            preferredSubtitleTrackName
+        self.originalLanguageCode = originalLanguageCode
+    }
 }
 
 /// Live playback statistics for the overlay. Values the engine cannot
@@ -4644,7 +4697,7 @@ struct PlayerView: View {
     /// (recap button in the first ~90s, intro button early skipping
     /// ~85s, outro button in the last ~2 minutes).
     private var resolvedSkipSegments: [SkipSegment] {
-        guard request.type == "series", !request.isTrailer,
+        guard request.isSeries, !request.isTrailer,
               durationSeconds > 120 else { return [] }
         let marks = request.metaID.flatMap { store.skipMarks(showID: $0) }
         var segments: [SkipSegment] = []
@@ -4736,9 +4789,13 @@ struct PlayerView: View {
     /// (item 8): the intro button appears only at/after the
     /// recap end (skipped to, or reached naturally), whatever
     /// source each timing came from. Chapter/learned intro
-    /// timings that end inside the recap are dropped — the
-    /// recap skip already lands past them, and a 3-second
-    /// intro jump is noise. Defaults are pre-anchored above.
+    /// timings ending at/inside the recap target are dropped
+    /// — the recap skip already lands past them. One ending
+    /// shortly AFTER the recap is kept: dropping it (the old
+    /// +10 s rule) squeezed the learned window to nothing,
+    /// so no تخطي المقدمة badge ever appeared and the recap
+    /// press could not chain through it. Defaults are
+    /// pre-anchored above.
     private static func sequentialSkipSegments(
         _ segments: [SkipSegment]
     ) -> [SkipSegment] {
@@ -4751,15 +4808,20 @@ struct PlayerView: View {
                 continue
             }
             if segment.source != .default,
-               segment.targetSeconds <= recap.targetSeconds + 10 {
+               segment.targetSeconds <= recap.targetSeconds + 0.5 {
                 continue
             }
             var intro = segment
             intro.windowStart = max(intro.windowStart,
                                     recap.targetSeconds)
-            if intro.windowEnd < intro.windowStart {
-                intro.windowEnd = intro.targetSeconds - 3
-            }
+            // Squeezed learned/chapter window: guarantee a
+            // usable badge window after the recap landing
+            // instead of windowEnd collapsing behind
+            // windowStart (target - 3 can precede it).
+            intro.windowEnd = max(
+                intro.windowEnd,
+                min(intro.targetSeconds - 0.5,
+                    intro.windowStart + 10))
             result.append(intro)
         }
         return result
@@ -4789,12 +4851,21 @@ struct PlayerView: View {
         let order: [SkipSegmentKind] = [.recap, .intro, .outro]
         let segments = resolvedSkipSegments
         for kind in order {
-            if let segment = segments.first(where: { $0.kind == kind }),
-               currentSeconds >= segment.windowStart,
+            guard let segment = segments.first(
+                where: { $0.kind == kind }) else { continue }
+            // A learned/chapter window squeezed behind the
+            // recap may only be seconds long; retiring it
+            // 3 s before its target erased the badge.
+            // Measured timings stay until 0.5 s before the
+            // target (applySkip's own no-backwards floor);
+            // default guesses keep the 3 s lead.
+            let lead: Double = segment.isDefault ? 3 : 0.5
+            if currentSeconds >= segment.windowStart,
                // Credits button stays until the very end.
                (kind == .outro
                 || (currentSeconds < segment.windowEnd
-                    && segment.targetSeconds > currentSeconds + 3)),
+                    && segment.targetSeconds
+                        > currentSeconds + lead)),
                !dismissedSegments.contains(kind),
                !autoSkippedSegments.contains(kind) {
                 return segment
@@ -5199,7 +5270,7 @@ struct PlayerView: View {
         // Only the native engine's containers: an AVURLAsset
         // probe of an MKV remux opens a competing connection
         // against playback bandwidth and finds no chapters.
-        guard request.type == "series", !request.isTrailer,
+        guard request.isSeries, !request.isTrailer,
               engine == .native,
               let urlString = request.stream.url,
               let url = URL(string: urlString),
@@ -6870,7 +6941,7 @@ struct PlayerView: View {
                 // chrome; the remux bar carries its own. RTL:
                 // previous episode is first (physical right in
                 // Arabic), speed/sleep at the trailing edge.
-                if engine == .native, request.type == "series" {
+                if engine == .native, request.isSeries {
                     episodeChromeButton(
                         title: store.tr("الحلقة السابقة",
                                         "Previous Episode"),
