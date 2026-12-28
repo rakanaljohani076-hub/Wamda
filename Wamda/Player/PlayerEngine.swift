@@ -10756,8 +10756,8 @@ struct RemuxPlayerView: View {
             scrubStartTime = playhead
         }
         let base = scrubTarget ?? playhead
-        scrubTarget = min(max(base + delta, 0.0),
-                          max(duration - 1, 0))
+        scrubTarget = wamdaClamped(
+            base + delta, 0.0, max(duration - 1.0, 0.0))
         attachThumbnailProvider()
         thumbnailProvider.request(
             time: scrubTarget ?? playhead,
@@ -10937,8 +10937,8 @@ struct RemuxPlayerView: View {
                 let step = rate * 0.1
                     * Double(direction)
                 let raw = (scrubTarget ?? currentTime) + step
-                let target = min(
-                    max(raw, 0.0), max(duration - 1, 0.0))
+                let target: Double = wamdaClamped(
+                    raw, 0.0, max(duration - 1.0, 0.0))
                 scrubTarget = target
                 if ticks % 5 == 0 {
                     attachThumbnailProvider()
