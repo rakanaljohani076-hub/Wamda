@@ -27,6 +27,43 @@ import CoreImage.CIFilterBuiltins
 /// across the available width (same geometry as
 /// WamdaMetrics.posterGridColumns since round 10).
 @MainActor
+/// Build 50: vertical hold step inside a poster grid:
+/// move focus one grid row (same column) via the
+/// screen's FocusState, instantiating lazy cells.
+/// Returns true when handled.
+@MainActor
+private func holdGridStep(
+    _ box: HoldVerticalStepBox,
+    items: [MetaPreview],
+    columns: Int,
+    focusedID: String?,
+    assign: (String) -> Void) -> Bool {
+    guard let focusedID,
+          let index = items.firstIndex(where: {
+              $0.typeScopedID == focusedID
+          }) else { return false }
+    let target = index + box.direction * max(columns, 1)
+    guard items.indices.contains(target) else {
+        return false
+    }
+    assign(items[target].typeScopedID)
+    box.handled = true
+    return true
+}
+
+/// Estimated adaptive-grid column count for the
+/// side-by-side poster grids (same math as
+/// WamdaMetrics columns helper).
+@MainActor
+private func posterGridColumns(
+    _ store: AppStore) -> Int {
+    let width = WamdaMetrics.posterWidth(store.settings)
+    let usable: CGFloat = 1920
+        - WamdaMetrics.sideMargin * 2
+    return max(2, Int((usable + WamdaMetrics.itemSpacing)
+        / (width + WamdaMetrics.itemSpacing)))
+}
+
 private func sideBySidePosterColumns(
     _ store: AppStore) -> [GridItem] {
     let width = WamdaMetrics.posterWidth(store.settings)
@@ -1384,6 +1421,16 @@ struct SearchView: View {
         .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
             results = store.kidsFiltered(results)
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            _ = holdGridStep(
+                box, items: cachedFiltered, columns: 3,
+                focusedID: focusedResultID) {
+                focusedResultID = $0
+            }
+        }
         .onChange(of: query) { _, newValue in
             // Live results per typed letter (debounced 300ms so
             // add-ons are not hit on every keystroke; cancelling
@@ -2396,6 +2443,17 @@ struct MyListView: View {
             }
         }
         .onAppear { refreshItems() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            _ = holdGridStep(
+                box, items: items,
+                columns: posterGridColumns(store),
+                focusedID: focusedItemID) {
+                focusedItemID = $0
+            }
+        }
         .onChange(of: store.activeProfileID) { _, _ in
             lastFocusedItemID = nil
             focusedItemID = nil
@@ -2550,6 +2608,17 @@ struct PersonWorksView: View {
         .focusSection()
         .onChange(of: focusedWorkID) { _, newValue in
             if let newValue { lastFocusedWorkID = newValue }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            _ = holdGridStep(
+                box, items: works,
+                columns: posterGridColumns(store),
+                focusedID: focusedWorkID) {
+                focusedWorkID = $0
+            }
         }
         .onAppear {
             if let lastFocusedWorkID,

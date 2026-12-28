@@ -27,6 +27,21 @@ final class AppStore: ObservableObject {
             if oldValue != activeProfileID { persist() }
         }
     }
+    /// Build 50: sole Trakt-sync owner profile id.
+    private(set) var traktOwnerProfileID: String = ""
+    /// (Re)connecting Trakt makes that profile the owner.
+    func claimTraktOwner(_ profileID: String) {
+        guard profiles.contains(where: {
+            $0.id == profileID && !$0.isKidsProfile
+        }) else { return }
+        traktOwnerProfileID = profileID
+        defaults.set(profileID,
+                     forKey: Keys.traktOwnerProfileID)
+    }
+    func isTraktOwner(_ profileID: String) -> Bool {
+        !traktOwnerProfileID.isEmpty
+            && profileID == traktOwnerProfileID
+    }
     /// Mirror of the active profile's settings; writes flow back into it.
     @Published var settings: CustomizationSettings {
         didSet {
@@ -86,7 +101,21 @@ final class AppStore: ObservableObject {
             // never changes the setup.
             var updated = profiles
             for index in updated.indices {
+                // Build 50: Trakt toggles are NOT unified —
+                // copying them activated sync on every
+                // account. Each profile keeps its own.
+                let trakt = updated[index].settings
                 updated[index].settings = settings
+                updated[index].settings.traktSyncEnabled =
+                    trakt.traktSyncEnabled
+                updated[index].settings.traktPullEnabled =
+                    trakt.traktPullEnabled
+                updated[index].settings.traktWatchlistEnabled =
+                    trakt.traktWatchlistEnabled
+                updated[index].settings.traktScrobbleEnabled =
+                    trakt.traktScrobbleEnabled
+                updated[index].settings.traktPushWatchedEnabled =
+                    trakt.traktPushWatchedEnabled
             }
             if updated != profiles {
                 profiles = updated
@@ -353,6 +382,9 @@ final class AppStore: ObservableObject {
         /// Manual watched-off records (item 7), JSON
         /// [profileID: [videoID: epoch]]. Stable key.
         static let manualWatchedOff = "wamda.manualWatchedOff.v1"
+        /// Build 50: the ONE profile that owns Trakt sync.
+        static let traktOwnerProfileID =
+            "wamda.traktOwnerProfileID"
         static let schemaVersion = "wamda.persistenceSchemaVersion"
         // File copies. tvOS has NO writable Documents directory
         // and every local file is purgeable, so files are a
@@ -500,12 +532,23 @@ final class AppStore: ObservableObject {
         self.profiles = loadedProfiles.map {
             Self.prunedProfile($0)
         }
-        // Build 49: قائمتي is PER ACCOUNT again (Rakan
-        // reversed build 48's unification). No migration:
-        // every profile keeps exactly what it already has
-        // (build 48 may have merged copies into each —
-        // nothing is deleted here), and from now reads/
-        // writes touch the active profile only.
+        // Build 50: Trakt has ONE owner profile — the
+        // main account named «راكان» (Rakan's decision),
+        // sticky once stored, fallback first profile.
+        // Only the owner pulls/pushes Trakt; every
+        // other account's قائمتي is local-only.
+        // Merged copies from earlier builds are NOT
+        // cleaned up (Rakan: separation from now only).
+        let storedOwner = defaults.string(
+            forKey: Keys.traktOwnerProfileID)
+        let owner = self.profiles.first {
+            $0.id == storedOwner
+        } ?? self.profiles.first {
+            $0.name == "راكان" && !$0.isKidsProfile
+        } ?? self.profiles[0]
+        traktOwnerProfileID = owner.id
+        defaults.set(owner.id,
+                     forKey: Keys.traktOwnerProfileID)
         if let active = self.profiles.first(where: {
             $0.id == active.id
         }) {
@@ -687,7 +730,18 @@ final class AppStore: ObservableObject {
         // copy); write them onto the target profile.
         var updated = profiles
         for index in updated.indices {
+            let trakt = updated[index].settings
             updated[index].settings = settings
+            updated[index].settings.traktSyncEnabled =
+                trakt.traktSyncEnabled
+            updated[index].settings.traktPullEnabled =
+                trakt.traktPullEnabled
+            updated[index].settings.traktWatchlistEnabled =
+                trakt.traktWatchlistEnabled
+            updated[index].settings.traktScrobbleEnabled =
+                trakt.traktScrobbleEnabled
+            updated[index].settings.traktPushWatchedEnabled =
+                trakt.traktPushWatchedEnabled
         }
         profiles = updated
         _ = profile
@@ -706,7 +760,8 @@ final class AppStore: ObservableObject {
         noteUserActivity()
         flushPersistence(forceRotation: true)
         publishTopShelf(force: true)
-        if settings.traktSyncEnabled {
+        if settings.traktSyncEnabled,
+           isTraktOwner(id) {
             Task { [weak self] in
                 await self?.trakt.pullSync(force: true)
             }

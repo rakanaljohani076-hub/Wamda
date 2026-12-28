@@ -865,7 +865,12 @@ struct CustomizationSettings: Codable, Hashable {
     /// Default OFF: internal playback stays the behaviour until
     /// the user explicitly enables the Infuse handoff.
     var routeProfile7ToInfuse: Bool = false
-    /// Dialogue lift (center-channel gain) for TV-speaker downmix.
+    /// Gentle dialogue lift (build 50, item 4): centre-
+    /// channel gain ONLY on a stated 5.1/7.1 source, never
+    /// stereo dialogue extraction, never LFE mixed into
+    /// TV speakers (see PlayerEngine.makeLoadOptions).
+    /// The persisted value is the user's: turning it off
+    /// on device stays off across updates.
     var dialogueBoost: Bool = true
     /// Loudness normalization target for quiet remux mixes.
     var loudnessNormalization: Bool = false

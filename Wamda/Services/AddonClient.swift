@@ -374,6 +374,36 @@ struct AddonClient {
         return false
     }
 
+    /// Build 50, item 5: may `candidate` replace
+    /// `current` as a work/episode synopsis on a metadata
+    /// refresh? An Arabic synopsis is NEVER overwritten
+    /// by an English/non-Arabic one, however the answers
+    /// arrive or whichever add-on answered last. A new
+    /// Arabic synopsis replaces a non-Arabic or emptier
+    /// Arabic one; a non-Arabic one only fills a gap.
+    /// (The old arabicScore-only comparison counted
+    /// Arabic-Indic digits/punctuation, so a long English
+    /// text carrying a few could outscore short Arabic.)
+    static func synopsisWins(candidate: String?,
+                             over current: String?) -> Bool {
+        func present(_ value: String?) -> Bool {
+            !(value?.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        guard present(candidate) else { return false }
+        guard present(current) else { return true }
+        let candidateArabic = L10n.containsArabic(
+            candidate ?? "")
+        let currentArabic = L10n.containsArabic(
+            current ?? "")
+        if candidateArabic != currentArabic {
+            return candidateArabic
+        }
+        return candidateArabic
+            && arabicScore(candidate ?? "")
+                > arabicScore(current ?? "")
+    }
+
     /// Field-by-field merge of meta answers, Arabic preferred,
     /// empty treated as missing (an empty-string description
     /// used to block the Arabic one from another answer).
@@ -404,10 +434,8 @@ struct AddonClient {
                 merged.background = background
             }
         }
-        if arabicScore(other.description ?? "")
-            > arabicScore(merged.description ?? "")
-            || (missing(merged.description)
-                && !missing(other.description)) {
+        if synopsisWins(candidate: other.description,
+                        over: merged.description) {
             merged.description = other.description
         }
         if arabicScore((other.genres ?? []).joined())
@@ -533,9 +561,41 @@ struct AddonClient {
                            ? 1 : 0)
                         + arabicScore(v.displayTitle)
                 }
-                if richness(video) > richness(existing) {
-                    byKey[key] = video
+                // Build 50, item 5: collapse by MERGING,
+                // not winner-takes-all — the richer copy
+                // (a still, say) used to discard the other
+                // copy's Arabic episode synopsis/title
+                // wholesale when it won on thumbnail alone.
+                var winner = richness(video)
+                    > richness(existing) ? video : existing
+                let loser = richness(video)
+                    > richness(existing) ? existing : video
+                let loserOverview = [loser.overview,
+                                     loser.description]
+                    .compactMap { $0 }
+                    .first(where: L10n.containsArabic)
+                    ?? loser.overview ?? loser.description
+                let winnerOverview = [winner.overview,
+                                      winner.description]
+                    .compactMap { $0 }
+                    .first(where: L10n.containsArabic)
+                    ?? winner.overview ?? winner.description
+                if synopsisWins(candidate: loserOverview,
+                                over: winnerOverview) {
+                    winner.overview = loserOverview
                 }
+                if arabicScore(loser.displayTitle)
+                    > arabicScore(winner.displayTitle) {
+                    winner.title = loser.title ?? loser.name
+                    winner.name = loser.name
+                }
+                if winner.thumbnail == nil {
+                    winner.thumbnail = loser.thumbnail
+                }
+                if winner.released == nil {
+                    winner.released = loser.released
+                }
+                byKey[key] = winner
             } else {
                 byKey[key] = video
                 order.append(key)
@@ -587,13 +647,27 @@ struct AddonClient {
                 current.title = video.title ?? video.name
                 current.name = video.name
             }
-            let otherOverview = video.overview ?? video.description
-            let currentOverview = current.overview
-                ?? current.description
-            if arabicScore(otherOverview ?? "")
-                > arabicScore(currentOverview ?? "")
-                || (currentOverview?.isEmpty ?? true)
-                    && !(otherOverview?.isEmpty ?? true) {
+            // Best synopsis candidate per side: an Arabic
+            // overview/description beats a non-Arabic one
+            // on the SAME copy too, blanks count as absent,
+            // and synopsisWins keeps Arabic from ever
+            // being replaced by English on refresh.
+            func bestOverview(
+                _ v: MetaVideo) -> String? {
+                let candidates = [v.overview, v.description]
+                    .compactMap { $0 }
+                    .filter {
+                        !$0.trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                            .isEmpty
+                    }
+                return candidates.first(
+                    where: L10n.containsArabic)
+                    ?? candidates.first
+            }
+            let otherOverview = bestOverview(video)
+            if synopsisWins(candidate: otherOverview,
+                            over: bestOverview(current)) {
                 current.overview = otherOverview
             }
             if current.thumbnail == nil {
@@ -711,10 +785,9 @@ struct AddonClient {
                     merged.poster = poster
                 }
             }
-            if Self.arabicScore(preview.description ?? "")
-                > Self.arabicScore(merged.description ?? "")
-                || (merged.description?.isEmpty ?? true)
-                    && !(preview.description?.isEmpty ?? true) {
+            if Self.synopsisWins(
+                candidate: preview.description,
+                over: merged.description) {
                 merged.description = preview.description
             }
             if Self.arabicScore((preview.genres ?? []).joined())
@@ -794,10 +867,8 @@ struct AddonClient {
             merged.name = other.name
             if let poster = other.poster { merged.poster = poster }
         }
-        if arabicScore(other.description ?? "")
-            > arabicScore(merged.description ?? "")
-            || (merged.description?.isEmpty ?? true)
-                && !(other.description?.isEmpty ?? true) {
+        if synopsisWins(candidate: other.description,
+                        over: merged.description) {
             merged.description = other.description
         }
         if arabicScore((other.genres ?? []).joined())

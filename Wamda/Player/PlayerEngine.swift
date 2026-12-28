@@ -682,6 +682,8 @@ private final class ThumbnailCancelFlag: @unchecked Sendable {
 private final class RemotePressGestureRecognizer:
     UIGestureRecognizer {
     var onPress: ((UIPress.PressType) -> Void)?
+    var onPressEnded: ((UIPress.PressType, TimeInterval) -> Void)?
+    private var beganAt: [UIPress.PressType: Date] = [:]
 
     override init(target: Any?, action: Selector?) {
         super.init(target: target, action: action)
@@ -697,18 +699,42 @@ private final class RemotePressGestureRecognizer:
             .upArrow, .downArrow, .leftArrow, .rightArrow
         ]
         for press in presses where watched.contains(press.type) {
+            beganAt[press.type] = Date()
             onPress?(press.type)
         }
         state = .failed
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>,
+                               with event: UIPressesEvent?) {
+        endPresses(presses)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>,
+                                   with event: UIPressesEvent?) {
+        endPresses(presses)
+    }
+
+    private func endPresses(_ presses: Set<UIPress>) {
+        for press in presses {
+            if let start = beganAt.removeValue(
+                forKey: press.type) {
+                onPressEnded?(
+                    press.type,
+                    Date().timeIntervalSince(start))
+            }
+        }
     }
 }
 
 private struct RemotePressObserver: UIViewRepresentable {
     var onPress: (UIPress.PressType) -> Void
+    var onPressEnded: (UIPress.PressType, TimeInterval) -> Void = { _, _ in }
 
     final class Coordinator: NSObject,
         UIGestureRecognizerDelegate {
         var onPress: (UIPress.PressType) -> Void
+        var onPressEnded: (UIPress.PressType, TimeInterval) -> Void = { _, _ in }
         private var recognizer: RemotePressGestureRecognizer?
         private var detached = false
 
@@ -723,6 +749,9 @@ private struct RemotePressObserver: UIViewRepresentable {
                 target: nil, action: nil)
             recognizer.onPress = { [weak self] type in
                 self?.onPress(type)
+            }
+            recognizer.onPressEnded = { [weak self] type, duration in
+                self?.onPressEnded(type, duration)
             }
             recognizer.delegate = self
             window.addGestureRecognizer(recognizer)
@@ -744,7 +773,9 @@ private struct RemotePressObserver: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPress: onPress)
+        let coordinator = Coordinator(onPress: onPress)
+        coordinator.onPressEnded = onPressEnded
+        return coordinator
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -758,6 +789,7 @@ private struct RemotePressObserver: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onPress = onPress
+        context.coordinator.onPressEnded = onPressEnded
         let coordinator = context.coordinator
         DispatchQueue.main.async { coordinator.attach(to: uiView) }
     }
@@ -1819,6 +1851,31 @@ enum BestSubtitlePipeline {
     /// reference must differ in source or file tokens
     /// and be reasonably matched, so agreement between
     /// the two is meaningful.
+    /// Whole-identity track match (build 50, item 9):
+    /// an engine label IS this add-on file's track only
+    /// when it is the whole trackName (filename included)
+    /// or that plus the engine's language/codec tail.
+    /// Head/language matching classified every Arabic
+    /// add-on file as embedded in sync.
+    static func labelMatchesTrackName(
+        _ label: String?, _ trackName: String
+    ) -> Bool {
+        guard let label else { return false }
+        if label == trackName { return true }
+        let filePart = trackName
+            .components(separatedBy: " | ").last?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard !filePart.isEmpty else { return false }
+        if label.hasPrefix(trackName + " \u{00B7} ") {
+            return true
+        }
+        let nTrack = normalized(trackName)
+        guard !nTrack.trimmingCharacters(
+            in: .whitespaces).isEmpty else { return false }
+        let nLabel = normalized(label)
+        return nLabel == nTrack || nLabel.hasPrefix(nTrack)
+    }
+
     static func bestReferences(
         subtitles: [AddonSubtitle], stream: AddonStream
     ) async -> [AddonSubtitle] {
@@ -2001,30 +2058,8 @@ enum BestSubtitlePipeline {
             func labelMatchesTrackName(
                 _ label: String?, _ trackName: String
             ) -> Bool {
-                guard let label else { return false }
-                if label == trackName { return true }
-                let filePart = trackName
-                    .components(separatedBy: " | ").last?
-                    .trimmingCharacters(
-                        in: .whitespaces) ?? ""
-                guard !filePart.isEmpty else {
-                    return false
-                }
-                if label.hasPrefix(trackName + " · ") {
-                    return true
-                }
-                let nTrack = normalized(trackName)
-                guard !nTrack.trimmingCharacters(
-                    in: .whitespaces).isEmpty else {
-                    return false
-                }
-                // normalized() pads both ends with a
-                // space, so a prefix match ends on a
-                // token boundary (the tail), never
-                // mid-token.
-                let nLabel = normalized(label)
-                return nLabel == nTrack
-                    || nLabel.hasPrefix(nTrack)
+                BestSubtitlePipeline.labelMatchesTrackName(
+                    label, trackName)
             }
             func isExternalLabel(_ label: String)
                 -> Bool {
@@ -2170,17 +2205,20 @@ enum BestSubtitlePipeline {
                 addon.append(entry)
             }
 
-            var entries: [SubtitlePickerEntry] = [
-                SubtitlePickerEntry(
-                    id: "automatic", kind: .automatic,
-                    title: labels.automatic),
-                SubtitlePickerEntry(
-                    id: "off", kind: .off,
-                    title: labels.off,
-                    isActive: manuallyOff)
-            ]
+            // Build 50, item 9 (approved simple order):
+            // embedded first, add-on second, then
+            // automatic / off. Arabic-only display filter
+            // in the picker keeps other languages out.
+            var entries: [SubtitlePickerEntry] = []
             entries += embedded
             entries += addon
+            entries.append(SubtitlePickerEntry(
+                id: "automatic", kind: .automatic,
+                title: labels.automatic))
+            entries.append(SubtitlePickerEntry(
+                id: "off", kind: .off,
+                title: labels.off,
+                isActive: manuallyOff))
             // Exactly ONE file may carry «الحالية» /
             // the checkmark (build 47): identical
             // trackNames from different add-ons can
@@ -2210,18 +2248,9 @@ enum BestSubtitlePipeline {
                         entries[index].isActive = false
                     }
                 }
-                // Active file FIRST in the list; the
-                // embedded-first, then add-on ordering
-                // of every other row is preserved
-                // after it (automatic/off follow it).
-                if let activeIndex = entries.firstIndex(
-                    where: {
-                        $0.isActive && $0.kind != .off
-                    }), activeIndex != 0 {
-                    let activeEntry =
-                        entries.remove(at: activeIndex)
-                    entries.insert(activeEntry, at: 0)
-                }
+                // Active file keeps its section place
+                // (embedded first, add-on second); only
+                // its checkmark/tag and the cursor mark it.
             }
             let noArabic = !entries.contains { $0.isArabic }
             // Cursor stands on (build 45, item 6): the
@@ -2652,6 +2681,19 @@ struct SubtitlePickerView: View, Equatable {
                     } else if didLandOnSelected,
                               newValue != nil {
                         userMovedFocus = true
+                    } else if newValue == nil,
+                              didLandOnSelected {
+                        // Focus trap (build 50, item 10):
+                        // escape to the timeline behind
+                        // reclaims the selected row; only
+                        // Back/close leaves the picker.
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.15) {
+                            if focusedID == nil {
+                                focusedID =
+                                    snapshot.selectedID
+                            }
+                        }
                     }
                 }
             }
@@ -2948,7 +2990,7 @@ struct PlayerView: View {
     // actually applied, else unverified + manual offer.
     enum SubtitleSyncToast: Equatable {
         case checking
-        case synced
+        case synced(offsetMs: Int)
         /// Embedded track active (item 7a): same release
         /// as the video, nothing measured — say so
         /// honestly instead of claiming a verified sync.
@@ -2962,6 +3004,10 @@ struct PlayerView: View {
     @State private var subtitleToastTask: Task<Void, Never>?
     @State private var subtitleSyncAttempted = false
     @State private var embeddedSubtitleLabels: [String] = []
+    /// Active-track cue timings reported by remux, used
+    /// to MEASURE embedded subtitles (build 50, item 9).
+    @State private var activeCueTimings:
+        [SubtitleCueTiming] = []
     @State private var activeSubtitleLabel: String?
     @State private var subtitleSelectionName: String?
     @State private var subtitleSelectionNonce: Int = 0
@@ -3337,6 +3383,9 @@ struct PlayerView: View {
                             && showStats,
                         matchContentEnabled:
                             store.settings.matchContentEnabled,
+                        onSubtitleCues: { timings in
+                            activeCueTimings = timings
+                        },
                         onProgress: { time, duration in
                             recordProgress(currentTime: time,
                                            duration: duration,
@@ -3588,7 +3637,7 @@ struct PlayerView: View {
             if let failureMessage, !isExiting {
                 VStack {
                     Text(failureMessage)
-                        .font(.readex(size: 27, weight: .semibold))
+                        .font(.readex(size: 22, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 32)
                         .padding(.vertical, 16)
@@ -3707,6 +3756,24 @@ struct PlayerView: View {
             if !open { focusSkipButtonSoon() }
         }
         .onChange(of: playerFocus) { focus in
+            // Focus trap (build 50, item 10): while the
+            // subtitle panel / picker is open, focus
+            // landing on the chrome (timeline etc.) is
+            // pulled back inside; only Back/close exits.
+            if let focus, (0...10).contains(focus),
+               showSubtitlePanel
+                || subtitlePickerSnapshot != nil
+                || subtitlePickerPending {
+                playerFocus = nil
+                if showSubtitlePanel {
+                    DispatchQueue.main.async {
+                        if showSubtitlePanel {
+                            subtitleFileMenuFocused = true
+                        }
+                    }
+                }
+                return
+            }
             // Track the viewer's bar position for
             // hide/show restore (item 6). Skip pill and
             // hidden anchor are not bar positions.
@@ -5285,10 +5352,10 @@ struct PlayerView: View {
                 noteLastTestedSubtitle(
                     url: nil, label: explicitEmbeddedLabel)
             }
-            // Embedded = same release as the video, but
-            // nothing was measured (item 7a): announce
-            // embedded/no-sync-needed, never "synced".
-            return active ? .embedded : .unverified
+            guard active else { return .unverified }
+            return await measureEmbeddedSubtitle(
+                label: explicitEmbeddedLabel,
+                generation: generation)
         }
         // Manual / remembered file: the user's choice
         // outranks every automatic layer, but it is still
@@ -5349,9 +5416,10 @@ struct PlayerView: View {
         let externalTrackNames = Set(
             request.subtitles.map(\.trackName))
         func isEmbeddedLabel(_ label: String) -> Bool {
-            let head = label.components(
-                separatedBy: " · ").first ?? label
-            return !externalTrackNames.contains(head)
+            !externalTrackNames.contains {
+                BestSubtitlePipeline.labelMatchesTrackName(
+                    label, $0)
+            }
         }
         let embeddedPreferred = embeddedSubtitleLabels.filter {
             isEmbeddedLabel($0)
@@ -5365,7 +5433,8 @@ struct PlayerView: View {
             if await waitForActiveSubtitle(matching: plain) {
                 resetSubtitleOffset(embeddedLabel: plain)
                 noteLastTestedSubtitle(url: nil, label: plain)
-                return .embedded
+                return await measureEmbeddedSubtitle(
+                    label: plain, generation: generation)
             }
             // Embedded selection did not take: fall
             // through to the external pipeline.
@@ -5399,7 +5468,9 @@ struct PlayerView: View {
                     noteLastTestedSubtitle(
                         url: nil, label: fallback)
                 }
-                return active ? .embedded : .unverified
+                guard active else { return .unverified }
+                return await measureEmbeddedSubtitle(
+                    label: fallback, generation: generation)
             }
             if let activeSubtitleLabel,
                isEmbeddedLabel(activeSubtitleLabel),
@@ -5409,7 +5480,9 @@ struct PlayerView: View {
                     embeddedLabel: activeSubtitleLabel)
                 noteLastTestedSubtitle(
                     url: nil, label: activeSubtitleLabel)
-                return .embedded
+                return await measureEmbeddedSubtitle(
+                    label: activeSubtitleLabel,
+                    generation: generation)
             }
             return .unverified
         }
@@ -5449,6 +5522,71 @@ struct PlayerView: View {
         return nil
     }
 
+    /// Measure the ACTIVE embedded track (build 50,
+    /// item 9): correlate its reported cue timings
+    /// against an English reference (internal fetch if
+    /// the add-on config returns Arabic only) and apply
+    /// the offset. No cues / no reference / weak match
+    /// reports failure honestly — never the old
+    /// unmeasured "embedded, no sync needed" claim.
+    private func measureEmbeddedSubtitle(
+        label: String, generation: Int
+    ) async -> SubtitleSyncToast {
+        // Let the track's cues publish after selection.
+        for _ in 0..<8 where activeCueTimings.count < 20 {
+            if Task.isCancelled
+                || generation != playbackGeneration {
+                return .unverified
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        let timings = activeCueTimings
+        guard timings.count >= 20 else { return .unverified }
+        var references = await BestSubtitlePipeline
+            .bestReferences(subtitles: request.subtitles,
+                            stream: request.stream)
+        if references.isEmpty {
+            let fetched = await store.addonClient
+                .allSubtitles(
+                    addons: store.enabledAddons,
+                    type: request.type,
+                    videoID: request.videoID)
+            var seen = Set(request.subtitles.map(\.url))
+            let merged = request.subtitles + fetched.filter {
+                seen.insert($0.url).inserted
+            }
+            references = await BestSubtitlePipeline
+                .bestReferences(subtitles: merged,
+                                stream: request.stream)
+        }
+        guard let reference = references.first,
+              let refCues = await BestSubtitlePipeline
+                .downloadCues(urlString: reference.url),
+              refCues.count >= 20,
+              let result = BestSubtitlePipeline.correlate(
+                candidate: timings, reference: refCues,
+                playhead: currentSeconds),
+              result.score >= 0.45,
+              abs(result.offset)
+                <= Double(SubtitleOffsetStore.capMs) / 1000,
+              generation == playbackGeneration,
+              !Task.isCancelled
+        else { return .unverified }
+        noteLastTestedSubtitle(url: nil, label: label)
+        if manualSubtitleOffsetAdjusted {
+            return .synced(offsetMs: subtitleOffsetMs)
+        }
+        let targetMs = SubtitleOffsetStore.clamped(
+            Int((-result.offset * 1000).rounded()))
+        subtitleOffsetMs = targetMs
+        subtitleOffsetSourceKey = currentSubtitleSourceKey()
+        persistOffsets()
+        SubtitleOffsetStore.record(
+            key: currentSubtitleSourceKey(),
+            offsetMs: targetMs, manual: false)
+        return .synced(offsetMs: targetMs)
+    }
+
     /// Layer (c): download the top candidates plus up
     /// to two independent English timing references
     /// (release-name matched, SDH/forced excluded) in
@@ -5486,9 +5624,28 @@ struct PlayerView: View {
 
         // Full list retained internally for references,
         // whatever the picker display filter showed.
-        let references = await BestSubtitlePipeline
+        var references = await BestSubtitlePipeline
             .bestReferences(subtitles: request.subtitles,
                             stream: request.stream)
+        if references.isEmpty {
+            // Internal English reference (build 50,
+            // item 9): the viewer's add-on config may
+            // return Arabic only, leaving nothing to
+            // measure against. Re-query add-ons for
+            // sync only; display stays Arabic-only.
+            let fetched = await store.addonClient
+                .allSubtitles(
+                    addons: store.enabledAddons,
+                    type: request.type,
+                    videoID: request.videoID)
+            var seen = Set(request.subtitles.map(\.url))
+            let merged = request.subtitles + fetched.filter {
+                seen.insert($0.url).inserted
+            }
+            references = await BestSubtitlePipeline
+                .bestReferences(subtitles: merged,
+                                stream: request.stream)
+        }
 
         var downloads: [String: [SubtitleCueTiming]?] = [:]
         let urls = candidates.map(\.subtitle.url)
@@ -5583,18 +5740,38 @@ struct PlayerView: View {
             let measured = refs.contains {
                 $0.correlation != nil
             }
-            guard analysis.isUsable, !refs.isEmpty,
-                  refs.allSatisfy({
-                      ($0.correlation ?? 0) >= 0.60
-                          && $0.offset?.isFinite == true
-                  })
+            // Graded confidence (build 50, item 9): one
+            // reference at >= 0.45 is enough for a careful
+            // apply; a second reference only vetoes when
+            // it is itself strong (>= 0.60) AND disagrees
+            // on offset by > 1.5 s. It no longer nukes a
+            // good primary by merely existing weaker.
+            let usableRefs = refs.filter {
+                ($0.correlation ?? 0) >= 0.45
+                    && $0.offset?.isFinite == true
+            }
+            guard analysis.isUsable, !usableRefs.isEmpty
             else { return (false, measured, 0, 0) }
-            let offsets = refs.compactMap { $0.offset }
-            guard let minOffset = offsets.min(),
-                  let maxOffset = offsets.max(),
-                  maxOffset - minOffset <= 0.75
+            let primary = usableRefs.max {
+                ($0.correlation ?? 0) < ($1.correlation ?? 0)
+            }
+            guard let primary,
+                  let primaryOffset = primary.offset
             else { return (false, measured, 0, 0) }
-            let slopes = refs.map { $0.slope ?? 1 }
+            let veto = usableRefs.contains {
+                ($0.correlation ?? 0) >= 0.60
+                    && abs(($0.offset ?? primaryOffset)
+                           - primaryOffset) > 1.5
+            }
+            guard !veto else {
+                return (false, measured, 0, 0)
+            }
+            let agreeing = usableRefs.filter {
+                abs(($0.offset ?? primaryOffset)
+                    - primaryOffset) <= 0.75
+            }
+            let offsets = agreeing.compactMap { $0.offset }
+            let slopes = agreeing.map { $0.slope ?? 1 }
             guard let minSlope = slopes.min(),
                   let maxSlope = slopes.max(),
                   maxSlope - minSlope <= 0.0025
@@ -5612,7 +5789,7 @@ struct PlayerView: View {
             if abs(driftRate) <= 0.002 {
                 driftRate = 0
             } else {
-                let minSpan = refs.map { $0.span }.min() ?? 0
+                let minSpan = agreeing.map { $0.span }.min() ?? 0
                 guard abs(driftRate) <= 0.05,
                       minSpan >= 900
                 else { return (false, measured, 0, 0) }
@@ -5718,7 +5895,7 @@ struct PlayerView: View {
         if manualSubtitleOffsetAdjusted {
             // Manual stamp stands; verified drift still
             // helps hold it. Auto-sync does not fight it.
-            finish(.synced)
+            finish(.synced(offsetMs: subtitleOffsetMs))
             return
         }
         let neededMs = Int((-info.offset * 1000).rounded())
@@ -5729,7 +5906,7 @@ struct PlayerView: View {
         SubtitleOffsetStore.record(
             key: currentSubtitleSourceKey(),
             offsetMs: targetMs, manual: false)
-        finish(.synced)
+        finish(.synced(offsetMs: targetMs))
     }
 
     /// Wait until the subtitle picker closes (auto-sync
@@ -5761,9 +5938,9 @@ struct PlayerView: View {
             if Task.isCancelled { return false }
             if let activeSubtitleLabel,
                activeSubtitleLabel == wanted
-                || activeSubtitleLabel
-                    .components(separatedBy: " · ")
-                    .first == wanted {
+                || BestSubtitlePipeline
+                    .labelMatchesTrackName(
+                        activeSubtitleLabel, wanted) {
                 return true
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -5796,9 +5973,9 @@ struct PlayerView: View {
                         subtitleToast))
                     .font(.readex(size: 27, weight: .semibold))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 30)
-                    .padding(.vertical, 14)
-                    .playerSolid(cornerRadius: 16)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .playerSolid(cornerRadius: 999)
                 Spacer()
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -5815,19 +5992,22 @@ struct PlayerView: View {
         switch state {
         case .checking:
             return store.tr(
-                "جارٍ التحقق من مزامنة الترجمة…",
+                "جارٍ المزامنة…",
                 "Checking subtitle sync…")
-        case .synced:
-            return store.tr("تمت المزامنة",
-                            "Subtitles synced")
+        case .synced(let offsetMs):
+            let seconds = String(
+                format: "%+.1f", Double(offsetMs) / 1000)
+            return store.tr(
+                "تمت المزامنة (\(seconds) ث)",
+                "Synced (\(seconds)s)")
         case .embedded:
             return store.tr(
                 "ترجمة مدمجة — ما تحتاج مزامنة",
                 "Embedded subtitles — no sync needed")
         case .unverified:
             return store.tr(
-                "ما قدرنا نتحقق من المزامنة — عدّل الإزاحة يدويًا من «ملف الترجمة وموازنتها»",
-                "Could not verify sync — adjust the offset manually in Subtitle File & Balance")
+                "فشلت المزامنة — عدّل الموازنة يدوياً",
+                "Sync failed — adjust balance manually")
         case .offsetUnsupported:
             return store.tr(
                 "المشغّل السريع ما يطبق إزاحة الترجمة — الإزاحة تشتغل في مشغّل الريمكس",
@@ -5839,7 +6019,7 @@ struct PlayerView: View {
         _ state: SubtitleSyncToast) -> String {
         switch state {
         case .checking: return "arrow.triangle.2.circlepath"
-        case .synced: return "checkmark.circle.fill"
+        case .synced(_): return "checkmark.circle.fill"
         case .embedded: return "captions.bubble.fill"
         case .unverified, .offsetUnsupported:
             return "exclamationmark.circle.fill"
@@ -5848,55 +6028,83 @@ struct PlayerView: View {
 
     /// Player subtitle menu rows: اختيار ملف الترجمة (external files
     /// + embedded tracks) and manual إعادة مزامنة الترجمة.
+    /// Simple approved design (build 50, item 9): two
+    /// big choices — embedded first, add-on second —
+    /// Arabic only, plus «مزامنة الآن». Choosing a file
+    /// in the picker auto-syncs it immediately.
     private var subtitleMenuRows: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(store.tr("اختيار ملف الترجمة",
-                          "Choose Subtitle File"))
-            VStack(alignment: .leading, spacing: 14) {
-                // One custom picker (items 5+6+7b), shared
-                // with the below-bar subtitle button. The
-                // system Menu had no initial focus and its
-                // anchor rebuilt on every clock tick.
-                Button {
-                    openSubtitlePicker(returnTo: .panel)
-                } label: {
-                    Label(chosenSubtitleMenuLabel,
-                          systemImage: "captions.bubble.fill")
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                openSubtitlePicker(returnTo: .panel)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.tr(
+                            "مدمجة بالملف",
+                            "Embedded in file"))
+                        Text(store.tr(
+                            "الأفضل والأسرع",
+                            "Best and fastest"))
+                            .font(.readex(size: 21))
+                            .foregroundColor(
+                                .white.opacity(0.65))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.left")
                 }
-                .buttonStyle(PlayerFocusButtonStyle(
-                    cornerRadius: 12, scale: 1.05))
-                .focused($subtitleFileMenuFocused)
-                Button {
-                    startSubtitleSync()
-                } label: {
-                    Label(store.tr(
-                        "تأكيد خيار الترجمة وفحصها للمطابقة",
-                        "Confirm Subtitle & Verify Sync"),
-                          systemImage:
-                            "checkmark.seal.fill")
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(PlayerFocusButtonStyle(
-                    cornerRadius: 12, scale: 1.05))
-                .focused($subtitleVerifyFocused)
-                .foregroundColor(Color.white)
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
             }
-            .focusSection()
-            Text(store.tr(
-                "المزامنة تختار أفضل ترجمة: المدمجة أولاً، ثم ملف خارجي مطابق لإصدار الرابط، وتتحقق من توقيته مقابل ملف إنجليزي إن وجد وتضبط الإزاحة تلقائياً — وتتعلم من اختيارك اليدوي.",
-                "Sync picks the best subtitle: embedded first, then the external file matching this release, verifies its timing against an English file when available, auto-applies the offset, and learns from your manual picks."))
-                .font(.readex(size: 23))
-                .foregroundColor(.white.opacity(0.7))
+            .buttonStyle(PlayerFocusButtonStyle(
+                cornerRadius: 16, scale: 1.03))
+            .foregroundColor(.white)
+            .focused($subtitleFileMenuFocused)
+            Button {
+                openSubtitlePicker(returnTo: .panel)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.tr(
+                            "من الإضافات",
+                            "From add-ons"))
+                        Text(chosenSubtitleMenuLabel)
+                            .font(.readex(size: 21))
+                            .foregroundColor(
+                                .white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.left")
+                }
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+            }
+            .buttonStyle(PlayerFocusButtonStyle(
+                cornerRadius: 16, scale: 1.03))
+            .foregroundColor(.white)
+            Button {
+                // Force a fresh measurement now, even
+                // for the already-active file.
+                startSubtitleSync()
+            } label: {
+                Label(store.tr("مزامنة الآن", "Sync Now"),
+                      systemImage:
+                        "arrow.triangle.2.circlepath")
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+            }
+            .buttonStyle(PlayerFocusButtonStyle(
+                cornerRadius: 16, scale: 1.03))
+            .focused($subtitleVerifyFocused)
+            .foregroundColor(.white)
         }
+        .focusSection()
     }
 
     private var chosenSubtitleMenuLabel: String {
@@ -6397,8 +6605,8 @@ struct PlayerView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 16) {
                         Text(store.tr(
-                            "ملف الترجمة وموازنتها",
-                            "Subtitle File & Balance"))
+                            "الترجمة العربية",
+                            "Arabic Subtitles"))
                             .font(.readex(size: 28, weight: .bold))
                         Spacer()
                         Button {
@@ -6411,17 +6619,15 @@ struct PlayerView: View {
                         .accessibilityLabel(store.tr(
                             "إغلاق", "Close"))
                     }
+                    subtitleMenuRows
                     offsetRow(
-                        title: store.tr("موازنة الترجمة",
-                                        "Subtitle Balance"),
+                        title: store.tr("الموازنة",
+                                        "Balance"),
                         valueMs: subtitleOffsetMs,
                         largeStep: 1000,
                         smallStep: 100) { delta in
                             adjustSubtitleOffset(delta)
                         }
-                    // Build 45, item 7: audio offset
-                    // moved here from the deleted
-                    // player-tools panel.
                     offsetRow(
                         title: store.tr("إزاحة الصوت",
                                         "Audio Offset"),
@@ -6431,7 +6637,6 @@ struct PlayerView: View {
                                     -5000), 5000)
                             persistOffsets()
                         }
-                    subtitleMenuRows
                     if engine == .native {
                         Text(store.tr(
                             "ملاحظة: ملفات الترجمة الخارجية وإزاحة الصوت/الترجمة غير متاحة في مشغّل Apple السريع — تشتغل في مشغّل الريمكس، وهنا تُختار الترجمة المدمجة. السرعة ومؤقت النوم يشتغلان في الاثنين.",
@@ -6455,6 +6660,7 @@ struct PlayerView: View {
                 .buttonStyle(PlayerFocusButtonStyle(
                     cornerRadius: 12, scale: 1.06))
                 .frame(maxWidth: 1080)
+                .focusSection()
                 .environment(\.layoutDirection,
                              store.settings.language
                                  .layoutDirection)
@@ -7649,6 +7855,7 @@ struct RemuxPlayerView: View {
     /// clear the active track.
     var subtitleOffNonce: Int = 0
     var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
+    var onSubtitleCues: ([SubtitleCueTiming]) -> Void = { _ in }
     var onProgress: (Double, Double) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
     var onPlayingChange: (Bool) -> Void = { _ in }
@@ -7726,6 +7933,10 @@ struct RemuxPlayerView: View {
     @State private var lastScrubPressAt = Date.distantPast
     @State private var scrubGeneration = 0
     @State private var scrubCommitTask: Task<Void, Never>?
+    /// Arrow tap vs hold (build 50, items 7-8).
+    @State private var arrowHoldTask: Task<Void, Never>?
+    @State private var arrowPressBeganAt = Date.distantPast
+    @State private var arrowHoldStarted = false
     @StateObject private var thumbnailProvider =
         SeekThumbnailProvider()
     /// Engine stopped once per presentation: the host exit
@@ -8010,6 +8221,11 @@ struct RemuxPlayerView: View {
                         if signature != current {
                             cues = newCues
                             sourceTime = engine.clock.sourceTime
+                            onSubtitleCues(newCues.map {
+                                SubtitleCueTiming(
+                                    start: $0.startTime,
+                                    end: $0.endTime)
+                            })
                         }
                     }
                     .onReceive(engine.$hasFirstFrameReadyForDisplay) {
@@ -8113,6 +8329,14 @@ struct RemuxPlayerView: View {
             }
 
             subtitleOverlay
+            RemotePressObserver(onPress: { type in
+                handleArrowPressBegan(type)
+            }, onPressEnded: { type, duration in
+                handleArrowPressEnded(type, duration: duration)
+            })
+            .frame(width: 1, height: 1)
+            .opacity(0.01)
+            .allowsHitTesting(false)
             if isLoading, loadError == nil { loadingOverlay }
             VStack(spacing: 0) {
                 topBar
@@ -8768,21 +8992,51 @@ struct RemuxPlayerView: View {
         options.prepareNativeSubtitles = false
 
         // Audio for TV speakers: decode TrueHD/DTS internally (the C2
-        // cannot), downmix to stereo, lift dialogue. No height rendering.
+        // cannot), downmix to stereo. No height rendering.
+        //
+        // Build 50, item 4 (gentle dialogue): the engine's
+        // dialogueGainDB is TWO different operations — on a
+        // source WITH a front centre it raises that centre
+        // channel in the remix matrix, but on a stereo
+        // source it runs dialogue EXTRACTION
+        // (dialoguenhance) and folds the result back over
+        // both sides, which is what made voices sound
+        // dubbed/strange. There is no separate knob to
+        // disable the extraction half, so the gain is
+        // passed ONLY when the stream explicitly states a
+        // centre-bearing layout (5.1 / 7.1 in the
+        // name/title/description, the same parse the
+        // source card shows as «القنوات»). Stereo, mono
+        // and unstated layouts get 0: untouched, never
+        // extracted. The lift itself is gentler too
+        // (was +3 dB on TV speakers, now +2).
+        //
+        // No lfeMixDB either: nil drops the LFE in the
+        // stereo fold (the engine default). The old
+        // lfeMixDB: -6 mixed sub-bass into TV speakers
+        // that cannot reproduce it, muddying dialogue.
+        // The settings toggle stays exactly as the user
+        // left it — off stays off; this only changes what
+        // ON does.
+        let statedChannels = StreamParser.parse(
+            request.stream).audioChannels
+        let hasCentreChannel = statedChannels == "5.1"
+            || statedChannels == "7.1"
+        let dialogueBoostActive = settings.dialogueBoost
+            && hasCentreChannel
         switch settings.audioOutput {
         case .tvSpeakers, .tvSpeakersNight:
             options.audioBridgeMode = .surroundCompat
             options.audioShaping = AudioShaping(
                 maxChannels: 2,
-                dialogueGainDB: settings.dialogueBoost ? 3 : 0,
+                dialogueGainDB: dialogueBoostActive ? 2 : 0,
                 compressor: settings.audioOutput == .tvSpeakersNight
                     ? AudioShaping.Compressor.night : nil,
-                loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil,
-                lfeMixDB: -6)
+                loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil)
         case .surround:
             options.audioBridgeMode = .surroundCompat
             options.audioShaping = AudioShaping(
-                dialogueGainDB: settings.dialogueBoost ? 2 : 0,
+                dialogueGainDB: dialogueBoostActive ? 2 : 0,
                 loudnessTargetLUFS: settings.loudnessNormalization ? -23 : nil)
         case .losslessPCM:
             options.audioBridgeMode = .lossless
@@ -9271,9 +9525,17 @@ struct RemuxPlayerView: View {
         .onMoveCommand { direction in
             switch direction {
             case .left:
-                pressScan(-1)
+                // Press path handles tap/hold; a bare
+                // swipe (no press) is a 10 s tap.
+                if Date().timeIntervalSince(
+                    arrowPressBeganAt) > 0.4 {
+                    tapSeek(-10)
+                }
             case .right:
-                pressScan(1)
+                if Date().timeIntervalSince(
+                    arrowPressBeganAt) > 0.4 {
+                    tapSeek(10)
+                }
             case .up:
                 playerFocus.wrappedValue =
                     skipPillVisible ? 10 : 9
@@ -9733,6 +9995,77 @@ struct RemuxPlayerView: View {
                   generation == scrubGeneration else { return }
             commitScrub()
         }
+    }
+
+    /// Arrow tap = exactly ±10 s, committed at once
+    /// (build 50, item 7). No acceleration multiplier.
+    private func tapSeek(_ delta: Double) {
+        stopScan()
+        onInteraction()
+        onManualSeek()
+        pendingHostSeekTarget = nil
+        guard duration.isFinite, duration > 0,
+              currentTime.isFinite else { return }
+        if scrubTarget == nil {
+            scrubStartTime = currentTime
+        }
+        let base = scrubTarget ?? currentTime
+        scrubTarget = min(max(base + delta, 0),
+                          max(duration - 1, 0))
+        attachThumbnailProvider()
+        thumbnailProvider.request(
+            time: scrubTarget ?? currentTime,
+            tolerance: 3,
+            direction: delta >= 0 ? 1 : -1, step: 10)
+        commitScrub()
+    }
+
+    /// Press began (build 50, items 7-8): Select lands
+    /// a hold-scrub on the FIRST light press, at press
+    /// began — never needing a harder/second press.
+    /// Left/right on the timeline (or hidden chrome)
+    /// start the hold timer; release before 0.35 s is
+    /// a ±10 tap, holding starts the scan scrub which
+    /// then runs until Select.
+    private func handleArrowPressBegan(
+        _ type: UIPress.PressType
+    ) {
+        let focus = playerFocus.wrappedValue
+        if type == .select {
+            if scanLevel != 0 || scrubTarget != nil {
+                commitScrub()
+            }
+            return
+        }
+        guard type == .leftArrow || type == .rightArrow,
+              focus == 0 || focus == 11 else { return }
+        let direction = type == .rightArrow ? 1 : -1
+        arrowPressBeganAt = Date()
+        arrowHoldStarted = false
+        arrowHoldTask?.cancel()
+        arrowHoldTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            arrowHoldStarted = true
+            onInteraction()
+            pressScan(direction)
+        }
+    }
+
+    private func handleArrowPressEnded(
+        _ type: UIPress.PressType, duration: TimeInterval
+    ) {
+        guard type == .leftArrow || type == .rightArrow
+        else { return }
+        arrowHoldTask?.cancel()
+        arrowHoldTask = nil
+        // Hold already became a scan: it keeps running
+        // until Select (item 7), release does not land it.
+        guard !arrowHoldStarted else { return }
+        let focus = playerFocus.wrappedValue
+        guard focus == 0 || focus == 11 else { return }
+        tapSeek(type == .rightArrow ? 10 : -10)
     }
 
     /// Netflix-style scan: each press in the same direction adds

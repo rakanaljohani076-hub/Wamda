@@ -690,6 +690,7 @@ final class TraktService: ObservableObject {
     private func enableSyncForConnectingProfile() {
         guard let store else { return }
         if let profileID = connectingProfileID {
+            store.claimTraktOwner(profileID)
             store.setTraktSyncEnabled(true, profileID: profileID)
         } else {
             store.settings.traktSyncEnabled = true
@@ -1179,6 +1180,9 @@ final class TraktService: ObservableObject {
         watchlistMetaID: String? = nil,
         watchlistAdded: Bool? = nil,
         droppable: Bool = false) {
+        // Build 50: only the Trakt owner ever queues.
+        guard store?.isTraktOwner(profileID) == true
+        else { return }
         guard let bodyData = try? JSONSerialization.data(
                 withJSONObject: body),
               let bodyJSON = String(data: bodyData,
@@ -1226,6 +1230,15 @@ final class TraktService: ObservableObject {
             defer { self.outboxDraining = false }
             while generation == self.sessionGeneration {
                 var entries = self.loadOutbox()
+                // Build 50: drop queued non-owner entries
+                // left by earlier builds.
+                if let first = entries.first,
+                   self.store?.isTraktOwner(
+                       first.profileID) != true {
+                    entries.removeFirst()
+                    self.saveOutbox(entries)
+                    continue
+                }
                 guard let entry = entries.first else { return }
                 guard let body = (try? JSONSerialization
                         .jsonObject(with: Data(
@@ -1314,6 +1327,7 @@ final class TraktService: ObservableObject {
         // now — a profile switch before the request lands must
         // not change whose playback gets scrobbled.
         guard let store, isConnected, !store.isGuestMode,
+              store.isTraktOwner(store.activeProfileID),
               !isKidsProfile(store.activeProfileID),
               progressPercent.isFinite,
               let settings = store.profileSettings(
@@ -1348,6 +1362,7 @@ final class TraktService: ObservableObject {
     func pushWatched(identity: TraktIdentity?,
                      watched: Bool = true) {
         guard let store, isConnected, !store.isGuestMode,
+              store.isTraktOwner(store.activeProfileID),
               !isKidsProfile(store.activeProfileID),
               let settings = store.profileSettings(
                 id: store.activeProfileID),
@@ -1433,7 +1448,8 @@ final class TraktService: ObservableObject {
         // merged into whichever profile was active on arrival,
         // leaking one profile's Trakt state into another.
         let profileID = store.activeProfileID
-        guard !isKidsProfile(profileID),
+        guard store.isTraktOwner(profileID),
+              !isKidsProfile(profileID),
               let settings = store.profileSettings(id: profileID)
         else { return }
         drainOutbox()
@@ -1600,6 +1616,7 @@ extension TraktService {
         return settings.traktSyncEnabled
             && settings.traktWatchlistEnabled
             && !isKidsProfile(profileID)
+            && store.isTraktOwner(profileID)
     }
 
     /// Push one watchlist add/remove immediately (automatic
@@ -1982,6 +1999,8 @@ extension TraktService {
                             stars: Int?,
                             profileID: String? = nil) {
         guard let store, isConnected, !store.isGuestMode,
+              store.isTraktOwner(
+                  profileID ?? store.activeProfileID),
               !isKidsProfile(profileID ?? store.activeProfileID),
               let settings = store.profileSettings(
                 id: profileID ?? store.activeProfileID),
@@ -2016,7 +2035,8 @@ extension TraktService {
         }
         let profileID = profileID ?? store.activeProfileID
         let generation = generation ?? sessionGeneration
-        guard !isKidsProfile(profileID) else { return true }
+        guard store.isTraktOwner(profileID),
+              !isKidsProfile(profileID) else { return true }
         do {
             var remote: [(metaID: String, type: String,
                           stars: Int, aliases: [String])] = []

@@ -403,9 +403,25 @@ struct DetailView: View {
         if !selectedAddonIDs.isSubset(of: presentAddonIDs) {
             selectedAddonIDs.formIntersection(presentAddonIDs)
         }
+        // Same pruning for the quality filter (build 50):
+        // a quality the new episode does not have at all
+        // resets to «الكل» once loading finished, instead
+        // of silently emptying the list. Kept while
+        // loading, when it may still arrive.
+        if let qualityFilter, !isLoadingStreams,
+           !rankedStreams.isEmpty,
+           !rankedStreams.contains(where: {
+               $0.info.qualityRank == qualityFilter }) {
+            self.qualityFilter = nil
+        }
         cachedDisplayed = StreamRanker.sorted(
-            rankedStreams.filter(passesChipFilters),
-            order: sortOrder,
+            rankedStreams.filter { passesChipFilters($0) },
+            // A selected quality shows ONLY that quality,
+            // size largest→smallest inside it (build 50):
+            // .quality keys category > quality > size
+            // strictly, packs last; .smart could let a
+            // language tier outrank a small size gap.
+            order: qualityFilter == nil ? sortOrder : .quality,
             originalLanguage: originalLanguageCode,
             episodeRuntimeMinutes: episodeRuntimeMinutes)
         cachedBest = computeBestStream()
@@ -415,8 +431,11 @@ struct DetailView: View {
     /// The on-page filter chips (quality / HDR / remux-only).
     /// Play, episode press, «إعداداتي» and the list all obey
     /// the same predicate — Play used to ignore the chips.
-    private func passesChipFilters(_ ranked: RankedStream) -> Bool {
-        if let qualityFilter,
+    private func passesChipFilters(
+        _ ranked: RankedStream,
+        ignoringQuality: Bool = false,
+        ignoringAddon: Bool = false) -> Bool {
+        if !ignoringQuality, let qualityFilter,
            ranked.info.qualityRank != qualityFilter {
             return false
         }
@@ -433,7 +452,7 @@ struct DetailView: View {
         if remuxOnlyFilter, !ranked.info.isRemux {
             return false
         }
-        if !selectedAddonIDs.isEmpty,
+        if !ignoringAddon, !selectedAddonIDs.isEmpty,
            !selectedAddonIDs.contains(ranked.addonID) {
             return false
         }
@@ -594,9 +613,79 @@ struct DetailView: View {
     }
 
     private static func containsArabic(_ text: String) -> Bool {
-        text.unicodeScalars.contains {
-            (0x0600...0x06FF).contains($0.value)
+        // Arabic LETTERS only (L10n): Arabic-Indic digits
+        // or punctuation in an English synopsis must not
+        // count as Arabic (build 50, item 5).
+        L10n.containsArabic(text)
+    }
+
+    /// Build 50, item 5: a metadata refresh (a later
+    /// partial answer, the final merged answer, a retry,
+    /// the Cinemeta fallback) must never overwrite an
+    /// Arabic work/episode synopsis already on screen
+    /// with an English/non-Arabic one. Wholesale
+    /// `detail = refreshed` did exactly that whenever
+    /// the Arabic answer arrived first and a later
+    /// refresh answered English-only. Arabic UI only:
+    /// an English UI keeps following the refresh.
+    private func preservingArabicSynopses(
+        from previous: MetaDetail?,
+        into refreshed: MetaDetail) -> MetaDetail {
+        guard store.settings.language == .arabic
+        else { return refreshed }
+        var result = refreshed
+        func arabicCandidate(
+            _ values: [String?]) -> String? {
+            values.compactMap { $0 }.first {
+                Self.containsArabic($0)
+                    && !$0.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+            }
         }
+        func isArabic(_ value: String?) -> Bool {
+            value.map(Self.containsArabic) ?? false
+        }
+        // Work synopsis: previous detail, else the
+        // preview that opened the page.
+        if !isArabic(result.description),
+           let kept = arabicCandidate(
+               [previous?.description,
+                preview.description]) {
+            result.description = kept
+        }
+        // Episode synopses, matched by season+episode
+        // (then id, mirroring AddonClient.mergedVideos).
+        if let previousVideos = previous?.videos,
+           var videos = result.videos {
+            func key(_ video: MetaVideo) -> String {
+                if let season = video.season,
+                   let episode = video.episodeNumber {
+                    return "s\(season)e\(episode)"
+                }
+                return video.id
+            }
+            var keptByKey: [String: String] = [:]
+            for video in previousVideos {
+                if let kept = arabicCandidate(
+                    [video.overview, video.description]) {
+                    keptByKey[key(video)] = kept
+                }
+            }
+            if !keptByKey.isEmpty {
+                for index in videos.indices {
+                    let current = arabicCandidate(
+                        [videos[index].overview,
+                         videos[index].description])
+                    if current == nil,
+                       let kept = keptByKey[
+                           key(videos[index])] {
+                        videos[index].overview = kept
+                    }
+                }
+                result.videos = videos
+            }
+        }
+        return result
     }
 
     /// Synopsis choice (items 33/36): when the UI is Arabic and
@@ -679,7 +768,15 @@ struct DetailView: View {
                previewGenres.contains(where: Self.containsArabic) {
                 merged.genres = previewGenres
             }
-            if merged.description == nil {
+            // Build 50, item 5: an Arabic preview synopsis
+            // wins over a non-Arabic detail answer too —
+            // filling only a nil let an English refresh
+            // overwrite the Arabic story on this surface
+            // (preferredDescription already preferred
+            // Arabic; `meta` feeds the other surfaces).
+            if AddonClient.synopsisWins(
+                candidate: preview.description,
+                over: merged.description) {
                 merged.description = preview.description
             }
         }
@@ -4135,6 +4232,7 @@ struct DetailView: View {
                         .foregroundColor(store.palette.secondaryText)
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
+                qualityFilterBar
                 addonFilterBar
                 if displayed.isEmpty {
                     Text(store.tr(
@@ -4456,6 +4554,80 @@ struct DetailView: View {
         }
     }
 
+    /// Quality filter bar (build 50), directly above
+    /// the add-on filter bar and in the same card/chip
+    /// style: «الكل» (default) + one chip per quality
+    /// PRESENT in the results, highest to lowest
+    /// (4K, 1080p, 720p, SD, unknown last), each with
+    /// its count. Qualities are never merged: pressing
+    /// a quality shows only that quality, size
+    /// largest→smallest, gift-box season packs below
+    /// episode-size files; pressing it again (or
+    /// «الكل») restores every quality. Combines with
+    /// the add-on filter: counts here respect the
+    /// selected add-ons, and vice versa.
+    private var qualityFilterBar: some View {
+        let base = rankedStreams.filter {
+            passesChipFilters($0, ignoringQuality: true)
+        }
+        let counts = Dictionary(
+            grouping: base,
+            by: { $0.info.qualityRank }).mapValues { $0.count }
+        // Present qualities only, highest first; the
+        // selected quality stays visible even when the
+        // add-on filter leaves it at zero, so the active
+        // filter never hides its own chip.
+        var ranks = [4, 3, 2, 1, 0].filter {
+            (counts[$0] ?? 0) > 0
+        }
+        if let qualityFilter, !ranks.contains(qualityFilter) {
+            ranks.append(qualityFilter)
+            ranks.sort(by: >)
+        }
+        func label(_ rank: Int) -> String {
+            switch rank {
+            case 4: return "4K"
+            case 3: return "1080p"
+            case 2: return "720p"
+            case 1: return "SD"
+            default: return store.tr("غير معروف", "Unknown")
+            }
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(store.tr("فلتر الجودة", "Quality Filter"))
+                .font(.readex(size: 25, weight: .bold))
+                .foregroundColor(store.palette.secondaryText)
+                .lineLimit(1)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    filterChip(
+                        store.tr("الكل", "All")
+                            + " (\(base.count))",
+                        selected: qualityFilter == nil) {
+                        qualityFilter = nil
+                        saveGlobalFilters()
+                    }
+                    ForEach(ranks, id: \.self) { rank in
+                        filterChip(
+                            label(rank)
+                                + " (\(counts[rank] ?? 0))",
+                            selected: qualityFilter == rank) {
+                            qualityFilter =
+                                qualityFilter == rank ? nil : rank
+                            saveGlobalFilters()
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 4)
+            }
+            .focusSection()
+        }
+        .padding(24)
+        .frostedGlass(cornerRadius: 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     /// Add-on filter bar (build 46), under «قياس سرعة
     /// هذا الرابط», same card style as the source
     /// cards/controls: «الكل» + one chip per add-on
@@ -4469,8 +4641,14 @@ struct DetailView: View {
         let groups = streamGroups.filter {
             !$0.streams.isEmpty
         }
+        // Counts respect the quality filter (build 50)
+        // so the two bars combine honestly: a chip's
+        // number is what pressing it would show.
+        let addonBase = rankedStreams.filter {
+            passesChipFilters($0, ignoringAddon: true)
+        }
         let counts = Dictionary(
-            grouping: rankedStreams,
+            grouping: addonBase,
             by: { $0.addonID }).mapValues { $0.count }
         return VStack(alignment: .leading, spacing: 10) {
             Text(store.tr("فلتر الإضافات", "Add-on Filter"))
@@ -4481,7 +4659,7 @@ struct DetailView: View {
                 HStack(spacing: 14) {
                     filterChip(
                         store.tr("الكل", "All")
-                            + " (\(rankedStreams.count))",
+                            + " (\(addonBase.count))",
                         selected: selectedAddonIDs.isEmpty) {
                         selectedAddonIDs = []
                         refreshDisplayedCache()
@@ -4489,7 +4667,7 @@ struct DetailView: View {
                     ForEach(groups, id: \.addon.id) { group in
                         filterChip(
                             group.addon.manifest.name
-                                + " (\(counts[group.addon.id] ?? group.streams.count))",
+                                + " (\(counts[group.addon.id] ?? 0))",
                             selected: selectedAddonIDs
                                 .contains(group.addon.id)) {
                             if selectedAddonIDs
@@ -4514,7 +4692,8 @@ struct DetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Sort / quality / HDR as press-to-apply chip rows.
+    /// Sort / HDR / source as press-to-apply chip rows
+    /// (quality moved to qualityFilterBar, build 50).
     /// The old tvOS Pickers changed value on left/right arrow
     /// navigation (4K -> Dolby -> 1080 wrap bug, item 23): here
     /// arrows only move focus between chips, and the filter
@@ -4538,25 +4717,6 @@ struct DetailView: View {
                 filterChip(store.tr("حسب الإضافة", "By Add-on"),
                            selected: sortOrder == .addonOrder) {
                     setSortOrder(.addonOrder)
-                }
-            }
-            filterRow(title: store.tr("فلتر الجودة",
-                                      "Quality Filter")) {
-                filterChip(store.tr("الكل", "All"),
-                           selected: qualityFilter == nil) {
-                    qualityFilter = nil; saveGlobalFilters()
-                }
-                filterChip("4K", selected: qualityFilter == 4) {
-                    qualityFilter = 4; saveGlobalFilters()
-                }
-                filterChip("1080p", selected: qualityFilter == 3) {
-                    qualityFilter = 3; saveGlobalFilters()
-                }
-                filterChip("720p", selected: qualityFilter == 2) {
-                    qualityFilter = 2; saveGlobalFilters()
-                }
-                filterChip("SD", selected: qualityFilter == 1) {
-                    qualityFilter = 1; saveGlobalFilters()
                 }
             }
             filterRow(title: "HDR") {
@@ -5479,7 +5639,8 @@ struct DetailView: View {
                 partial.videos = Self.deduped(
                     AddonClient.sortedVideos(partial.videos)
                         ?? [], by: \.id)
-                detail = partial
+                detail = preservingArabicSynopses(
+                    from: detail, into: partial)
                 if defaultVideoID == nil {
                     refreshDefaultEpisode()
                 }
@@ -5505,7 +5666,8 @@ struct DetailView: View {
         loaded.videos = Self.deduped(
             AddonClient.sortedVideos(loaded.videos) ?? [],
             by: \.id)
-        detail = loaded
+        detail = preservingArabicSynopses(
+            from: detail, into: loaded)
         // Episode identity is known now: restore that
         // episode's subtitle-file choice (onAppear ran before
         // the episode list existed).

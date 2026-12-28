@@ -2099,8 +2099,8 @@ struct SettingsView: View {
             }
             SettingsDeferred {
             row("رفع صوت الحوار", "Dialogue Boost",
-                description: ("يرفع قناة الحوار عشان الكلام يوضح على سماعات التلفزيون.",
-                              "Lifts the dialogue channel so speech is clear on TV speakers.")) {
+                description: ("رفع خفيف لقناة الحوار الوسطى في الصوت المحيطي (5.1/7.1) فقط. الستيريو يبقى مثل ما هو بدون أي معالجة.",
+                              "Gently lifts the centre dialogue channel on surround audio (5.1/7.1) only. Stereo stays exactly as it is, unprocessed.")) {
                 Toggle("", isOn: bind(\.dialogueBoost)).labelsHidden()
             }
             row("توحيد مستوى الصوت", "Loudness Normalization",

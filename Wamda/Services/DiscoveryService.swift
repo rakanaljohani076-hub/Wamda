@@ -2331,7 +2331,21 @@ extension DiscoveryService {
             let key = listMetaKey(item, language: language)
             if let cached = listMetaCache[key],
                Date().timeIntervalSince(cached.at) < 21_600 {
-                results[index] = cached.preview
+                var preview = cached.preview
+                // Build 50, item 5: the cache must not
+                // overwrite a stored Arabic synopsis with
+                // a cached English one (cached before the
+                // Arabic text was stored). The fresh-fetch
+                // path in localizedPreview already guards
+                // this; the cache path replaced wholesale.
+                if language == .arabic,
+                   let stored = results[index].description,
+                   L10n.containsArabic(stored),
+                   !(preview.description.map(
+                       L10n.containsArabic) ?? false) {
+                    preview.description = stored
+                }
+                results[index] = preview
             } else {
                 pending.append(index)
             }

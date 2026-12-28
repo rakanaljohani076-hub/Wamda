@@ -70,8 +70,23 @@ extension Notification.Name {
         Notification.Name("wamda.detailPageAppeared")
     static let wamdaDetailPageDisappeared =
         Notification.Name("wamda.detailPageDisappeared")
+    /// Build 50: vertical hold step. Posted synchronously
+    /// by the hold observer; a screen with SwiftUI focus
+    /// state (Home rows, grids) steps its own focus to
+    /// the next/previous row and marks the box handled,
+    /// which forces lazy rows to instantiate. Unhandled
+    /// falls back to the geometric step.
+    static let wamdaHoldVerticalStep =
+        Notification.Name("wamda.holdVerticalStep")
 }
 
+
+/// Synchronous payload for wamdaHoldVerticalStep.
+final class HoldVerticalStepBox {
+    let direction: Int  // +1 down, -1 up
+    var handled = false
+    init(direction: Int) { self.direction = direction }
+}
 
 /// In-app crash breadcrumbs (2026-12-23, Rakan's request):
 /// the last steps before an abnormal exit are persisted
@@ -402,10 +417,6 @@ private struct HoldToScrollObserver: UIViewRepresentable {
         /// while the focus system briefly reports nil
         /// mid-scroll (diag S1) instead of dying.
         private weak var lastFocusedView: UIView?
-        /// Scroll assists since focus last actually moved
-        /// (bounded: assist instantiates lazy rows, it
-        /// must never become runaway scrolling).
-        private var assistsSinceMove = 0
 
         init(enabled: Bool) { self.enabled = enabled }
 
@@ -458,7 +469,6 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 heldDirection = type
                 holdStartedAt = Date()
                 unchangedSteps = 0
-                assistsSinceMove = 0
                 if let focused = currentFocusedView() {
                     lastFocusedView = focused
                 }
@@ -505,29 +515,29 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 stopRepeating()
                 return
             }
-            if moveFocus(
+            // Build 50: vertical steps go through the
+            // screen's own SwiftUI focus first (Home
+            // rows / grids assign the next row's focus,
+            // instantiating lazy rows). The build-49
+            // contentOffset assist was reverted by
+            // SwiftUI and the hold died after ~2 rows.
+            var stepped = false
+            if direction == .upArrow
+                || direction == .downArrow {
+                let box = HoldVerticalStepBox(
+                    direction: direction == .downArrow
+                        ? 1 : -1)
+                NotificationCenter.default.post(
+                    name: .wamdaHoldVerticalStep,
+                    object: box)
+                stepped = box.handled
+                if stepped {
+                    Self.noteDiagScroll("S0 swiftuiStep")
+                }
+            }
+            if stepped || moveFocus(
                 direction,
                 confinedToPresented: confinedToPresented) {
-                unchangedSteps = 0
-                assistsSinceMove = 0
-            } else if (direction == .upArrow
-                        || direction == .downArrow),
-                      assistsSinceMove < 4,
-                      scrollAssist(direction) {
-                // Build 49 root cause of vertical hold
-                // dying after ~2 rows while horizontal
-                // worked: rows below the fold live in a
-                // LazyVStack and do not EXIST in the view
-                // tree until scrolled near, so the
-                // geometric step found no candidate
-                // (S9), nothing scrolled, the row never
-                // instantiated — deadlock. Each manual
-                // press broke it via the system's own
-                // focus+scroll. The assist scrolls the
-                // vertical container one row pitch so
-                // the next row instantiates, then the
-                // next tick steps focus into it.
-                assistsSinceMove += 1
                 unchangedSteps = 0
             } else {
                 unchangedSteps += 1
@@ -542,7 +552,10 @@ private struct HoldToScrollObserver: UIViewRepresentable {
                 // Horizontal keeps the old limit exactly.
                 let isVertical = direction == .upArrow
                     || direction == .downArrow
-                if unchangedSteps >= (isVertical ? 20 : 2) {
+                // Build 50: no vertical death limit —
+                // keep stepping until release (watchdog
+                // above bounds a missed release).
+                if !isVertical && unchangedSteps >= 2 {
                     stopRepeating()
                     return
                 }
@@ -579,77 +592,6 @@ private struct HoldToScrollObserver: UIViewRepresentable {
             }
             return UIFocusSystem.focusSystem(for: window)?
                 .focusedItem as? UIView
-        }
-
-        /// Build 49: scroll the focused item's vertical
-        /// scroll container one row pitch in the held
-        /// direction so lazy rows below/above the fold
-        /// instantiate and the next geometric step has a
-        /// candidate. Bounded by assistsSinceMove and by
-        /// the content edges (no offset change = false).
-        /// Never inside the player/text fields or behind
-        /// a modal — same confinement as moveFocus.
-        private func scrollAssist(
-            _ direction: UIPress.PressType
-        ) -> Bool {
-            guard let origin = currentFocusedView()
-                    ?? lastFocusedView,
-                  let window = origin.window else {
-                return false
-            }
-            var ancestor: UIView? = origin
-            var scrollView: UIScrollView?
-            while let view = ancestor {
-                if view is UITextField || view is UITextView
-                    || String(describing: type(of: view))
-                        .contains("Player") {
-                    return false
-                }
-                if scrollView == nil,
-                   let candidate = view as? UIScrollView,
-                   candidate.bounds.height
-                       > window.bounds.height * 0.5,
-                   candidate.contentSize.height
-                       > candidate.bounds.height + 10 {
-                    scrollView = candidate
-                }
-                ancestor = view.superview
-            }
-            if let presented = window.rootViewController?
-                .presentedViewController {
-                guard origin.isDescendant(
-                    of: presented.view) else { return false }
-                if String(describing: type(of: presented))
-                    .contains("Player") {
-                    return false
-                }
-            } else if confinedToPresented {
-                return false
-            }
-            guard let scrollView else { return false }
-            let pitch: CGFloat = 560
-            let minOffset = -scrollView
-                .adjustedContentInset.top
-            let maxOffset = max(
-                minOffset,
-                scrollView.contentSize.height
-                    + scrollView.adjustedContentInset.bottom
-                    - scrollView.bounds.height)
-            let current = scrollView.contentOffset.y
-            let target = min(
-                maxOffset,
-                max(minOffset,
-                    current + (direction == .downArrow
-                               ? pitch : -pitch)))
-            guard abs(target - current) > 8 else {
-                return false
-            }
-            scrollView.setContentOffset(
-                CGPoint(x: scrollView.contentOffset.x,
-                        y: target),
-                animated: false)
-            Self.noteDiagScroll("S11 scrollAssist")
-            return true
         }
 
         /// One geometric focus step in the held direction.

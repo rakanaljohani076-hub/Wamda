@@ -2029,6 +2029,12 @@ struct HomeView: View {
         .onReceive(focusHomeBannerPublisher) { _ in
             homeFocusBanner()
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            homeHoldVerticalStep(box)
+        }
         )
         // Build 43: tonight is a full-screen cover (not a
         // sheet), with its own NavigationStack inside; the
@@ -2065,6 +2071,60 @@ struct HomeView: View {
         NotificationCenter.Publisher {
         NotificationCenter.default.publisher(
             for: .wamdaFocusHomeBanner)
+    }
+    /// Build 50: vertical hold stepping via Home's own
+    /// focus state. Assigning the next row's poster
+    /// focus forces SwiftUI to instantiate that lazy
+    /// row and scroll to it — the geometric step could
+    /// never see rows below the fold.
+    private func homeHoldVerticalStep(
+        _ box: HoldVerticalStepBox) {
+        guard homeVisible, !showTonight else { return }
+        let rows = posterRows
+        switch focus {
+        case .banner:
+            guard box.direction > 0,
+                  let first = rows.first,
+                  let item = first.items.first
+            else { return }
+            scrollToRowID = first.id
+            scrollToRowToken += 1
+            focus = .poster(rowID: first.id,
+                            itemID: item.typeScopedID)
+            box.handled = true
+        case .poster(let rowID, let itemID):
+            guard let rowIndex = rows.firstIndex(
+                    where: { $0.id == rowID })
+            else { return }
+            let targetIndex = rowIndex + box.direction
+            if targetIndex < 0 {
+                // Above first row: back to banner.
+                focus = .banner
+                box.handled = true
+                return
+            }
+            guard targetIndex < rows.count else {
+                // Last row: handled (no wrap); geometric
+                // fallback may still reach platform/
+                // tonight below.
+                return
+            }
+            let column = rows[rowIndex].items
+                .firstIndex {
+                    $0.typeScopedID == itemID
+                } ?? 0
+            let target = rows[targetIndex]
+            guard !target.items.isEmpty else { return }
+            let item = target.items[
+                min(column, target.items.count - 1)]
+            scrollToRowID = target.id
+            scrollToRowToken += 1
+            focus = .poster(rowID: target.id,
+                            itemID: item.typeScopedID)
+            box.handled = true
+        default:
+            return
+        }
     }
     private func homeResignFocus() {
         chromeOwnsFocus = true

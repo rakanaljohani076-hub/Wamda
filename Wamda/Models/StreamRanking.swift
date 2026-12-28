@@ -244,52 +244,21 @@ struct StreamInfo: Hashable {
     /// `episodeRuntimeMinutes` is the episode context:
     /// nil means "not an episode" (a movie, or a caller
     /// that does not know) and NEVER counts as a pack.
-    /// A non-nil value means an episode was requested;
-    /// 0 means its runtime is unknown, so only the title
-    /// marker (a) can decide. Two signals:
-    ///   (a) an explicit pack marker with no episode
-    ///       marker (`hasSeasonPackMarker`, parsed);
-    ///   (b) a size impossible for one episode: an
-    ///       explicitly NON-remux source (WEB-DL / WEBRip
-    ///       / HDTV / BluRay encode …) whose implied
-    ///       bitrate for the episode runtime is far above
-    ///       anything that source delivers (e.g. WEB-DL
-    ///       80.5 GB for a 53-minute episode ≈ 202 Mbps).
-    /// A genuine remux episode is NEVER marked by size —
-    /// an 80 GB remux episode is real — and neither is a
-    /// source whose type is unstated, since it could be
-    /// an unlabelled remux; only a marker can catch
-    /// those. Thresholds sit ~2.5x above each source's
-    /// plausible episode bitrate, so a double-length
-    /// finale measured against the typical-episode
-    /// runtime still stays a real episode.
+    /// A non-nil value means an episode was requested
+    /// (0 = its runtime is unknown; the value itself no
+    /// longer decides anything).
+    ///
+    /// Build 50, item 6: the ONLY signal is an explicit
+    /// pack statement in the link/name
+    /// (`hasSeasonPackMarker`, parsed). Size NEVER
+    /// counts, at any size and for any source type: the
+    /// old implied-bitrate ceiling marked a genuine
+    /// 108 GB REMUX episode 🎁 and demoted it, which is
+    /// exactly the file Rakan wants first. An explicitly
+    /// stated pack still demotes below episode files
+    /// through the existing pack band / realFirst order.
     func isSeasonPack(episodeRuntimeMinutes: Int?) -> Bool {
-        guard let episodeRuntimeMinutes else { return false }
-        if hasSeasonPackMarker { return true }
-        // Size signal needs a sane runtime and size.
-        guard episodeRuntimeMinutes >= 15,
-              let sizeGB, sizeGB >= 4 else { return false }
-        // Explicit non-remux source only (see above).
-        let encodeSources = ["WEB-DL", "WEBRip", "HDTV",
-                             "BluRay", "BRRip", "BDRip",
-                             "DVDRip", "HDRip"]
-        guard !isRemux,
-              encodeSources.contains(sourceLabel)
-        else { return false }
-        let isBluRayEncode = ["BluRay", "BRRip", "BDRip"]
-            .contains(sourceLabel)
-        // Implied Mbps if this size were one episode.
-        let impliedMbps = sizeGB * 8_000
-            / Double(episodeRuntimeMinutes * 60)
-        let ceilingMbps: Double
-        switch qualityRank {
-        case 4: ceilingMbps = isBluRayEncode ? 110 : 80
-        case 3: ceilingMbps = isBluRayEncode ? 70 : 45
-        case 2: ceilingMbps = isBluRayEncode ? 45 : 30
-        case 1: ceilingMbps = 25
-        default: ceilingMbps = 60
-        }
-        return impliedMbps > ceilingMbps
+        episodeRuntimeMinutes != nil && hasSeasonPackMarker
     }
 
     var isCachedHint: Bool = false
@@ -754,17 +723,21 @@ enum StreamParser {
             info.languageHints.append("multi")
         }
 
-        // Season-pack marker (build 45): an explicit pack
+        // Season-pack marker (build 45; build 50 item 6:
+        // this explicit statement is now the ONLY pack
+        // signal — size never counts): an explicit pack
         // statement ("complete season" / "season pack" /
         // "full season" / "entire season" / "S01 complete"
         // / "S01 pack" / «الموسم كامل») with NO episode
-        // marker anywhere (SxxExx, E01, "episode N", 1x05,
+        // marker beside it (SxxExx, E01, "episode N", 1x05,
         // «الحلقة»): a stream that names its episode is a
-        // real episode however it is packaged, and only
-        // the impossible-size signal in
-        // StreamInfo.isSeasonPack may still demote it.
-        // Token checks, not substrings, so "Packard" or a
-        // title word never counts.
+        // real episode however it is packaged. Checked in
+        // the name/title/description AND in the link's
+        // filename (the last URL path component only, so
+        // an opaque debrid hash or a host/path word can
+        // never state a pack). Token checks, not
+        // substrings, so "Packard" or a title word never
+        // counts.
         func isDigits(_ value: Substring) -> Bool {
             !value.isEmpty && value.allSatisfy(\.isNumber)
         }
@@ -810,65 +783,94 @@ enum StreamParser {
             }
             return false
         }
-        var episodeStated = tokens.contains {
-            hasEpisodeMarker($0) || $0 == "الحلقة"
-        }
-        if !episodeStated {
-            // "episode 5" / "ep 5" phrase form.
-            for (index, token) in tokens.enumerated()
-            where token == "episode" || token == "ep" {
-                let next = index + 1 < tokens.count
-                    ? tokens[index + 1] : ""
-                if isDigits(Substring(next)) {
-                    episodeStated = true
-                    break
-                }
+        func explicitPackMarker(
+            in tokens: [String]) -> Bool {
+            var episodeStated = tokens.contains {
+                hasEpisodeMarker($0) || $0 == "الحلقة"
             }
-        }
-        var packStated = has([
-            "complete season", "season pack", "full season",
-            "entire season", "season complete",
-            "complete series", "full series",
-            "entire series", "seasonpack",
-            "الموسم كامل", "الموسم الكامل", "كامل الموسم",
-            "حزمة الموسم", "المسلسل كامل",
-        ])
-        if !packStated {
-            // "S01 complete" / "S01 pack" / "complete S01" /
-            // "season 1 complete" / "S01PACK" forms.
-            let packWords = ["complete", "pack", "full"]
-            for (index, token) in tokens.enumerated() {
-                if token.hasPrefix("s"),
-                   token.hasSuffix("pack"),
-                   isDigits(token.dropFirst()
-                       .dropLast(4)) {
-                    packStated = true
-                    break
-                }
-                let next = index + 1 < tokens.count
-                    ? tokens[index + 1] : ""
-                if isSeasonToken(token),
-                   packWords.contains(next) {
-                    packStated = true
-                    break
-                }
-                if packWords.contains(token),
-                   isSeasonToken(next) {
-                    packStated = true
-                    break
-                }
-                if token == "season",
-                   isDigits(Substring(next)) {
-                    let after = index + 2 < tokens.count
-                        ? tokens[index + 2] : ""
-                    if packWords.contains(after) {
-                        packStated = true
+            if !episodeStated {
+                // "episode 5" / "ep 5" phrase form.
+                for (index, token) in tokens.enumerated()
+                where token == "episode" || token == "ep" {
+                    let next = index + 1 < tokens.count
+                        ? tokens[index + 1] : ""
+                    if isDigits(Substring(next)) {
+                        episodeStated = true
                         break
                     }
                 }
             }
+            var packStated = [
+                "complete season", "season pack", "full season",
+                "entire season", "season complete",
+                "complete series", "full series",
+                "entire series", "seasonpack",
+                "الموسم كامل", "الموسم الكامل", "كامل الموسم",
+                "حزمة الموسم", "المسلسل كامل",
+            ].contains { phrase in
+                phrase.contains(" ")
+                    ? containsPhrase(
+                        tokens,
+                        phrase.split(separator: " ")
+                            .map(String.init))
+                    : tokens.contains(phrase)
+            }
+            if !packStated {
+                // "S01 complete" / "S01 pack" / "complete S01" /
+                // "season 1 complete" / "S01PACK" forms.
+                let packWords = ["complete", "pack", "full"]
+                for (index, token) in tokens.enumerated() {
+                    if token.hasPrefix("s"),
+                       token.hasSuffix("pack"),
+                       isDigits(token.dropFirst()
+                           .dropLast(4)) {
+                        packStated = true
+                        break
+                    }
+                    let next = index + 1 < tokens.count
+                        ? tokens[index + 1] : ""
+                    if isSeasonToken(token),
+                       packWords.contains(next) {
+                        packStated = true
+                        break
+                    }
+                    if packWords.contains(token),
+                       isSeasonToken(next) {
+                        packStated = true
+                        break
+                    }
+                    if token == "season",
+                       isDigits(Substring(next)) {
+                        let after = index + 2 < tokens.count
+                            ? tokens[index + 2] : ""
+                        if packWords.contains(after) {
+                            packStated = true
+                            break
+                        }
+                    }
+                }
+            }
+            return packStated && !episodeStated
         }
-        info.hasSeasonPackMarker = packStated && !episodeStated
+        // Link filename: last path component, query and
+        // fragment stripped, percent-decoding applied so
+        // "S01%20Complete%20Season.mkv" reads as stated.
+        // The whole URL is NOT parsed: hashes/hosts must
+        // not leak tokens into any other signal either.
+        var linkTokens: [String] = []
+        if let url = stream.url, !url.isEmpty {
+            let path = url.split(separator: "?",
+                                 maxSplits: 1).first
+                .map(String.init) ?? url
+            let filename = path.split(separator: "/")
+                .last.map(String.init) ?? ""
+            linkTokens = tokenize(
+                filename.removingPercentEncoding
+                    ?? filename)
+        }
+        info.hasSeasonPackMarker =
+            explicitPackMarker(in: tokens)
+            || explicitPackMarker(in: linkTokens)
         return info
     }
 
@@ -1411,19 +1413,25 @@ enum StreamRanker {
     /// subs, then add-on sources, then embedded-subtitle
     /// sources, dubbed last absolutely regardless of
     /// quality; see StreamInfo.sourceCategory), then
-    /// quality inside the category, then the language
-    /// tier inside that quality, then every preference
-    /// below (remux/HDR/audio/size/…) as the tiebreaker.
+    /// quality inside the category, then SIZE inside
+    /// that quality (build 50: same-quality files, e.g.
+    /// the 4K group, largest first), then the language
+    /// tier, then every preference below (remux/HDR/
+    /// audio/…) as the tiebreaker. Unknown size sits
+    /// below every stated size in its quality group.
     /// Band widths: language step 2000 > the clamped
-    /// preference spread (±900), quality step 20000 > the
-    /// whole language range (0…5) plus that spread,
-    /// category step 100000 > the whole quality range
-    /// (0…4) plus language plus that spread. Auto-select
+    /// preference spread (±900); size step 200000/GB
+    /// (capped 1000 GB) > the whole language range
+    /// (0…5) plus that spread for any size gap over
+    /// ~0.06 GB; quality step 400M > the whole size
+    /// range plus language plus spread; category step
+    /// 2B > the whole quality range (0…4) plus size,
+    /// language and spread. Auto-select
     /// (best/bestIgnoringFilters) reads this same score,
     /// so it follows the same order; nothing is hidden.
     /// Build 45: a season pack (see
     /// StreamInfo.isSeasonPack) sits in its own band
-    /// BELOW dubbed-last (-1000000, under every category
+    /// BELOW dubbed-last (-20B, under every category
     /// band), so auto-select never picks a pack while a
     /// real episode exists; packs keep their relative
     /// order among themselves. `episodeRuntimeMinutes`
@@ -1540,6 +1548,7 @@ enum StreamRanker {
         }
         // Lexicographic bands (see the doc comment above):
         // category first (dubbed last absolutely), then
+        // quality, then size largest-first inside the
         // quality, then language tier, then preferences.
         // The clamp only binds on an absurd over-cap size
         // penalty; ordinary preference scores sit far
@@ -1548,12 +1557,17 @@ enum StreamRanker {
         // Season-pack band below dubbed-last (see above).
         let packBand = info.isSeasonPack(
             episodeRuntimeMinutes: episodeRuntimeMinutes)
-            ? -1_000_000.0 : 0.0
+            ? -20_000_000_000.0 : 0.0
+        // Unknown size = -1 GB: below every stated size
+        // in the same quality group, never above one.
+        let sizeBand = min(info.sizeGB ?? -1, 1_000)
+            * 200_000
         return packBand
             - Double(info.sourceCategory(
                     originalLanguage: originalLanguage))
-                * 100_000
-            + Double(info.qualityRank) * 20_000
+                * 2_000_000_000
+            + Double(info.qualityRank) * 400_000_000
+            + sizeBand
             + Double(info.languageTier(
                 originalLanguage: originalLanguage)) * 2_000
             + preference
@@ -1608,8 +1622,11 @@ enum StreamRanker {
     /// embedded-subtitle sources > dubbed last absolutely
     /// regardless of quality — see
     /// StreamInfo.sourceCategory(originalLanguage:)),
-    /// then quality inside the category, then the
-    /// language tier. No release/binge continuity or
+    /// then quality inside the category, then size
+    /// largest-first inside that quality (build 50:
+    /// the 4K files together, biggest to smallest;
+    /// unknown size last in its quality group), then
+    /// the language tier. No release/binge continuity or
     /// server memory outranks that order. Nothing is
     /// hidden; every source stays, ties keep add-on
     /// order (Swift's sort is stable). This is the
@@ -1640,6 +1657,9 @@ enum StreamRanker {
         }
         switch order {
         case .smart:
+            // Score bands already encode category >
+            // quality > size > language > preferences;
+            // realFirst keeps packs below episode files.
             return ranked.sorted {
                 (realFirst($0), $0.score)
                     > (realFirst($1), $1.score)
@@ -1650,12 +1670,14 @@ enum StreamRanker {
                  -$0.info.sourceCategory(
                     originalLanguage: originalLanguage),
                  $0.info.qualityRank,
+                 $0.info.sizeGB ?? -1,
                  $0.info.languageTier(
                     originalLanguage: originalLanguage))
                     > (realFirst($1),
                        -$1.info.sourceCategory(
                         originalLanguage: originalLanguage),
                        $1.info.qualityRank,
+                       $1.info.sizeGB ?? -1,
                        $1.info.languageTier(
                         originalLanguage: originalLanguage))
             }
