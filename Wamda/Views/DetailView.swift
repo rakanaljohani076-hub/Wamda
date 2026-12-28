@@ -27,6 +27,7 @@ struct DetailView: View {
     @State private var selectedVideoID: String?
     @State private var isLoadingStreams = false
     @State private var playback: PlaybackRequest?
+    @State private var currentRankedID: String? = nil
     @State private var externalPlayerMessage: String?
     /// Debrid resolve progress/error (Arabic), shown by the
     /// actions and the stream list.
@@ -149,6 +150,7 @@ struct DetailView: View {
     /// TMDB/TVmaze via DiscoveryService; empty = main
     /// poster/backdrop everywhere (fallback).
     @State private var seasonPosters: [Int: String] = [:]
+    @State private var tmdbEpisodeOverviews: [String: String] = [:]
     /// Dynamic work colour (build 42): vibrant colour
     /// extracted from the CURRENT poster (season poster
     /// when one is showing), detail page only. The URL it
@@ -700,10 +702,15 @@ struct DetailView: View {
             .compactMap { $0 }
             .filter { !$0.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty }
-        if store.settings.language == .arabic,
-           let arabic = candidates.first(
-               where: Self.containsArabic) {
-            return arabic
+        if store.settings.language == .arabic {
+            if let arabic = candidates.first(
+                where: Self.containsArabic) {
+                return arabic
+            }
+            let key = "s\(video.season ?? 1)e\(video.episodeNumber ?? 0)"
+            if let arabic = tmdbEpisodeOverviews[key] {
+                return arabic
+            }
         }
         return candidates.first
     }
@@ -1141,6 +1148,47 @@ struct DetailView: View {
     /// matching «إعداداتي» once its streams finish loading
     /// (pendingAutoPlayNext in loadStreams; no match = focus
     /// lands in the source list instead of a dead end).
+    private var playerEpisodeRows: [PlayerEpisodeRow] {
+        videos.map { video in
+            let season = video.season ?? 1
+            let number = video.episodeNumber ?? 0
+            return PlayerEpisodeRow(
+                id: video.id, season: season,
+                title: "S\(season)E\(number) · "
+                    + video.displayTitle,
+                detail: episodeOverview(video) ?? "",
+                isCurrent: video.id == activeVideoID)
+        }
+    }
+
+    private var playerSourceRows: [PlayerSourceRow] {
+        displayedStreams.map { ranked in
+            PlayerSourceRow(
+                id: ranked.id,
+                title: streamServerLine(ranked)
+                    + " · " + ranked.addonName,
+                detail: streamDetailLines(ranked.info)
+                    .joined(separator: " · "),
+                isCurrent: ranked.id == currentRankedID,
+                playable: ranked.stream.isPlayable
+                    || ranked.stream.isDebridResolvable)
+        }
+    }
+
+    private func switchSourceFromPlayer(
+        _ rankedID: String, seconds: Double) {
+        guard let ranked = displayedStreams.first(
+            where: { $0.id == rankedID }) else { return }
+        playback = nil
+        playInFlight = false
+        openSourcesPanel(returnEpisodeID: activeVideoID)
+        playStream(ranked.stream,
+                   addonName: ranked.addonName,
+                   addonID: ranked.addonID,
+                   rankedID: ranked.id,
+                   resumeOverride: seconds)
+    }
+
     private func moveToEpisode(_ video: MetaVideo?) {
         guard let video else { return }
         episodeTransitionCover = true
@@ -1380,7 +1428,18 @@ struct DetailView: View {
                        onNextEpisode: nextVideo == nil
                            ? nil : { moveToEpisode(nextVideo) },
                        onPreviousEpisode: previousVideo == nil
-                           ? nil : { moveToEpisode(previousVideo) })
+                           ? nil : { moveToEpisode(previousVideo) },
+                       episodeRows: playerEpisodeRows,
+                       sourceRows: playerSourceRows,
+                       onSelectEpisode: { id in
+                           moveToEpisode(videos.first {
+                               $0.id == id
+                           })
+                       },
+                       onSelectSource: { id, seconds in
+                           switchSourceFromPlayer(
+                               id, seconds: seconds)
+                       })
                 .environmentObject(store)
                 .environment(\.detailWorkTint, nil)
                 .environment(\.detailWorkOnTint, nil)
@@ -1396,7 +1455,7 @@ struct DetailView: View {
                 streams: displayedStreams,
                 arabicSubtitles: arabicSubtitles) { ranked in
                 showComparison = false
-                playStream(ranked.stream, addonName: ranked.addonName, addonID: ranked.addonID)
+                playStream(ranked.stream, addonName: ranked.addonName, addonID: ranked.addonID, rankedID: ranked.id)
             }
             .environmentObject(store)
             .environment(\.detailWorkTint, nil)
@@ -1552,6 +1611,19 @@ struct DetailView: View {
             }
         }
         .task(id: detailRetryToken) { await loadDetail() }
+        .task(id: "arabicEpisodes|\(preview.id)|\(videos.count)|\(store.settings.language.rawValue)") {
+            guard isEpisodicTitle,
+                  store.settings.language == .arabic
+            else { return }
+            let fetched = await DiscoveryService
+                .arabicEpisodeOverviews(
+                    metaID: preview.id, type: preview.type,
+                    imdbID: detail?.resolvedIMDbID
+                        ?? preview.resolvedIMDbID,
+                    seasons: seasons)
+            guard !Task.isCancelled else { return }
+            tmdbEpisodeOverviews = fetched
+        }
         // Season posters for the poster switch ONLY
         // (build 42: the banner stays the official
         // backdrop, it no longer follows the season);
@@ -2734,7 +2806,7 @@ struct DetailView: View {
                         openSourcesPanel(returnAction: .play)
                     } else if let best = bestStream {
                         playStream(best.stream,
-                                   addonName: best.addonName, addonID: best.addonID)
+                                   addonName: best.addonName, addonID: best.addonID, rankedID: best.id)
                     } else {
                         openSourcesPanel(returnAction: .play)
                     }
@@ -3513,7 +3585,7 @@ struct DetailView: View {
     /// specials unreachable). The DEFAULT season/episode
     /// still prefers regular seasons (see activeSeason).
     private var seasons: [Int] {
-        Array(Set(videos.map { $0.season ?? 1 })).filter { $0 >= 1 }.sorted()
+        Array(Set(videos.map { $0.season ?? 1 })).filter { $0 >= 0 }.sorted()
     }
 
     private var activeSeason: Int {
@@ -4279,7 +4351,6 @@ struct DetailView: View {
                         .foregroundColor(store.palette.secondaryText)
                         .frame(maxWidth: 1500, alignment: .leading)
                 }
-                qualityFilterBar
                 addonFilterBar
                 if displayed.isEmpty {
                     Text(store.tr(
@@ -4522,7 +4593,7 @@ struct DetailView: View {
             if let matched {
                 mySettingsNote = nil
                 playStream(matched.stream,
-                           addonName: matched.addonName, addonID: matched.addonID)
+                           addonName: matched.addonName, addonID: matched.addonID, rankedID: matched.id)
             } else {
                 mySettingsNote = store.tr(
                     "ما في رابط يطابق إعداداتك والفلاتر المختارة في اللوحة (\(mySettingsFilterSummary)). غيّر الفلاتر أعلى اللوحة أو عدّلها من الإعدادات، أو اختر رابطًا يدويًا من القائمة.",
@@ -4613,17 +4684,13 @@ struct DetailView: View {
     /// «الكل») restores every quality. Combines with
     /// the add-on filter: counts here respect the
     /// selected add-ons, and vice versa.
-    private var qualityFilterBar: some View {
+    private var qualityFilterRow: some View {
         let base = rankedStreams.filter {
             passesChipFilters($0, ignoringQuality: true)
         }
         let counts = Dictionary(
             grouping: base,
             by: { $0.info.qualityRank }).mapValues { $0.count }
-        // Present qualities only, highest first; the
-        // selected quality stays visible even when the
-        // add-on filter leaves it at zero, so the active
-        // filter never hides its own chip.
         var ranks = [4, 3, 2, 1, 0].filter {
             (counts[$0] ?? 0) > 0
         }
@@ -4640,39 +4707,24 @@ struct DetailView: View {
             default: return store.tr("غير معروف", "Unknown")
             }
         }
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(store.tr("فلتر الجودة", "Quality Filter"))
-                .font(.readex(size: 25, weight: .bold))
-                .foregroundColor(store.palette.secondaryText)
-                .lineLimit(1)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    filterChip(
-                        store.tr("الكل", "All")
-                            + " (\(base.count))",
-                        selected: qualityFilter == nil) {
-                        qualityFilter = nil
-                        saveGlobalFilters()
-                    }
-                    ForEach(ranks, id: \.self) { rank in
-                        filterChip(
-                            label(rank)
-                                + " (\(counts[rank] ?? 0))",
-                            selected: qualityFilter == rank) {
-                            qualityFilter =
-                                qualityFilter == rank ? nil : rank
-                            saveGlobalFilters()
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-                .padding(.horizontal, 4)
+        return filterRow(
+            title: store.tr("فلتر الجودة", "Quality Filter")) {
+            filterChip(
+                store.tr("الكل", "All") + " (\(base.count))",
+                selected: qualityFilter == nil) {
+                qualityFilter = nil
+                saveGlobalFilters()
             }
-            .focusSection()
+            ForEach(ranks, id: \.self) { rank in
+                filterChip(
+                    label(rank) + " (\(counts[rank] ?? 0))",
+                    selected: qualityFilter == rank) {
+                    qualityFilter =
+                        qualityFilter == rank ? nil : rank
+                    saveGlobalFilters()
+                }
+            }
         }
-        .padding(24)
-        .frostedGlass(cornerRadius: 20)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Add-on filter bar (build 46), under «قياس سرعة
@@ -4766,6 +4818,7 @@ struct DetailView: View {
                     setSortOrder(.addonOrder)
                 }
             }
+            qualityFilterRow
             filterRow(title: "HDR") {
                 filterChip(store.tr("الكل", "All"),
                            selected: hdrFilter == nil) {
@@ -4916,7 +4969,9 @@ struct DetailView: View {
 
     private func playStream(_ stream: AddonStream,
                             addonName: String? = nil,
-                            addonID: String? = nil) {
+                            addonID: String? = nil,
+                            rankedID: String? = nil,
+                            resumeOverride: Double? = nil) {
         // One attempt at a time: double presses used to spawn
         // two resolves/presentations and double-write memory.
         // The guard releases on failure (so the uncached-
@@ -4948,14 +5003,12 @@ struct DetailView: View {
         let videoID = activeVideoID
         let episode = activeVideo
         let subtitleList = subtitles
-        let preferredSubtitle = effectiveSubtitle
+        let preferredSubtitle = chosenSubtitle
         // Only an actually-chosen/remembered language is
         // written back; folding in the Settings default here
         // froze it into server memory, so later Settings
         // changes were ignored for this title forever.
-        let subtitleLanguage = chosenSubtitle?.lang
-            ?? store.serverMemory(metaID: preview.id)?
-                .subtitleLanguage
+let subtitleLanguage = chosenSubtitle?.lang
         let title = meta.name
         let subtitleLine: String = {
             var parts: [String] = []
@@ -5080,9 +5133,9 @@ struct DetailView: View {
                 // position still wins, and the pull itself
                 // can no longer overwrite a newer local
                 // write (AppStore.applyTraktPull).
-                let resume = episode.map {
+                let resume = resumeOverride ?? (episode.map {
                     episodeResumeSeconds($0)
-                } ?? movieResumeSeconds()
+                } ?? movieResumeSeconds())
                 closeSourcesPanelForPlayback()
                 playback = PlaybackRequest(
                     stream: ready,
@@ -5109,6 +5162,7 @@ struct DetailView: View {
                     // auto-selection in the player.
                     originalLanguageCode:
                         originalLanguageCode)
+                currentRankedID = rankedID
                 rememberAfterSuccess()
             }
         }
@@ -5133,7 +5187,7 @@ struct DetailView: View {
         let info = ranked.info
         let lines = streamDetailLines(info)
         return Button {
-            playStream(stream, addonName: ranked.addonName, addonID: ranked.addonID)
+            playStream(stream, addonName: ranked.addonName, addonID: ranked.addonID, rankedID: ranked.id)
         } label: {
             VStack(alignment: .leading, spacing: 14) {
                 streamCardBadges(info)
@@ -5892,7 +5946,7 @@ struct DetailView: View {
                         pendingAutoPlayNext = false
                         playStream(best.stream,
                                    addonName: best.addonName,
-                                   addonID: best.addonID)
+                                   addonID: best.addonID, rankedID: best.id)
                     }
                 }
             })
@@ -5913,6 +5967,7 @@ struct DetailView: View {
         CrashBreadcrumb.mark(
             "streams:done id=\(requestedID) groups=\(result.groups.count) total=\(result.groups.reduce(0) { $0 + $1.streams.count }) failures=\(result.failures)/\(result.candidates)")
         isLoadingStreams = false
+        refreshDisplayedCache()
         // Consume the pending intents exactly once: a flag left
         // set after this load would steal focus on the next
         // episode's load, long after the press that asked.
@@ -5922,7 +5977,7 @@ struct DetailView: View {
         pendingStreamFocus = false
         if shouldAutoPlay {
             if let best = bestStream {
-                playStream(best.stream, addonName: best.addonName, addonID: best.addonID)
+                playStream(best.stream, addonName: best.addonName, addonID: best.addonID, rankedID: best.id)
             } else if playback == nil {
                 // Nothing auto-qualifies (تخطي النهاية / next
                 // episode): open the sources panel for manual

@@ -440,7 +440,7 @@ private struct RemoteTouchBlocker: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy
                 other: UIGestureRecognizer
-        ) -> Bool { true }
+        ) -> Bool { false }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }

@@ -4304,6 +4304,7 @@ final class AppStore: ObservableObject {
                     || key.hasPrefix(base + "|") {
                     profile.serverMemory[key]?.subtitleURL = nil
                     profile.serverMemory[key]?.subtitleLabel = nil
+                    profile.serverMemory[key]?.subtitleLanguage = nil
                 }
             }
             if profile.serverMemory[metaID] == nil,

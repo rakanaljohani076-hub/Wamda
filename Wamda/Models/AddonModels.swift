@@ -842,7 +842,15 @@ struct AddonSubtitle: Codable, Identifiable, Hashable {
 
     /// Unique track name handed to the remux engine so the chosen
     /// file can be matched back to its track after load.
-    var trackName: String { pickerLabel + " | " + fileName }
+    var trackName: String {
+        var hash: UInt64 = 1469598103934665603
+        for byte in url.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return pickerLabel + " | " + fileName
+            + " #" + String(hash, radix: 16)
+    }
 }
 
 // MARK: - Response envelopes

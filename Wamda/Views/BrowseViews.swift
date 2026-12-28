@@ -37,7 +37,7 @@ private func holdGridStep(
     columns: Int,
     focusedID: String?,
     assign: (String) -> Void) -> Bool {
-    guard let focusedID,
+    guard !box.handled, let focusedID,
           let index = items.firstIndex(where: {
               $0.typeScopedID == focusedID
           }) else { return false }

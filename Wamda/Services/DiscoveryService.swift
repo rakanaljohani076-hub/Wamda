@@ -1289,6 +1289,78 @@ enum DiscoveryService {
         return posters
     }
 
+
+    /// Arabic episode overviews from TMDB, keyed
+    /// "sNeN". Only Arabic text is kept/cached.
+    static func arabicEpisodeOverviews(
+        metaID: String, type: String, imdbID: String?,
+        seasons: [Int]
+    ) async -> [String: String] {
+        guard AddonResource.canonicalType(type) == "series",
+              let token = tmdbToken() else { return [:] }
+        let wanted = Array(Set(seasons.filter {
+            (0...100).contains($0)
+        })).sorted()
+        guard !wanted.isEmpty else { return [:] }
+        let fingerprint = SHA256.hash(
+            data: Data(token.utf8)).prefix(4)
+            .map { String(format: "%02x", $0) }.joined()
+        let key = "series|\(metaID)|\(imdbID ?? "")|\(fingerprint)"
+        let defaultsKey = "wamda.arabicEpisodeOverviews.v1"
+        var entries: [String: SeasonPosterEntry] = [:]
+        if let data = UserDefaults.standard.data(
+            forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode(
+            [String: SeasonPosterEntry].self, from: data) {
+            entries = decoded
+        }
+        if let entry = entries[key] {
+            let age = Date().timeIntervalSince1970
+                - entry.fetchedAt
+            let ttl: Double = entry.posters.isEmpty
+                ? 86_400 : 30 * 86_400
+            if age < ttl { return entry.posters }
+        }
+        let lookupID = metaID.hasPrefix("tmdb:")
+            || normalizedIMDbID(metaID) != nil
+            ? metaID : (imdbID ?? metaID)
+        guard let tmdbID = await resolveTMDBID(
+            metaID: lookupID, type: "series", token: token)
+        else { return entries[key]?.posters ?? [:] }
+        var result: [String: String] = [:]
+        for season in wanted.prefix(12) {
+            guard let json = await tmdbGET(
+                path: "/tv/\(tmdbID)/season/\(season)",
+                token: token, language: "ar-SA"),
+                  let episodes = json["episodes"]
+                    as? [[String: Any]] else { continue }
+            for episode in episodes {
+                guard let number = (episode["episode_number"]
+                        as? NSNumber)?.intValue,
+                      (0...1000).contains(number),
+                      let overview = episode["overview"]
+                        as? String else { continue }
+                let text = overview.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !text.isEmpty,
+                      text.unicodeScalars.contains(where: {
+                          (0x0600...0x06FF).contains(
+                              $0.value)
+                      }) else { continue }
+                result["s\(season)e\(number)"] =
+                    String(text.prefix(2_000))
+            }
+        }
+        if entries.count > 200 { entries.removeAll() }
+        entries[key] = SeasonPosterEntry(
+            posters: result,
+            fetchedAt: Date().timeIntervalSince1970)
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+        return result
+    }
+
     /// TVmaze fallback (no key): IMDb lookup, then the
     /// show's seasons with their poster images. Only
     /// https artwork on TVmaze's own CDN is accepted —

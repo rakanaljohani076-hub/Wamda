@@ -755,7 +755,10 @@ private final class RemotePressGestureRecognizer:
             beganAt[press.type] = Date()
             onPress?(press.type)
         }
-        state = .failed
+        // Stay .possible so pressesEnded is delivered;
+        // failing here killed tap-seek and left the
+        // hold timer running after release.
+        if beganAt.isEmpty { state = .failed }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>,
@@ -769,6 +772,7 @@ private final class RemotePressGestureRecognizer:
     }
 
     private func endPresses(_ presses: Set<UIPress>) {
+        defer { if beganAt.isEmpty { state = .failed } }
         for press in presses {
             if let start = beganAt.removeValue(
                 forKey: press.type) {
@@ -1085,7 +1089,7 @@ struct PlayerFocusButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed
                              ? 0.98
                              : (isFocused
-                                ? min(max(scale, 1.18), 1.45)
+                                ? min(scale, 1.45)
                                 : 1))
                 .animation(.easeOut(duration: 0.12),
                            value: isFocused)
@@ -1462,7 +1466,7 @@ private final class CappedDownloadDelegate: NSObject,
         if self.data.count > maxBytes {
             // Over cap mid-download: stop the transfer now.
             dataTask.cancel()
-            finish(nil)
+            finish(Data(data.prefix(maxBytes)))
         }
     }
 
@@ -1501,6 +1505,7 @@ struct SubtitlePickerEntry: Identifiable, Equatable {
     var isUnknownLanguage: Bool = false
     var isActive: Bool = false
     var score: Double = 0
+    var section: String = ""
 }
 
 struct SubtitlePickerLabels: Equatable {
@@ -2244,7 +2249,8 @@ enum BestSubtitlePipeline {
                     detail: subtitle.fileName,
                     subtitleURL: subtitle.url,
                     isArabic: arabic, isActive: active,
-                    score: item.score)
+                    score: item.score,
+                    section: subtitle.source ?? "")
                 if let existing = addonKeys[dedupeKey] {
                     // Near-identical duplicate: keep the
                     // best-scored, unless the duplicate
@@ -2258,6 +2264,12 @@ enum BestSubtitlePipeline {
                 addon.append(entry)
             }
 
+            addon.sort {
+                if $0.section != $1.section {
+                    return $0.section < $1.section
+                }
+                return $0.score > $1.score
+            }
             // Build 50, item 9 (approved simple order):
             // embedded first, add-on second, then
             // automatic / off. Arabic-only display filter
@@ -2688,8 +2700,10 @@ struct SubtitlePickerView: View, Equatable {
                                 Text(entry.kind == .embedded
                                      ? snapshot.labels
                                          .embeddedSection
-                                     : snapshot.labels
-                                         .addonSection)
+                                     : (entry.section.isEmpty
+                                         ? snapshot.labels
+                                             .addonSection
+                                         : entry.section))
                                     .font(.readex(
                                         size: 23,
                                         weight: .bold))
@@ -2702,10 +2716,10 @@ struct SubtitlePickerView: View, Equatable {
                             row(entry)
                         }
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 22)
                     .padding(.vertical, 4)
                 }
-                .frame(height: 560)
+                .frame(height: 430)
                 .task {
                     // Land on the selected row, scrolled
                     // to it — never the first row. One
@@ -2773,7 +2787,7 @@ struct SubtitlePickerView: View, Equatable {
         }
         .font(.readex(size: 26))
         .padding(28)
-        .frame(width: 1120)
+        .frame(width: 880)
         .playerSolid(cornerRadius: 22)
         .background(
             Color.black.opacity(0.55),
@@ -2800,16 +2814,9 @@ struct SubtitlePickerView: View, Equatable {
                 || entry.kind == .addon else {
             return false
         }
-        let visible = visibleEntries
-        func isPromotedActive(
-            _ candidate: SubtitlePickerEntry) -> Bool {
-            candidate.isActive
-                && visible.first?.id == candidate.id
-        }
-        if isPromotedActive(entry) { return false }
-        return visible.first {
+        return visibleEntries.first {
             $0.kind == entry.kind
-                && !isPromotedActive($0)
+                && $0.section == entry.section
         }?.id == entry.id
     }
 
@@ -2948,6 +2955,22 @@ final class PlayerBookkeeping {
     var startBadgeShown = false
 }
 
+struct PlayerEpisodeRow: Identifiable, Equatable {
+    var id: String
+    var season: Int
+    var title: String
+    var detail: String
+    var isCurrent: Bool
+}
+
+struct PlayerSourceRow: Identifiable, Equatable {
+    var id: String
+    var title: String
+    var detail: String
+    var isCurrent: Bool
+    var playable: Bool
+}
+
 struct PlayerView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -2958,6 +2981,10 @@ struct PlayerView: View {
     /// there is no such episode.
     var onNextEpisode: (() -> Void)? = nil
     var onPreviousEpisode: (() -> Void)? = nil
+    var episodeRows: [PlayerEpisodeRow] = []
+    var sourceRows: [PlayerSourceRow] = []
+    var onSelectEpisode: ((String) -> Void)? = nil
+    var onSelectSource: ((String, Double) -> Void)? = nil
 
     @State private var engineOverride: PlayerEngineKind?
     @State private var didFallback = false
@@ -2976,10 +3003,18 @@ struct PlayerView: View {
 
     init(request: PlaybackRequest,
          onNextEpisode: (() -> Void)? = nil,
-         onPreviousEpisode: (() -> Void)? = nil) {
+         onPreviousEpisode: (() -> Void)? = nil,
+         episodeRows: [PlayerEpisodeRow] = [],
+         sourceRows: [PlayerSourceRow] = [],
+         onSelectEpisode: ((String) -> Void)? = nil,
+         onSelectSource: ((String, Double) -> Void)? = nil) {
         self.request = request
         self.onNextEpisode = onNextEpisode
         self.onPreviousEpisode = onPreviousEpisode
+        self.episodeRows = episodeRows
+        self.sourceRows = sourceRows
+        self.onSelectEpisode = onSelectEpisode
+        self.onSelectSource = onSelectSource
         _initialResumeSeconds = State(
             initialValue: request.resumeSeconds)
         _cachedHDRHint = State(
@@ -3013,6 +3048,10 @@ struct PlayerView: View {
     /// Subtitle-file panel (item 3): opened by the ⇄ button in
     /// the below-bar row (remux) — file list + موازنة offset.
     @State private var showSubtitlePanel = false
+    enum PlayerListPanel { case episodes, sources }
+    @State private var listPanel: PlayerListPanel? = nil
+    @State private var listPanelSeason: Int? = nil
+    @FocusState private var listPanelFocus: String?
     @State private var subtitleFileFocusNonce = 0
     @FocusState private var subtitlePanelFocused: Bool
     @State private var showStats = false
@@ -3529,6 +3568,12 @@ struct PlayerView: View {
                     onSubtitlePickerTap: {
                         openSubtitlePicker(returnTo: .bar)
                     },
+                    onEpisodesTap: {
+                        openListPanel(.episodes)
+                    },
+                    onSourcesTap: {
+                        openListPanel(.sources)
+                    },
                     subtitleFileFocusNonce:
                         subtitleFileFocusNonce,
                     onNextEpisode: onNextEpisode.map {
@@ -3576,11 +3621,10 @@ struct PlayerView: View {
         subtitleSyncToast
         topChromeOverlay
             .opacity(controlsVisible ? 1 : 0)
-            // Never .disabled a container that may
-            // hold focus (item 6): focus is relocated
-            // to the anchor/skip pill on hide instead.
+            .disabled(!controlsVisible)
             .allowsHitTesting(controlsVisible)
-        if showSubtitlePanel, controlsVisible, !isExiting {
+        if showSubtitlePanel, controlsVisible, !isExiting,
+           subtitlePickerSnapshot == nil, listPanel == nil {
             subtitleFilePanel
         }
         if let subtitlePickerSnapshot, !isExiting {
@@ -3596,6 +3640,10 @@ struct PlayerView: View {
                 })
                 .equatable()
                 .id(subtitlePickerSnapshot.id)
+                .transition(.opacity)
+        }
+        if listPanel != nil, !isExiting {
+            playerListPanel
                 .transition(.opacity)
         }
         if showStats, controlsVisible,
@@ -3760,6 +3808,10 @@ struct PlayerView: View {
             // Build 44, items 5+8+9: Back with the
             // subtitle picker open closes only the picker
             // and returns focus to its subtitle button.
+            if listPanel != nil {
+                closeListPanel()
+                return
+            }
             if subtitlePickerSnapshot != nil
                 || subtitlePickerPending {
                 closeSubtitlePicker(refocus: true)
@@ -6158,8 +6210,8 @@ struct PlayerView: View {
                 "Embedded subtitles — no sync needed")
         case .unverified:
             return store.tr(
-                "فشلت المزامنة — عدّل الموازنة يدوياً",
-                "Sync failed — adjust balance manually")
+                "الترجمة شغالة — ما قدرنا نتحقق من التوقيت",
+                "Subtitles on — timing could not be verified")
         case .offsetUnsupported:
             return store.tr(
                 "المشغّل السريع ما يطبق إزاحة الترجمة — الإزاحة تشتغل في مشغّل الريمكس",
@@ -6178,6 +6230,169 @@ struct PlayerView: View {
         }
     }
 
+    private var playerListPanel: some View {
+        let isEpisodes = listPanel == .episodes
+        let seasons = Array(Set(episodeRows.map(\.season))).sorted()
+        let season = listPanelSeason
+            ?? episodeRows.first(where: \.isCurrent)?.season
+            ?? seasons.first ?? 1
+        let episodes = episodeRows.filter { $0.season == season }
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(isEpisodes
+                 ? store.tr("الحلقات", "Episodes")
+                 : store.tr("المصادر", "Sources"))
+                .font(.readex(size: 30, weight: .bold))
+                .foregroundColor(.white)
+            if isEpisodes, seasons.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(seasons, id: \.self) { value in
+                            Button {
+                                listPanelSeason = value
+                            } label: {
+                                Text(store.tr(
+                                    "الموسم \(value)",
+                                    "Season \(value)"))
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        value == season
+                                            ? Color(red: 0.93,
+                                                    green: 0.08,
+                                                    blue: 0.14)
+                                            : Color.white.opacity(0.16),
+                                        in: Capsule())
+                            }
+                            .buttonStyle(PlayerFocusButtonStyle(
+                                cornerRadius: 999, scale: 1.03))
+                            .focused($listPanelFocus,
+                                     equals: "season-\(value)")
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
+                }
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if isEpisodes {
+                            ForEach(episodes) { row in
+                                listRow(id: row.id,
+                                        title: row.title,
+                                        detail: row.detail,
+                                        current: row.isCurrent) {
+                                    if row.isCurrent {
+                                        closeListPanel()
+                                    } else if let onSelectEpisode {
+                                        exitPlayer {
+                                            onSelectEpisode(row.id)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            ForEach(sourceRows) { row in
+                                listRow(id: row.id,
+                                        title: row.title,
+                                        detail: row.detail,
+                                        current: row.isCurrent) {
+                                    if row.isCurrent {
+                                        closeListPanel()
+                                    } else if row.playable,
+                                              let onSelectSource {
+                                        let seconds = currentSeconds
+                                        exitPlayer {
+                                            onSelectSource(
+                                                row.id, seconds)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 6)
+                }
+                .frame(height: 500)
+                .task {
+                    let target = isEpisodes
+                        ? episodes.first(where: \.isCurrent)?.id
+                        : sourceRows.first(where: \.isCurrent)?.id
+                    if let target {
+                        proxy.scrollTo(target, anchor: .center)
+                        listPanelFocus = target
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 980)
+        .playerSolid(cornerRadius: 22)
+        .background(Color.black.opacity(0.72),
+                    in: RoundedRectangle(cornerRadius: 22,
+                                         style: .continuous))
+        .focusSection()
+        .onExitCommand { closeListPanel() }
+    }
+
+    private func listRow(id: String, title: String,
+                         detail: String, current: Bool,
+                         action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: current
+                      ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(current
+                        ? Color(red: 0.93, green: 0.08,
+                                blue: 0.14)
+                        : .white.opacity(0.6))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).lineLimit(2)
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.readex(size: 21))
+                            .foregroundColor(.white.opacity(0.68))
+                            .lineLimit(2)
+                    }
+                }
+                Spacer()
+                if current {
+                    Text(store.tr("الحالية", "Current"))
+                        .font(.readex(size: 21, weight: .bold))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(PlayerFocusButtonStyle(
+            cornerRadius: 12, scale: 1.02))
+        .foregroundColor(.white)
+        .focused($listPanelFocus, equals: id)
+        .id(id)
+    }
+
+    private func openListPanel(_ panel: PlayerListPanel) {
+        showSubtitlePanel = false
+        listPanelSeason = episodeRows
+            .first(where: \.isCurrent)?.season
+        listPanel = panel
+        menuOpen = true
+        book.controlsHideTask?.cancel()
+        book.controlsHideTask = nil
+    }
+
+    private func closeListPanel() {
+        let panel = listPanel
+        listPanel = nil
+        menuOpen = false
+        showControls()
+        playerFocus = panel == .episodes ? 14 : 7
+        focusSkipButtonSoon()
+    }
+
     /// Player subtitle menu rows: اختيار ملف الترجمة (external files
     /// + embedded tracks) and manual إعادة مزامنة الترجمة.
     /// Simple approved design (build 50, item 9): two
@@ -6193,7 +6408,7 @@ struct PlayerView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(store.tr(
-                            "مدمجة بالملف",
+                            "ترجمات مدمجة",
                             "Embedded in file"))
                         Text(store.tr(
                             "الأفضل والأسرع",
@@ -6355,7 +6570,7 @@ struct PlayerView: View {
                 "Automatic (preferred)"),
             off: store.tr("إيقاف الترجمة", "Subtitles Off"),
             embeddedSection: store.tr(
-                "مصادر مدمجة", "Built-in sources"),
+                "ترجمات مدمجة", "Embedded subtitles"),
             addonSection: store.tr(
                 "من الإضافات", "From add-ons"),
             showAll: store.tr("إظهار كل اللغات",
@@ -6491,6 +6706,7 @@ struct PlayerView: View {
     }
 
     private func chooseAutomaticSubtitle() {
+        activeCueTimings = []
         subtitleManuallyOff = false
         chosenSubtitleURL = nil
         subtitleSelectionName = nil
@@ -6528,6 +6744,7 @@ struct PlayerView: View {
     }
 
     private func chooseSubtitleFile(_ subtitle: AddonSubtitle) {
+        activeCueTimings = []
         subtitleManuallyOff = false
         // Layer (d): a manual file pick teaches the
         // pipeline what this release group needs next
@@ -6552,6 +6769,7 @@ struct PlayerView: View {
     }
 
     private func chooseEmbeddedSubtitle(_ label: String) {
+        activeCueTimings = []
         subtitleManuallyOff = false
         chosenSubtitleURL = nil
         noteLastTestedSubtitle(url: nil, label: label)
@@ -7932,7 +8150,7 @@ struct PlayerBarPill: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
-                .font(.system(size: 27, weight: .semibold))
+                .font(.system(size: 30, weight: .bold))
             if isFocused {
                 Text(title)
                     .font(.readex(size: 24, weight: .bold))
@@ -7941,15 +8159,15 @@ struct PlayerBarPill: View {
             }
         }
         .foregroundColor(.white)
-        .frame(minWidth: 64, minHeight: 64)
+        .frame(minWidth: 72, minHeight: 72)
         .padding(.horizontal, isFocused ? 24 : 0)
         .background(
             isFocused
                 ? Color(red: 0.93, green: 0.08, blue: 0.14)
-                : Color.white.opacity(0.18),
+                : Color.black.opacity(0.55),
             in: Capsule())
         .overlay(Capsule().stroke(
-            Color.white.opacity(isFocused ? 0 : 0.35),
+            Color.white.opacity(isFocused ? 0 : 0.55),
             lineWidth: 1))
         .shadow(color: isFocused
                     ? Color.red.opacity(0.55)
@@ -8003,6 +8221,8 @@ struct BelowBarMenuRow: View, Equatable {
     /// (items 5+6+7b) — no system Menu here anymore.
     var onSubtitlePickerTap: () -> Void
     var onSubtitleFileTap: () -> Void
+    var onEpisodesTap: () -> Void = {}
+    var onSourcesTap: () -> Void = {}
 
     static func == (lhs: BelowBarMenuRow,
                     rhs: BelowBarMenuRow) -> Bool {
@@ -8082,17 +8302,7 @@ struct BelowBarMenuRow: View, Equatable {
     }
 
     private var episodesMenu: some View {
-        Menu {
-            if previousEnabled {
-                Button(previousLabel) { onPreviousEpisode() }
-            }
-            if nextEnabled {
-                Button(nextLabel) { onNextEpisode() }
-            }
-            if !previousEnabled && !nextEnabled {
-                Text(episodesLabel)
-            }
-        } label: {
+        Button { onEpisodesTap() } label: {
             pill(episodesLabel, symbol: "list.bullet")
         }
         .focused(focusedControl, equals: 14)
@@ -8135,14 +8345,7 @@ struct BelowBarMenuRow: View, Equatable {
     }
 
     private var sourceMenu: some View {
-        Menu {
-            Text(sourceName)
-            if !sourceDetail.isEmpty {
-                Text(sourceDetail)
-            }
-            Divider()
-            Text(sourceNoteLabel)
-        } label: {
+        Button { onSourcesTap() } label: {
             pill(sourcesLabel,
                  symbol: "square.stack.3d.up.fill")
         }
@@ -8223,6 +8426,8 @@ struct RemuxPlayerView: View {
     var onSubtitleFileTap: () -> Void = {}
     /// Subtitle button: host opens the custom picker.
     var onSubtitlePickerTap: () -> Void = {}
+    var onEpisodesTap: () -> Void = {}
+    var onSourcesTap: () -> Void = {}
     /// Host bumps this when the panel closes so focus returns
     /// to the ⇄ button (focus value 8).
     var subtitleFileFocusNonce: Int = 0
@@ -8727,6 +8932,7 @@ struct RemuxPlayerView: View {
             // Any remote press brings it back (host press
             // observer + focus moves + play/pause).
             .opacity(controlsVisible ? 1 : 0)
+            .disabled(!controlsVisible)
             .allowsHitTesting(controlsVisible)
             .animation(.easeOut(duration: 0.25),
                        value: controlsVisible)
@@ -9952,7 +10158,7 @@ struct RemuxPlayerView: View {
                 if lastTransportFocus == 4,
                    onNextEpisode == nil {
                     playerFocus.wrappedValue = 12
-                } else if [12, 4, 13, 8, 5, 7, 14]
+                } else if [12, 13, 8, 5, 7]
                     .contains(lastTransportFocus) {
                     playerFocus.wrappedValue =
                         lastTransportFocus
@@ -10250,6 +10456,14 @@ struct RemuxPlayerView: View {
             onSubtitleFileTap: {
                 onInteraction()
                 onSubtitleFileTap()
+            },
+            onEpisodesTap: {
+                onInteraction()
+                onEpisodesTap()
+            },
+            onSourcesTap: {
+                onInteraction()
+                onSourcesTap()
             }
         )
         .equatable()
