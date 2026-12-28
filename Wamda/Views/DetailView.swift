@@ -707,10 +707,6 @@ struct DetailView: View {
                 where: Self.containsArabic) {
                 return arabic
             }
-            let key = "s\(video.season ?? 1)e\(video.episodeNumber ?? 0)"
-            if let arabic = tmdbEpisodeOverviews[key] {
-                return arabic
-            }
         }
         return candidates.first
     }
@@ -3929,10 +3925,15 @@ struct DetailView: View {
             .compactMap { $0 }
             .filter { !$0.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty }
-        if store.settings.language == .arabic,
-           let arabic = candidates.first(
-               where: Self.containsArabic) {
-            return arabic
+        if store.settings.language == .arabic {
+            if let arabic = candidates.first(
+                where: Self.containsArabic) {
+                return arabic
+            }
+            let key = "s\(video.season ?? 1)e\(video.episodeNumber ?? 0)"
+            if let arabic = tmdbEpisodeOverviews[key] {
+                return arabic
+            }
         }
         return candidates.first
     }
