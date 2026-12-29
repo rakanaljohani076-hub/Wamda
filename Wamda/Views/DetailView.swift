@@ -2800,6 +2800,17 @@ struct DetailView: View {
                 Button {
                     if !isEpisodicTitle {
                         openSourcesPanel(returnAction: .play)
+                    } else if let target = defaultVideo,
+                              target.id != activeVideoID {
+                        // Build 54: Play is Continue Watching
+                        // inside the work page — always the
+                        // last episode stopped at, or the
+                        // next one when finished (defaultVideo),
+                        // even if another episode is selected.
+                        // Switch first, then auto-play once
+                        // that episode's streams land.
+                        selectEpisode(target)
+                        pendingAutoPlayNext = true
                     } else if let best = bestStream {
                         playStream(best.stream,
                                    addonName: best.addonName, addonID: best.addonID, rankedID: best.id)

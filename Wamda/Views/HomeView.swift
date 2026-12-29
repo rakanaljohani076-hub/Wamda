@@ -216,6 +216,23 @@ struct HomeView: View {
     /// entirely (no gap, no focus stop).
     @State private var tmdbTrendingSeries: [MetaPreview] = []
     @State private var tmdbTrendingMovies: [MetaPreview] = []
+    /// Build 54: «السلاسل» franchise collections and
+    /// «أعمال بريطانية» (GB origin) rows, TMDB-only like
+    /// trending: hidden without token / on kids profiles.
+    @State private var tmdbFranchises: [FranchiseCollection] = []
+    @State private var tmdbBritish: [MetaPreview] = []
+    @State private var selectedFranchise: FranchiseCollection?
+
+    /// One TMDB movie collection («السلاسل» row): real
+    /// collection data only — resolved by exact-name
+    /// search, parts from /collection/{id}, release order.
+    struct FranchiseCollection: Identifiable, Hashable {
+        var id: String
+        var name: String
+        var poster: String?
+        var background: String?
+        var parts: [MetaPreview]
+    }
     /// Build 43 trending refresh: identity (profile + kids
     /// + language + token fingerprint) the showing rows
     /// were fetched under. A publish whose identity no
@@ -263,6 +280,15 @@ struct HomeView: View {
     @State private var focusWatchdogToken = 0
     /// Retry scroll target for a banner-down whose first
     /// poster was not yet materialized.
+    /// Build 54 ambient background: muted dominant
+    /// colour of the focused poster, washed behind the
+    /// rows. Colour comes from WorkColorExtractor's
+    /// session cache (shared with DetailView); a miss
+    /// loads a 200px decode debounced, off the focus
+    /// path, so arrows never wait on colour work.
+    @State private var ambientColor: Color?
+    @State private var ambientWork: DispatchWorkItem?
+    @State private var ambientURL: String?
     @State private var scrollToRowID: String?
     @State private var scrollToRowToken = 0
 
@@ -350,7 +376,14 @@ struct HomeView: View {
     /// config at all (old install) means the built-in
     /// default: visible.
     private func refreshContinueCache() {
+        // Prefer the built-in config by id — the exact
+        // copy Settings shows/toggles. A duplicate saved
+        // config of the same kind under another id could
+        // otherwise hide the row here while Settings
+        // showed it visible (build 54 audit).
         let config = store.settings.homeRows.first {
+            $0.id == "row.continue"
+        } ?? store.settings.homeRows.first {
             $0.kind == .continueWatching
         }
         guard config?.isHidden != true else {
@@ -560,14 +593,22 @@ struct HomeView: View {
                     (parsed.season, parsed.episode)
             }
         }
-        let candidateIDs = Set(followedMeta.keys)
-            .union(latestSession.keys)
+        // Build 54: candidates come from EVIDENCE only
+        // (session / watched), never every followed
+        // title — followed-but-unstarted series used to
+        // crowd the old prefix(20) cut and could push the
+        // title actually being watched out of the row.
+        // The cap applies after filtering, below.
+        let candidateIDs = Set(latestSession.keys)
             .union(furthestWatched.keys)
         let orderedCandidates = candidateIDs.sorted {
-            (latestSession[$0]?.date ?? 0)
-                > (latestSession[$1]?.date ?? 0)
+            let a = latestSession[$0]?.date ?? 0
+            let b = latestSession[$1]?.date ?? 0
+            if a != b { return a > b }
+            return $0 < $1
         }
-        for metaID in orderedCandidates.prefix(20) {
+        for metaID in orderedCandidates {
+            if items.count >= 30 { break }
             let key = "series|" + metaID
             guard !seen.contains(key) else { continue }
             let session = latestSession[metaID]
@@ -809,9 +850,44 @@ struct HomeView: View {
     /// rows 1-7 (row 8 is platform tiles). Focus targets,
     /// restore validation, banner sync (posterItem) and
     /// the chrome fade all speak this order.
+    /// «السلاسل» as a poster row; items are collection
+    /// cards (type "collection") that open the collection
+    /// page, never DetailView.
+    private var franchiseRow: DisplayRow? {
+        guard !store.activeProfile.isKidsProfile,
+              tmdbFranchises.count >= 3 else { return nil }
+        return DisplayRow(
+            id: "tmdb.franchises",
+            title: store.tr("السلاسل", "Franchises"),
+            items: tmdbFranchises.map {
+                MetaPreview(
+                    id: "collection:\($0.id)",
+                    type: "collection", name: $0.name,
+                    poster: $0.poster,
+                    background: $0.background)
+            })
+    }
+
+    /// «أعمال بريطانية»: GB-origin series+movies by TMDB
+    /// popularity. Chosen over a US row because trending/
+    /// popular rows are already US-dominated; GB adds
+    /// real variety from the same TMDB data.
+    private var britishRow: DisplayRow? {
+        guard !store.activeProfile.isKidsProfile,
+              tmdbBritish.count >= 3 else { return nil }
+        return DisplayRow(
+            id: "tmdb.british",
+            title: store.tr("أعمال بريطانية",
+                            "British Titles"),
+            items: tmdbBritish)
+    }
+
     private var posterRows: [DisplayRow] {
         (continueRow.map { [$0] } ?? [])
-            + trendingRows + displayRows
+            + trendingRows
+            + (franchiseRow.map { [$0] } ?? [])
+            + (britishRow.map { [$0] } ?? [])
+            + displayRows
     }
 
     private var platformCollections: [PlatformCollection] {
@@ -1850,6 +1926,8 @@ struct HomeView: View {
         // on every focus move, so nothing here may scan.
         let continueRow = self.continueRow
         let trendingRows = self.trendingRows
+        let franchiseRow = self.franchiseRow
+        let britishRow = self.britishRow
         let displayRows = self.displayRows
         let platformCollections = self.platformCollections
         let hero = displayedHero
@@ -1871,6 +1949,8 @@ struct HomeView: View {
                         if displayRows.isEmpty
                             && trendingRows.isEmpty
                             && continueRow == nil
+                            && franchiseRow == nil
+                            && britishRow == nil
                             && platformCollections.isEmpty {
                             // No rows yet (loading) or none at
                             // all: Tonight stays reachable at
@@ -1913,6 +1993,33 @@ struct HomeView: View {
                             .id(row.id)
                             .zIndex(1)
                         }
+                        // «السلاسل» then «أعمال بريطانية»
+                        // (build 54), under trending.
+                        if let franchiseRow {
+                            HomePosterRow(
+                                rowID: franchiseRow.id,
+                                title: franchiseRow.title,
+                                items: franchiseRow.items,
+                                focus: $focus,
+                                onSelect: { meta in
+                                    selectedFranchise =
+                                        tmdbFranchises.first {
+                                            "collection:\($0.id)"
+                                                == meta.id
+                                        }
+                                })
+                            .id(franchiseRow.id)
+                            .zIndex(1)
+                        }
+                        if let britishRow {
+                            HomePosterRow(
+                                rowID: britishRow.id,
+                                title: britishRow.title,
+                                items: britishRow.items,
+                                focus: $focus)
+                            .id(britishRow.id)
+                            .zIndex(1)
+                        }
                         // Rows 1-7, fixed order, below أكمل
                         // المشاهدة and the trending rows, at their
                         // natural layout positions under the
@@ -1939,6 +2046,8 @@ struct HomeView: View {
                         if !displayRows.isEmpty
                             || !trendingRows.isEmpty
                             || continueRow != nil
+                            || franchiseRow != nil
+                            || britishRow != nil
                             || !platformCollections.isEmpty {
                             // Below row 8, never between the
                             // banner and the first posters:
@@ -1968,6 +2077,8 @@ struct HomeView: View {
                             && displayRows.isEmpty
                             && trendingRows.isEmpty
                             && continueRow == nil
+                            && franchiseRow == nil
+                            && britishRow == nil
                             && platformCollections.isEmpty
                             && recommendations.isEmpty {
                             emptyCatalogState
@@ -2038,6 +2149,15 @@ struct HomeView: View {
             item: $selectedPlatform) { platform in
             PlatformPageView(platform: platform)
         }
+        .navigationDestination(
+            item: $selectedFranchise) { franchise in
+            PlatformPageView(platform: PlatformCollection(
+                id: "collection:" + franchise.id,
+                name: franchise.name,
+                series: [], movies: franchise.parts,
+                detected: true, fromTMDB: true))
+        }
+        .background(ambientBackground)
     }
 
     var body: some View {
@@ -2293,7 +2413,15 @@ struct HomeView: View {
                 // Banner sync: pin the focused poster's
                 // title; banner focus keeps the pin.
                 if let item = posterItem(for: newFocus) {
-                    bannerPinnedHero = item
+                    // Collection cards never pin the banner
+                    // (watch pill would open a non-title).
+                    if item.type != "collection" {
+                        bannerPinnedHero = item
+                    }
+                    updateAmbient(for: item)
+                } else if newFocus == .banner,
+                          let hero = displayedHero {
+                    updateAmbient(for: hero)
                 }
                 let wasChromeOwned = chromeOwnsFocus
                 chromeOwnsFocus = false
@@ -2323,6 +2451,66 @@ struct HomeView: View {
                 stopPreview()
             }
             }
+
+    /// Ambient wash follows the focused poster (build
+    /// 54). Cached colour applies immediately; a miss
+    /// debounces 0.18 s (sweeping a row extracts only
+    /// where the cursor rests) and loads through the
+    /// shared artwork cache at 200px. The wash itself
+    /// is a plain gradient — no blur over moving rows.
+    private func updateAmbient(for item: MetaPreview) {
+        guard let url = item.poster, !url.isEmpty,
+              url != ambientURL else { return }
+        ambientURL = url
+        ambientWork?.cancel()
+        if let cached = WorkColorExtractor.cached(for: url) {
+            withAnimation(.easeInOut(duration: 0.45)) {
+                ambientColor = cached.color
+            }
+            return
+        }
+        let work = DispatchWorkItem {
+            Task.detached(priority: .utility) {
+                let image = await ArtworkImageCache.shared
+                    .image(urlString: url, maxPixelSize: 200)
+                let value = image.flatMap {
+                    WorkColorExtractor.extract(from: $0)
+                }
+                if let value {
+                    WorkColorExtractor.store(value, for: url)
+                }
+                await MainActor.run {
+                    guard ambientURL == url,
+                          let value else { return }
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        ambientColor = value.color
+                    }
+                }
+            }
+        }
+        ambientWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.18, execute: work)
+    }
+
+    /// Muted ambient wash behind the rows: the focused
+    /// poster's colour, dimmed into the theme background
+    /// (reference photo). Solid gradient only.
+    private var ambientBackground: some View {
+        ZStack {
+            store.palette.background
+            if let ambientColor {
+                LinearGradient(
+                    colors: [
+                        ambientColor.opacity(0.38),
+                        ambientColor.opacity(0.16),
+                        .clear],
+                    startPoint: .top,
+                    endPoint: .bottom)
+            }
+        }
+        .ignoresSafeArea()
+    }
 
     private func homeFocusBlockedChanged(blocked: Bool) {            if !blocked {
                 claimInitialFocusIfNeeded()
@@ -2702,21 +2890,10 @@ struct HomeView: View {
                     .fixedSize()
                     .padding(.horizontal, 38)
                     .padding(.vertical, 18)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(.ultraThinMaterial))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.55),
-                                        Color.white.opacity(0.18)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing),
-                                lineWidth: 1.5))
-                    .shadow(color: .black.opacity(0.35),
-                            radius: 14, y: 4)
+                    // Solid glass (build 54): no backdrop
+                    // blur re-rendered while rows scroll.
+                    .wamdaGlassCapsule(
+                        focused: focus == .tonight)
             }
             .buttonStyle(WamdaScaleFocusButtonStyle(
                 scale: 1.07, cornerRadius: 999))
@@ -3004,6 +3181,12 @@ struct HomeView: View {
                        alignment: .leading)
             heroSynopsis(meta)
             heroActions(meta)
+            // Build 54: position dots centred UNDER the
+            // banner actions; left/right while resting on
+            // «شاهد الآن» (the banner link) moves them.
+            bannerIndicator
+                .frame(maxWidth: .infinity,
+                       alignment: .center)
         }
         // Leading chrome inset is already on the link
         // frame itself; adding it here too would
@@ -3064,24 +3247,9 @@ struct HomeView: View {
                 .fixedSize()
                 .padding(.horizontal, 28)
                 .padding(.vertical, 12)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Material.ultraThinMaterial))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(
-                                        focus == .banner
-                                            ? 0.95 : 0.55),
-                                    store.palette.focusRingColor
-                                        .opacity(focus == .banner
-                                            ? 0.85 : 0.18)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
-                            lineWidth: focus == .banner
-                                ? 2.5 : 1.5))
+                // Build 54: same glass capsule as the top
+                // bar (shared style, no backdrop blur).
+                .wamdaGlassCapsule(focused: focus == .banner)
             if store.isInMyList(metaID: meta.id) {
                 Label(store.tr("في قائمتي", "In My List"),
                       systemImage: "bookmark.fill")
@@ -3095,7 +3263,6 @@ struct HomeView: View {
                     .fixedSize()
             }
             Spacer(minLength: 0)
-            bannerIndicator
         }
         .frame(height: HeroZone.actions, alignment: .leading)
     }
@@ -3239,43 +3406,15 @@ struct HomeView: View {
         return store.tr("شاهد الآن", "Watch Now")
     }
 
-    /// Banner position indicator (choice 2): a small frosted
-    /// glass capsule with tiny dots inside, the active dot
-    /// elongated. Same glass material as the nav pill/clock.
+    /// Banner position dots (build 54): always dots in
+    /// one glass capsule centred under the banner, the
+    /// active dot elongated — never the numeric capsule
+    /// (the pool cap keeps the strip compact). Same
+    /// solid glass as the top bar / watch pill.
     @ViewBuilder
     private var bannerIndicator: some View {
         let candidates = heroCandidates
-        if candidates.count > 10 {
-            // Round-9 pool is up to 24: a numeric capsule
-            // instead of a 24-dot strip crowding the pill.
-            Text("\(currentHeroIndex + 1) / \(candidates.count)")
-                .font(WamdaTypography.font(
-                    store.settings, size: heroTextSize(23),
-                    weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.92))
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.55),
-                                    Color.white.opacity(0.18)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
-                            lineWidth: 1.5))
-                .shadow(color: .black.opacity(0.35),
-                        radius: 14, y: 4)
-                .environment(\.layoutDirection,
-                             .leftToRight)
-                .accessibilityHidden(true)
-        } else if candidates.count > 1 {
+        if candidates.count > 1 {
             HStack(spacing: 7) {
                 ForEach(candidates.indices, id: \.self) { index in
                     Capsule(style: .continuous)
@@ -3289,20 +3428,7 @@ struct HomeView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(.ultraThinMaterial))
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.55),
-                                     Color.white.opacity(0.18)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing),
-                        lineWidth: 1.5))
-            .shadow(color: .black.opacity(0.35),
-                    radius: 14, y: 4)
+            .wamdaGlassCapsule(focused: focus == .banner)
             .animation(.easeInOut(duration: 0.35),
                        value: currentHeroIndex)
             .accessibilityHidden(true)
@@ -4422,9 +4548,13 @@ struct HomeView: View {
             // refresher owns them (build 43) and clears them
             // under the same kids/no-token gate.
             if !tmdbPlatforms.isEmpty
-                || !tmdbHeroItems.isEmpty {
+                || !tmdbHeroItems.isEmpty
+                || !tmdbFranchises.isEmpty
+                || !tmdbBritish.isEmpty {
                 tmdbPlatforms = [:]
                 tmdbHeroItems = []
+                tmdbFranchises = []
+                tmdbBritish = []
                 refreshCuratedRows()
                 refreshHeroCandidates()
             }
@@ -4439,6 +4569,10 @@ struct HomeView: View {
         let cachedPlatforms =
             HomeTMDBCache.platforms[cacheKey]
         let cachedHero = HomeTMDBCache.hero[cacheKey]
+        let cachedFranchises =
+            HomeTMDBCache.franchises[cacheKey]
+        let cachedBritish =
+            HomeTMDBCache.british[cacheKey]
         // Stale-while-revalidate, per part: each part's age
         // comes from ITS OWN cache stamp. (Build 43 fix:
         // one shared age read from the platforms stamp
@@ -4456,6 +4590,14 @@ struct HomeView: View {
             tmdbHeroItems = cachedHero.value
             publishedCached = true
         }
+        if let cachedFranchises,
+           tmdbFranchises != cachedFranchises.value {
+            tmdbFranchises = cachedFranchises.value
+        }
+        if let cachedBritish,
+           tmdbBritish != cachedBritish.value {
+            tmdbBritish = cachedBritish.value
+        }
         if publishedCached {
             refreshCuratedRows()
             refreshHeroCandidates()
@@ -4466,7 +4608,15 @@ struct HomeView: View {
         let heroStale = cachedHero.map {
             Date().timeIntervalSince($0.at) >= 6 * 3600
         } ?? true
-        guard platformsStale || heroStale else { return }
+        let franchisesStale = cachedFranchises.map {
+            Date().timeIntervalSince($0.at) >= 24 * 3600
+        } ?? true
+        let britishStale = cachedBritish.map {
+            Date().timeIntervalSince($0.at) >= 6 * 3600
+        } ?? true
+        guard platformsStale || heroStale
+                || franchisesStale || britishStale
+        else { return }
         // Fetch only the stale part(s); a fresh part is
         // never dragged along by the other's refresh.
         async let platformsFetch =
@@ -4477,9 +4627,29 @@ struct HomeView: View {
             Self.fetchTMDBHeroItemsIfStale(
                 heroStale, token: token,
                 language: language, arabic: arabic)
+        async let franchisesFetch =
+            Self.fetchTMDBFranchisesIfStale(
+                franchisesStale, token: token,
+                language: language, arabic: arabic)
+        async let britishFetch =
+            Self.fetchTMDBBritishIfStale(
+                britishStale, token: token,
+                language: language, arabic: arabic)
         let platforms = await platformsFetch
         let heroItems = await heroFetch
+        let franchises = await franchisesFetch
+        let british = await britishFetch
         guard !Task.isCancelled else { return }
+        if let franchises, !franchises.isEmpty {
+            tmdbFranchises = franchises
+            HomeTMDBCache.franchises[cacheKey] =
+                (at: Date(), value: franchises)
+        }
+        if let british, !british.isEmpty {
+            tmdbBritish = british
+            HomeTMDBCache.british[cacheKey] =
+                (at: Date(), value: british)
+        }
         var changed = false
         if let platforms, !platforms.isEmpty {
             tmdbPlatforms = platforms
@@ -4498,6 +4668,178 @@ struct HomeView: View {
             refreshHeroCandidates()
         }
         await prefetchHeroLogos(token: token)
+    }
+
+    /// Curated franchise names («السلاسل», build 54).
+    /// Names only — collection IDs are resolved at
+    /// runtime by exact-name TMDB search, never guessed
+    /// or hardcoded from memory. A name that does not
+    /// resolve exactly, or resolves to fewer than 3
+    /// parts, is simply omitted.
+    private static let franchiseNames: [String] = [
+        "Harry Potter", "The Lord of the Rings",
+        "The Hobbit", "Star Wars", "The Avengers",
+        "Iron Man", "Captain America", "Thor",
+        "Guardians of the Galaxy", "John Wick",
+        "Fast & Furious", "Jurassic Park",
+        "Pirates of the Caribbean", "The Dark Knight",
+        "Mission: Impossible", "James Bond", "Alien",
+        "Back to the Future", "Indiana Jones",
+        "The Matrix", "Toy Story", "The Hunger Games",
+    ]
+
+    private static func fetchTMDBFranchisesIfStale(
+        _ stale: Bool, token: String,
+        language: String, arabic: Bool)
+        async -> [FranchiseCollection]? {
+        guard stale else { return nil }
+        var collected: [FranchiseCollection] = []
+        await withTaskGroup(
+            of: FranchiseCollection?.self) { group in
+            var iterator = franchiseNames.makeIterator()
+            func enqueueNext() {
+                guard let name = iterator.next()
+                else { return }
+                group.addTask {
+                    await fetchTMDBFranchise(
+                        name: name, token: token,
+                        language: language, arabic: arabic)
+                }
+            }
+            for _ in 0..<4 { enqueueNext() }
+            for await collection in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let collection {
+                    collected.append(collection)
+                }
+                enqueueNext()
+            }
+        }
+        // Curated order, not completion order.
+        let order = Dictionary(
+            uniqueKeysWithValues: franchiseNames
+                .enumerated().map { ($1, $0) })
+        collected.sort {
+            (order[$0.name] ?? 99) < (order[$1.name] ?? 99)
+        }
+        return collected
+    }
+
+    private static func fetchTMDBFranchise(
+        name: String, token: String,
+        language: String, arabic: Bool)
+        async -> FranchiseCollection? {
+        let query = name
+            .replacingOccurrences(of: "&", with: "%26")
+            .replacingOccurrences(of: " ", with: "%20")
+            .replacingOccurrences(of: ":", with: "%3A")
+        guard let search = await DiscoveryService.tmdbGET(
+                path: "/search/collection?query=" + query,
+                token: token, language: "en-US"),
+              let results = search["results"]
+                as? [[String: Any]] else { return nil }
+        func normalized(_ value: String) -> String {
+            var text = value.lowercased()
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            if text.hasSuffix(" collection") {
+                text = String(text.dropLast(11))
+            }
+            return text
+        }
+        guard let match = results.first(where: {
+                ($0["name"] as? String).map(normalized)
+                    == normalized(name)
+              }),
+              let collectionID = (match["id"] as? NSNumber)?
+                .intValue else { return nil }
+        guard let json = await DiscoveryService.tmdbGET(
+                path: "/collection/\(collectionID)",
+                token: token, language: language),
+              let parts = json["parts"]
+                as? [[String: Any]] else { return nil }
+        let dated: [(date: String, preview: MetaPreview)] =
+            parts.compactMap { part in
+                guard let preview = tmdbPreview(
+                        part, type: "movie",
+                        arabic: arabic),
+                      preview.poster != nil
+                else { return nil }
+                return ((part["release_date"] as? String)
+                            ?? "9999", preview)
+            }
+        let ordered = dated
+            .sorted { $0.date < $1.date }
+            .map { $0.preview }
+            .deduplicatedByTypeScopedID()
+        guard ordered.count >= 3 else { return nil }
+        return FranchiseCollection(
+            id: String(collectionID),
+            name: name,
+            poster: tmdbImageURL(
+                json["poster_path"] as? String,
+                size: "w500") ?? ordered.first?.poster,
+            background: tmdbImageURL(
+                json["backdrop_path"] as? String,
+                size: "original"),
+            parts: ordered)
+    }
+
+    /// «أعمال بريطانية» (build 54): GB-origin series and
+    /// movies by TMDB popularity, interleaved. Real
+    /// origin-country data only (with_origin_country).
+    private static func fetchTMDBBritishIfStale(
+        _ stale: Bool, token: String,
+        language: String, arabic: Bool)
+        async -> [MetaPreview]? {
+        guard stale else { return nil }
+        async let seriesFetch = fetchTMDBBritishSide(
+            kind: "tv", type: "series", voteFloor: 200,
+            token: token, language: language,
+            arabic: arabic)
+        async let moviesFetch = fetchTMDBBritishSide(
+            kind: "movie", type: "movie", voteFloor: 300,
+            token: token, language: language,
+            arabic: arabic)
+        let series = await seriesFetch
+        let movies = await moviesFetch
+        var merged: [MetaPreview] = []
+        for index in 0..<max(series.count, movies.count) {
+            if index < series.count {
+                merged.append(series[index])
+            }
+            if index < movies.count {
+                merged.append(movies[index])
+            }
+        }
+        return Array(merged
+            .deduplicatedByTypeScopedID().prefix(30))
+    }
+
+    private static func fetchTMDBBritishSide(
+        kind: String, type: String, voteFloor: Int,
+        token: String, language: String, arabic: Bool)
+        async -> [MetaPreview] {
+        let path = "/discover/\(kind)"
+            + "?sort_by=popularity.desc"
+            + "&with_origin_country=GB"
+            + "&vote_count.gte=\(voteFloor)"
+            + "&include_adult=false&page=1"
+        guard let json = await DiscoveryService.tmdbGET(
+                path: path, token: token,
+                language: language),
+              let results = json["results"]
+                as? [[String: Any]] else { return [] }
+        return results.compactMap {
+            object -> MetaPreview? in
+            guard let preview = tmdbPreview(
+                    object, type: type, arabic: arabic),
+                  preview.poster != nil else { return nil }
+            return preview
+        }
     }
 
     private static func fetchTMDBPlatformsIfStale(
@@ -5258,6 +5600,10 @@ private struct HomePosterRow: View {
     /// row keeps portrait posters only (standard 320x480
     /// via WamdaMetrics, no title beneath — round 10).
     var wideCards: Bool = false
+    /// Build 54 «السلاسل»: collection cards open the
+    /// collection page via this instead of pushing
+    /// DetailView through NavigationLink(value:).
+    var onSelect: ((MetaPreview) -> Void)? = nil
     @FocusState.Binding var focus: HomeView.HomeFocus?
 
     init(rowID: String, title: String, items: [MetaPreview],
@@ -5266,13 +5612,15 @@ private struct HomePosterRow: View {
          continueDetails:
              [String: HomeView.ContinueDetail] = [:],
          wideCards: Bool = false,
-         focus: FocusState<HomeView.HomeFocus?>.Binding) {
+         focus: FocusState<HomeView.HomeFocus?>.Binding,
+         onSelect: ((MetaPreview) -> Void)? = nil) {
         self.rowID = rowID
         self.title = title
         self.ranked = ranked
         self.progressByItemID = progressByItemID
         self.continueDetails = continueDetails
         self.wideCards = wideCards
+        self.onSelect = onSelect
         // Items arrive de-duplicated (type-scoped) from the
         // cached row builders; re-deduping here ran a Set
         // pass per row on every focus move.
@@ -5311,35 +5659,23 @@ private struct HomePosterRow: View {
                     ForEach(Array(items.enumerated()),
                             id: \.element.typeScopedID) {
                         index, meta in
-                        NavigationLink(value: meta) {
-                            if wideCards {
-                                ContinueWideCard(
-                                    meta: meta,
-                                    progress:
-                                        progressByItemID[
-                                            meta.typeScopedID]
-                                        ?? 0,
-                                    detail: continueDetails[
-                                        meta.typeScopedID])
+                        Group {
+                            if let onSelect {
+                                Button {
+                                    onSelect(meta)
+                                } label: {
+                                    rowCard(index: index,
+                                            meta: meta,
+                                            rowProxy: rowProxy)
+                                }
                             } else {
-                                portraitCard(meta,
-                                             rank: ranked
-                                                ? index + 1
-                                                : nil,
-                                             onPreviewExpanded: {
-                                                 withAnimation(.easeInOut(duration: 0.4)) {
-                                                     rowProxy.scrollTo(meta.typeScopedID, anchor: .center)
-                                                 }
-                                             })
+                                NavigationLink(value: meta) {
+                                    rowCard(index: index,
+                                            meta: meta,
+                                            rowProxy: rowProxy)
+                                }
                             }
                         }
-                        // Scale style for both card kinds:
-                        // its ring follows the label bounds.
-                        // (WamdaPosterFocusButtonStyle's ring
-                        // is sized from the GLOBAL poster
-                        // shape, which would mismatch the
-                        // forced-portrait Home cards when the
-                        // user set landscape posters.)
                         .buttonStyle(
                             WamdaScaleFocusButtonStyle(
                                 scale: 1.05,
@@ -5374,6 +5710,33 @@ private struct HomePosterRow: View {
             .focusSection()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Card body shared by NavigationLink rows and the
+    /// «السلاسل» Button row (build 54).
+    @ViewBuilder
+    private func rowCard(index: Int, meta: MetaPreview,
+                         rowProxy: ScrollViewProxy)
+        -> some View {
+        if wideCards {
+            ContinueWideCard(
+                meta: meta,
+                progress: progressByItemID[
+                    meta.typeScopedID] ?? 0,
+                detail: continueDetails[
+                    meta.typeScopedID])
+        } else {
+            portraitCard(meta,
+                         rank: ranked ? index + 1 : nil,
+                         onPreviewExpanded: {
+                             withAnimation(
+                                 .easeInOut(duration: 0.4)) {
+                                 rowProxy.scrollTo(
+                                     meta.typeScopedID,
+                                     anchor: .center)
+                             }
+                         })
+        }
     }
 
     /// Portrait poster only (correct 2:3 aspect, whole
@@ -6133,6 +6496,13 @@ private enum HomeTMDBCache {
     @MainActor static var trending:
         [String: TrendingEntry] = [:]
     @MainActor static var logos: [String: String] = [:]
+    /// Build 54: franchises (24 h — collections barely
+    /// change) and British row (6 h, like platforms).
+    @MainActor static var franchises:
+        [String: (at: Date,
+                  value: [HomeView.FranchiseCollection])] = [:]
+    @MainActor static var british:
+        [String: (at: Date, value: [MetaPreview])] = [:]
 }
 
 // MARK: - Focus preview player (build 42, item 5c)

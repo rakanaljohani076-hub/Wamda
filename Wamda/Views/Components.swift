@@ -451,6 +451,44 @@ extension View {
     }
 }
 
+/// Build 54 glass capsule (top bar + «شاهد الآن»):
+/// one shared style so both read as the same glass.
+/// Solid dark translucent fill + hairline gradient
+/// stroke instead of ultraThinMaterial: no backdrop
+/// blur is re-rendered over the moving banner/trailer
+/// on every focus move (smoothness requirement).
+struct WamdaGlassCapsule: ViewModifier {
+    var focused: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.black.opacity(
+                        focused ? 0.42 : 0.34)))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    focused ? 0.85 : 0.45),
+                                Color.white.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: focused ? 2 : 1.5))
+            .shadow(color: .black.opacity(0.35),
+                    radius: 16, y: 5)
+    }
+}
+
+extension View {
+    func wamdaGlassCapsule(focused: Bool = false)
+        -> some View {
+        modifier(WamdaGlassCapsule(focused: focused))
+    }
+}
+
 /// Width of the overlay sidebar when it floats over a full-bleed
 /// banner section (Home/Discover): banner artwork ignores it,
 /// row titles / poster rows / hero text inset by it so nothing

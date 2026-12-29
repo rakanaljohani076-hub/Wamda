@@ -9938,8 +9938,8 @@ struct RemuxPlayerView: View {
         let externalNames = Set(
             request.subtitles.map(\.trackName))
         let english = tracks.filter { track in
-            guard let name = track.name,
-                  !externalNames.contains(name)
+            let name = track.name
+            guard !externalNames.contains(name)
             else { return false }
             return wamdaLanguageMatches(
                     track.language, preferred: "en")
@@ -9948,7 +9948,7 @@ struct RemuxPlayerView: View {
         }
         guard let pick = english.first(where: {
             !BestSubtitlePipeline.isSDHOrForced(
-                ($0.name ?? "") + " "
+                $0.name + " "
                     + ($0.language ?? ""))
         }) ?? english.first else { return }
         referenceTrackID = pick.id

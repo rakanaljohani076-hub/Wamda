@@ -782,6 +782,7 @@ struct SettingsView: View {
                         } label: {
                             SettingsSectionLabel(
                                 symbol: section.symbol,
+                                chipColor: section.chipColor,
                                 title: section.title(store),
                                 isSelected: selectedSection == section,
                                 accent: Color.white,
@@ -878,6 +879,30 @@ struct SettingsView: View {
     }
 
     @MainActor
+    private var settingsSectionHeader: some View {
+        HStack(spacing: 26) {
+            Image(systemName: selectedSection.symbol)
+                .font(.system(size: 54, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 118, height: 118)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: 30, style: .continuous)
+                        .fill(selectedSection.chipColor))
+                .shadow(color: selectedSection.chipColor
+                            .opacity(0.45),
+                        radius: 22, y: 8)
+            Text(selectedSection.title(store))
+                .font(scaledFont(44, weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.bottom, 10)
+        .accessibilityHidden(true)
+    }
+
+    @MainActor
     private var sectionContent: some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
@@ -890,6 +915,11 @@ struct SettingsView: View {
                     // first time starts at its top.
                     Color.clear.frame(height: 1)
                         .id("settingsContentTop")
+                    // Build 54 reference card: big section
+                    // icon + title above the same content
+                    // (visual only, follows the cursor
+                    // preview like the pane itself).
+                    settingsSectionHeader
                     switch selectedSection {
                     case .profiles: profilesSection
                     case .appearance: appearanceSection
@@ -5343,6 +5373,26 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Build 54 reference look: each section's icon sits
+    /// in its own coloured chip (visual only — content
+    /// and order unchanged).
+    var chipColor: Color {
+        switch self {
+        case .profiles: return Color(red: 0.42, green: 0.36, blue: 0.95)
+        case .sync: return Color(red: 0.15, green: 0.65, blue: 0.85)
+        case .accounts: return Color(red: 0.95, green: 0.65, blue: 0.15)
+        case .addons: return Color(red: 0.25, green: 0.75, blue: 0.45)
+        case .appearance: return Color(red: 0.92, green: 0.35, blue: 0.60)
+        case .layout: return Color(red: 0.30, green: 0.55, blue: 0.95)
+        case .home: return Color(red: 0.95, green: 0.50, blue: 0.20)
+        case .detail: return Color(red: 0.20, green: 0.70, blue: 0.80)
+        case .playback: return Color(red: 0.90, green: 0.30, blue: 0.30)
+        case .extras: return Color(red: 0.60, green: 0.45, blue: 0.95)
+        case .importExport: return Color(red: 0.35, green: 0.80, blue: 0.65)
+        case .about: return Color(red: 0.55, green: 0.60, blue: 0.70)
+        }
+    }
+
     @MainActor
     func title(_ store: AppStore) -> String {
         switch self {
@@ -5416,6 +5466,7 @@ struct SignOutSidebarLabel: View {
 struct SettingsSectionLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
+    var chipColor: Color = .gray
     let title: String
     let isSelected: Bool
     let accent: Color
@@ -5425,13 +5476,23 @@ struct SettingsSectionLabel: View {
 
     var body: some View {
         HStack(spacing: 16) {
+            // Build 54: coloured icon chip + chevron,
+            // reference-photo row shape.
             Image(systemName: symbol)
-                .font(.system(size: 27))
-                .frame(width: 42)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 48, height: 48)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: 14, style: .continuous)
+                        .fill(chipColor))
             Text(title)
                 .font(isSelected || isFocused ? boldFont : regularFont)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            Image(systemName: "chevron.left")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(textColor.opacity(0.45))
         }
         .foregroundColor(textColor)
         .padding(.horizontal, 22)
@@ -5444,10 +5505,12 @@ struct SettingsSectionLabel: View {
         .background(
             RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
                              style: .continuous)
-                // Selected = bold text only; build 43:
-                // no fill wash under focus either — the
-                // inside border is the cursor.
-                .fill(Color.clear))
+                // Build 54 pill row: soft solid fill,
+                // brighter under focus; gold border stays
+                // the cursor. No material blur per row.
+                .fill(Color.white.opacity(
+                    isFocused ? 0.16
+                        : (isSelected ? 0.10 : 0.06))))
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.cardRadius,

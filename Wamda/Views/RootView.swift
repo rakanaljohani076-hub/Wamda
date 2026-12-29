@@ -1031,6 +1031,11 @@ struct RootView: View {
     /// restore focus to the CURRENT section's chrome item instead
     /// of the system default (which read as "focus jumps Home").
     @FocusState private var chromeFocus: String?
+    /// Build 54: pending focus-driven section switch,
+    /// debounced so sweeping the bar does not mount
+    /// every page passed (same pattern as Settings
+    /// sidebar preview). Resting on an item opens it.
+    @State private var chromePreviewWork: DispatchWorkItem?
     /// Home claims initial focus (hero banner) exactly once per
     /// launch; returning to Home from another section keeps
     /// focus in the chrome the user is navigating.
@@ -1828,6 +1833,39 @@ struct RootView: View {
                 NotificationCenter.default.post(
                     name: .wamdaResignHomeFocus, object: nil)
             }
+            // Build 54: the top bar is interactive like
+            // Settings — resting the cursor on a section
+            // opens it, no OK press. Debounced 0.22 s so
+            // sweeping across items mounts nothing; only
+            // the item rested on opens. Guards: never
+            // while a detail page is pushed, the launch
+            // picker is up, or for profile/addons (not
+            // sections). Programmatic claims land on the
+            // already-open section, so they no-op here.
+            chromePreviewWork?.cancel()
+            if let newValue,
+               let target = AppSection(rawValue: newValue),
+               target != section,
+               navPath.isEmpty, !detailPageVisible,
+               !showLaunchProfilePicker {
+                let work = DispatchWorkItem {
+                    guard chromeFocus == newValue,
+                          section != target,
+                          navPath.isEmpty,
+                          !detailPageVisible,
+                          !showLaunchProfilePicker
+                    else { return }
+                    // Settings sidebar owns focus on entry;
+                    // resign chrome first (press path parity).
+                    if target == .settings {
+                        chromeFocus = nil
+                    }
+                    section = target
+                }
+                chromePreviewWork = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.22, execute: work)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .wamdaHomeClaimedFocus)) { _ in
@@ -2381,18 +2419,28 @@ struct RootView: View {
         // the Spacer alone takes the rest of the row,
         // pinning profile + logo + words to the
         // leading corner (physical right in RTL).
-        HStack(spacing: 14) {
-            profileCircle
-            logoButton
-            // Build 47 design 14: icon + word inline,
-            // comfortable 14pt between items (clustered
-            // corner, not scattered, not cramped).
+        HStack(spacing: 0) {
+            // Build 54: the same elements/logo/order,
+            // now inside one glass capsule (visual only).
+            // The capsule hugs the cluster; the Spacer
+            // outside it takes the row's spare width, so
+            // nothing inside can stretch (build 46 rule).
             HStack(spacing: 14) {
-                ForEach(AppSection.allCases) { item in
-                    pillButton(item)
+                profileCircle
+                logoButton
+                // Build 47 design 14: icon + word inline,
+                // comfortable 14pt between items (clustered
+                // corner, not scattered, not cramped).
+                HStack(spacing: 14) {
+                    ForEach(AppSection.allCases) { item in
+                        pillButton(item)
+                    }
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 10)
+            .wamdaGlassCapsule()
             Spacer(minLength: 0)
         }
         .frame(minHeight: 64)

@@ -1492,13 +1492,32 @@ struct Profile: Codable, Identifiable, Hashable {
     var hiddenContinue: [String: Double] = [:]
 
     func isHiddenFromContinue(type: String, metaID: String) -> Bool {
-        guard let hiddenAt = hiddenContinue[
-            type.lowercased() + "|" + metaID] else { return false }
-        let played = continueItems
-            .filter { $0.metaID == metaID
-                && $0.type.lowercased() == type.lowercased() }
+        // Build 54: a manual hide must yield to ANY newer
+        // activity, not just a live continue/progress entry.
+        // Finishing an episode deletes both, so comparing
+        // only those made one old hide permanent for the
+        // synthesized next-episode entry (row never came
+        // back however much was watched after). Hide keys
+        // are matched across type spellings (tv| vs
+        // series|) for the same title.
+        let suffix = "|" + metaID
+        guard let hiddenAt = hiddenContinue
+            .filter({ $0.key == type.lowercased() + suffix
+                || $0.key.hasSuffix(suffix) })
+            .map(\.value).max() else { return false }
+        let continueAt = continueItems
+            .filter { $0.metaID == metaID }
             .map(\.updatedAt).max() ?? 0
-        return max(played, progressUpdatedAt[metaID] ?? 0) <= hiddenAt
+        let episodePrefix = metaID + ":"
+        let progressAt = progressUpdatedAt
+            .filter { $0.key == metaID
+                || $0.key.hasPrefix(episodePrefix) }
+            .map(\.value).max() ?? 0
+        let sessionAt = watchHistory
+            .filter { $0.metaID == metaID }
+            .map(\.date).max() ?? 0
+        return max(continueAt, progressAt, sessionAt)
+            <= hiddenAt
     }
     /// أبغى أشوفه watchlist, synced with Trakt when connected.
     var watchlist: [MediaCollection.Item] = []
