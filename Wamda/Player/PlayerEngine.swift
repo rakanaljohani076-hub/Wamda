@@ -5671,7 +5671,7 @@ struct PlayerView: View {
             // Chosen file never became active: fall
             // through to embedded priority / best
             // add-on instead of leaving no subtitle.
-            chosenSubtitleURL = nil
+            self.chosenSubtitleURL = nil
         }
 
         if language == "original" {
@@ -5774,7 +5774,7 @@ struct PlayerView: View {
         // Best add-on first; if it never becomes
         // active, try the next ranked files instead
         // of giving up on add-on subtitles entirely.
-        var provisional: AddonSubtitle? = nil
+        var activeAddon: AddonSubtitle? = nil
         for candidate in candidates.prefix(3) {
             if Task.isCancelled
                 || generation != playbackGeneration {
@@ -5792,11 +5792,11 @@ struct PlayerView: View {
             let fileVerified = await fileOK
             let activeVerified = await activeOK
             if fileVerified, activeVerified {
-                provisional = candidate.subtitle
+                activeAddon = candidate.subtitle
                 break
             }
         }
-        guard let provisional else { return .failed }
+        guard let activeAddon else { return .failed }
         guard generation == playbackGeneration,
               !Task.isCancelled else { return .failed }
 
@@ -5809,7 +5809,7 @@ struct PlayerView: View {
         let top = Array(candidates.prefix(3))
         subtitleVerificationTask = Task {
             await verifySubtitleCandidates(
-                top, provisional: provisional.subtitle,
+                top, provisional: activeAddon,
                 language: language, generation: generation,
                 allowSwap: true)
         }
