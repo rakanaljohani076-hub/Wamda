@@ -1194,6 +1194,16 @@ struct SubtitleCueTiming: Equatable {
     var end: Double
 }
 
+struct SubtitleReferenceResult {
+    var score: Double
+    var offset: Double
+    var span: Double
+    var pairs: Int
+    /// Embedded-English window reference (same release
+    /// as the video by construction).
+    var isEmbedded: Bool
+}
+
 struct SubtitleCandidateAnalysis {
     var subtitle: AddonSubtitle
     var metadataScore: Double
@@ -1227,6 +1237,11 @@ struct SubtitleCandidateAnalysis {
     /// near-zero alignment from a weak coincidence.
     var matchedPairs: Int = 0
     var matchedPairs2: Int = 0
+    /// Every reference actually measured (build 54):
+    /// embedded-English first when available, then
+    /// external English in ranked order. Verification
+    /// uses them until two valid ones agree.
+    var referenceResults: [SubtitleReferenceResult] = []
 
     var isUsable: Bool { downloaded && cues.count >= 10 }
     var finalScore: Double {
@@ -1785,7 +1800,16 @@ enum BestSubtitlePipeline {
             score += streamEdition == candidateEdition
                 ? 25 : -35
         } else if streamEdition != nil {
-            score -= 10
+            // A numeric/opaque filename (1184205.srt)
+            // carries no edition information; absence
+            // of evidence is neutral, not a mismatch
+            // (build 54 — it excluded valid English
+            // references from verification).
+            let opaque = meaningfulFileTokens(subtitle)
+                .allSatisfy {
+                    $0.allSatisfy { $0.isNumber }
+                }
+            if !opaque { score -= 10 }
         } else if candidateEdition != nil {
             score -= 15
         }
@@ -2267,11 +2291,20 @@ enum BestSubtitlePipeline {
                     : fileTokens.joined(separator: "-")
                         + "|" + subtitle.lang.lowercased()
                         + "|" + ext
+                // Build 54 naming: the section header
+                // carries the add-on name; rows are
+                // «ترجمة عربية N» with no ara/SRT/filename
+                // repetition. Numbering is assigned
+                // after sorting, per section.
                 let entry = SubtitlePickerEntry(
                     id: "ext|" + subtitle.url, kind: .addon,
-                    title: subtitle.pickerLabel
+                    title: (arabic
+                        ? (arabicUI
+                            ? "ترجمة عربية"
+                            : "Arabic subtitle")
+                        : subtitle.lang + " subtitle")
                         + tags(text, unknown: false),
-                    detail: subtitle.fileName,
+                    detail: "",
                     subtitleURL: subtitle.url,
                     isArabic: arabic, isActive: active,
                     score: item.score,
@@ -2294,6 +2327,22 @@ enum BestSubtitlePipeline {
                     return $0.section < $1.section
                 }
                 return $0.score > $1.score
+            }
+            var sectionCounts: [String: Int] = [:]
+            for index in addon.indices {
+                let section = addon[index].section
+                let number = (sectionCounts[section] ?? 0) + 1
+                sectionCounts[section] = number
+                // Insert the number before any SDH/forced
+                // tag suffix (« — …»).
+                if let tagRange = addon[index].title
+                    .range(of: " — ") {
+                    addon[index].title.insert(
+                        contentsOf: " \(number)",
+                        at: tagRange.lowerBound)
+                } else {
+                    addon[index].title += " \(number)"
+                }
             }
             // Build 50, item 9 (approved simple order):
             // embedded first, add-on second, then
@@ -2381,10 +2430,9 @@ enum BestSubtitlePipeline {
     static func analyse(
         candidates: [SubtitleCandidateAnalysis],
         downloads: [String: [SubtitleCueTiming]?],
-        referenceCues: [SubtitleCueTiming]?,
-        referenceURL: String? = nil,
-        secondReferenceCues: [SubtitleCueTiming]? = nil,
-        secondReferenceURL: String? = nil,
+        references: [(url: String?,
+                      cues: [SubtitleCueTiming],
+                      isEmbedded: Bool)],
         duration: Double, playhead: Double
     ) async -> [SubtitleCandidateAnalysis] {
         await Task.detached(priority: .utility) {
@@ -2397,34 +2445,35 @@ enum BestSubtitlePipeline {
                 analysed[index].cues = cues
                 analysed[index].sanityScore = sanityScore(
                     cues: cues, duration: duration)
-                // A candidate never verifies against
-                // itself (English preferred language:
-                // the reference may be a candidate too).
-                if let referenceCues,
-                   referenceCues.count >= 20,
-                   url != referenceURL,
-                   let result = correlate(
-                       candidate: cues,
-                       reference: referenceCues,
-                       playhead: playhead) {
-                    analysed[index].correlation = result.score
-                    analysed[index].offsetSeconds = result.offset
-                    analysed[index].driftSlope = result.slope
-                    analysed[index].driftSpan = result.span
-                    analysed[index].matchedPairs = result.pairs
+                for reference in references
+                where reference.cues.count >= 20
+                    && url != reference.url {
+                    guard let result = correlate(
+                        candidate: cues,
+                        reference: reference.cues,
+                        playhead: playhead) else {
+                        continue
+                    }
+                    analysed[index].referenceResults.append(
+                        SubtitleReferenceResult(
+                            score: result.score,
+                            offset: result.offset,
+                            span: result.span,
+                            pairs: result.pairs,
+                            isEmbedded:
+                                reference.isEmbedded))
                 }
-                if let secondReferenceCues,
-                   secondReferenceCues.count >= 20,
-                   url != secondReferenceURL,
-                   let result = correlate(
-                       candidate: cues,
-                       reference: secondReferenceCues,
-                       playhead: playhead) {
-                    analysed[index].correlation2 = result.score
-                    analysed[index].offsetSeconds2 = result.offset
-                    analysed[index].driftSlope2 = result.slope
-                    analysed[index].driftSpan2 = result.span
-                    analysed[index].matchedPairs2 = result.pairs
+                // Legacy fields mirror the best result
+                // for ranking/display only.
+                if let best = analysed[index]
+                    .referenceResults.max(by: {
+                        $0.score < $1.score
+                    }) {
+                    analysed[index].correlation = best.score
+                    analysed[index].offsetSeconds = best.offset
+                    analysed[index].driftSlope = 1
+                    analysed[index].driftSpan = best.span
+                    analysed[index].matchedPairs = best.pairs
                 }
             }
             return analysed
@@ -2546,9 +2595,25 @@ enum BestSubtitlePipeline {
         return score
     }
 
-    /// Onset correlation vs a reference file: vote on the
-    /// constant offset, refine with matched pairs, fit drift.
-    /// Returns matched fraction, offset at `playhead`, slope.
+    /// Cross-correlation vs a reference file (build 54).
+    /// The old nearest-cue vote could not measure an
+    /// offset at all: in dense dialogue a cue shifted
+    /// by 2 s votes for its neighbour and reads ~0, so
+    /// wrong files "synced" and right files failed.
+    /// Here every offset on a ±20 s grid (0.1 s step)
+    /// is scored by onset matches within ±0.45 s; the
+    /// peak must stand out from the second peak and
+    /// the chance background, matching is one-to-one,
+    /// and coverage counts BOTH sides (candidate cues
+    /// inside the reference window, and reference
+    /// cues), so split/merged translations pass while
+    /// truncated, different-cut, fps-drifted and
+    /// wrong-episode files fail. Simulation-verified
+    /// before shipping (0, ±2, +3.2, -7, split, merged,
+    /// different cut, wrong dense, truncated, fps).
+    /// Returns gated score, offset at `playhead`
+    /// (constant; slope is always 1 — drift beyond
+    /// the correction cap fails honestly), span, pairs.
     static func correlate(
         candidate: [SubtitleCueTiming],
         reference: [SubtitleCueTiming],
@@ -2557,105 +2622,138 @@ enum BestSubtitlePipeline {
           span: Double, pairs: Int)? {
         guard candidate.count >= 20, reference.count >= 20
         else { return nil }
-        let refOnsets = reference.map(\.start)
-        func nearestReference(to time: Double) -> Double? {
+        let candOnsets = candidate.map(\.start).sorted()
+        let refOnsets = reference.map(\.start).sorted()
+        guard let refFirst = refOnsets.first,
+              let refLast = refOnsets.last else { return nil }
+
+        func lowerBound(_ values: [Double],
+                        _ target: Double) -> Int {
             var low = 0
-            var high = refOnsets.count - 1
-            var best: Double? = nil
-            while low <= high {
+            var high = values.count
+            while low < high {
                 let mid = (low + high) / 2
-                let value = refOnsets[mid]
-                if best == nil
-                    || abs(value - time) < abs(best! - time) {
-                    best = value
-                }
-                if value < time {
+                if values[mid] < target {
                     low = mid + 1
-                } else if value > time {
-                    high = mid - 1
                 } else {
-                    break
+                    high = mid
                 }
             }
-            guard let best, abs(best - time) <= 20 else {
-                return nil
-            }
-            return best
+            return low
         }
 
-        // Vote: histogram of (candidate − nearest reference)
-        // in 0.25 s buckets over ±20 s.
-        var votes: [Int: Int] = [:]
+        // All candidate−reference differences within the
+        // grid range, sorted for window counting.
         var diffs: [Double] = []
-        diffs.reserveCapacity(candidate.count)
-        for cue in candidate {
-            guard let ref = nearestReference(to: cue.start)
-            else { continue }
-            let diff = cue.start - ref
-            diffs.append(diff)
-            votes[Int((diff * 4).rounded()), default: 0] += 1
+        for onset in candOnsets {
+            let lo = lowerBound(refOnsets, onset - 20.45)
+            let hi = lowerBound(refOnsets, onset + 20.45)
+            for index in lo..<hi {
+                diffs.append(onset - refOnsets[index])
+            }
         }
-        guard let bestBucket = votes.max(
-            by: { $0.value < $1.value })?.key else { return nil }
-        let roughOffset = Double(bestBucket) / 4
+        guard !diffs.isEmpty else { return nil }
+        diffs.sort()
+        var counts: [Int] = []
+        counts.reserveCapacity(401)
+        for step in -200...200 {
+            let offset = Double(step) / 10
+            let lo = lowerBound(diffs, offset - 0.45)
+            let hi = lowerBound(diffs, offset + 0.450001)
+            counts.append(hi - lo)
+        }
+        guard let peak = counts.max(), peak > 0
+        else { return nil }
+        // Earliest near-equal peak: a split translation
+        // peaks at the true onset and again ~1 s later
+        // (second half-cue); the first is the truth.
+        var bestStep = -200
+        for step in -200...200
+        where Double(counts[step + 200])
+            >= 0.92 * Double(peak) {
+            bestStep = step
+            break
+        }
+        let roughOffset = Double(bestStep) / 10
+        var secondPeak = 0
+        var farCounts: [Int] = []
+        for step in -200...200
+        where abs(Double(step) / 10 - roughOffset) > 2.5 {
+            secondPeak = max(secondPeak, counts[step + 200])
+            farCounts.append(counts[step + 200])
+        }
+        farCounts.sort()
+        let background = farCounts.isEmpty
+            ? 0 : farCounts[farCounts.count / 2]
+        let bestCount = counts[bestStep + 200]
+        let prominence = Double(bestCount)
+            / Double(max(secondPeak, 1))
+        let backgroundRatio = Double(bestCount)
+            / Double(max(background, 1))
 
-        // Matched pairs at that offset; median diff refines it.
-        var pairs: [(ref: Double, cand: Double)] = []
-        for cue in candidate {
-            guard let ref = nearestReference(
-                    to: cue.start - roughOffset),
-                  abs(cue.start - ref - roughOffset) <= 0.45
-            else { continue }
-            pairs.append((ref, cue.start))
+        // One-to-one matched pairs at an offset.
+        func matchedPairs(at offset: Double)
+            -> [(ref: Double, cand: Double)] {
+            var used = [Bool](repeating: false,
+                               count: refOnsets.count)
+            var pairs: [(ref: Double, cand: Double)] = []
+            for onset in candOnsets {
+                let centre = lowerBound(
+                    refOnsets, onset - offset)
+                var bestIndex: Int? = nil
+                var bestDistance = Double.greatestFiniteMagnitude
+                let from = max(0, centre - 3)
+                let to = min(refOnsets.count, centre + 4)
+                if from < to {
+                    for index in from..<to where !used[index] {
+                        let distance = abs(
+                            onset - (refOnsets[index] + offset))
+                        if distance <= 0.45,
+                           distance < bestDistance {
+                            bestDistance = distance
+                            bestIndex = index
+                        }
+                    }
+                }
+                if let bestIndex {
+                    used[bestIndex] = true
+                    pairs.append((refOnsets[bestIndex], onset))
+                }
+            }
+            return pairs
         }
+        var pairs = matchedPairs(at: roughOffset)
         guard pairs.count >= 15 else { return nil }
         let matchedDiffs = pairs.map { $0.cand - $0.ref }
             .sorted()
         let medianOffset = matchedDiffs[matchedDiffs.count / 2]
-        // Candidate coverage (build 52): the Arabic
-        // file merges/splits dialogue, so dividing by
-        // the smaller cue count punished exactly the
-        // well-timed translations. What matters is how
-        // much of the DISPLAYED file aligns at one
-        // consistent offset; pair count + span guard
-        // against a sparse subset faking it.
-        let score = Double(pairs.count)
-            / Double(candidate.count)
+        pairs = matchedPairs(at: medianOffset)
+        guard pairs.count >= 15 else { return nil }
 
-        // Drift: least-squares candidate = a + slope·reference
-        // over matched pairs spanning enough of the runtime.
-        var slope = 1.0
-        var intercept = medianOffset
-        if pairs.count >= 30,
-           let first = pairs.first, let last = pairs.last,
-           last.ref - first.ref > 300 {
-            let n = Double(pairs.count)
-            let meanRef = pairs.reduce(0) { $0 + $1.ref } / n
-            let meanCand = pairs.reduce(0) { $0 + $1.cand } / n
-            var numerator = 0.0
-            var denominator = 0.0
-            for pair in pairs {
-                numerator += (pair.ref - meanRef)
-                    * (pair.cand - meanCand)
-                denominator += (pair.ref - meanRef)
-                    * (pair.ref - meanRef)
-            }
-            if denominator > 0 {
-                let fitted = numerator / denominator
-                // Only plausible fps ratios; anything else is
-                // a bad match, not drift.
-                if fitted > 0.9 && fitted < 1.1 {
-                    slope = fitted
-                    intercept = meanCand - slope * meanRef
-                }
-            }
-        }
-        let offsetAtPlayhead = intercept
-            + (slope - 1) * max(playhead, 0)
+        // Two-sided coverage; candidate denominator is
+        // only the cues inside the reference window, so
+        // an embedded-English window reference measures
+        // fairly against a full-length candidate.
+        let candidateInWindow = candOnsets.filter {
+            $0 >= refFirst - 20 && $0 <= refLast + 20
+        }.count
+        let candidateCoverage = Double(pairs.count)
+            / Double(max(candidateInWindow, 1))
+        let referenceCoverage = Double(pairs.count)
+            / Double(refOnsets.count)
+        let rawScore = candidateCoverage + referenceCoverage > 0
+            ? 2 * candidateCoverage * referenceCoverage
+                / (candidateCoverage + referenceCoverage)
+            : 0
+        // A peak that does not stand out from chance is
+        // not a measurement, whatever the raw coverage.
+        let score = prominence >= 1.35
+            && backgroundRatio >= 1.8
+            ? rawScore : min(rawScore, 0.34)
         let span = (pairs.last?.ref ?? 0)
             - (pairs.first?.ref ?? 0)
-        return (min(max(score, 0), 1), offsetAtPlayhead,
-                slope, max(span, 0), pairs.count)
+        return (min(max(score, 0), 1), medianOffset,
+                1, max(span, 0), pairs.count)
     }
 }
 
@@ -3139,6 +3237,12 @@ struct PlayerView: View {
     /// to MEASURE embedded subtitles (build 50, item 9).
     @State private var activeCueTimings:
         [SubtitleCueTiming] = []
+    /// Embedded-English cue timings harvested via the
+    /// engine's secondary track (build 54): the primary
+    /// timing reference for add-on sync, same release
+    /// as the video by construction. Never displayed.
+    @State private var embeddedEnglishCues:
+        [SubtitleCueTiming] = []
     @State private var activeSubtitleLabel: String?
     @State private var subtitleSelectionName: String?
     @State private var subtitleSelectionNonce: Int = 0
@@ -3539,7 +3643,7 @@ struct PlayerView: View {
                     togglePlayNonce: togglePlayNonce,
                     controlsVisible: controlsVisible,
                     playerFocus: $playerFocus,
-                    lastTransportFocus: book.lastTransportFocus,
+                    lastTransportFocus: { book.lastTransportFocus },
                     skipPillVisible: activeSkipSegment
                         .map { skipPillIsManual($0) }
                         ?? false,
@@ -3584,6 +3688,9 @@ struct PlayerView: View {
                     },
                     onSubtitleCues: { timings in
                         activeCueTimings = timings
+                    },
+                    onEmbeddedEnglishCues: { timings in
+                        embeddedEnglishCues = timings
                     },
                     onProgress: { time, duration in
                         recordProgress(currentTime: time,
@@ -5860,34 +5967,52 @@ struct PlayerView: View {
                   !isExiting else { return }
             showSubtitleToast(outcome)
         }
-        var startedAt = Date()
+        let fetchStartedAt = Date()
         let duration = durationSeconds
         let playhead = currentSeconds
 
-        // Full list retained internally for references,
-        // whatever the picker display filter showed.
+        // References (build 54): embedded English
+        // first — harvested on the secondary track,
+        // same release as the video. Give the harvest
+        // a bounded window to accumulate a usable span
+        // when an English embedded track exists.
+        func embeddedReferenceReady() -> Bool {
+            guard embeddedEnglishCues.count >= 25,
+                  let first = embeddedEnglishCues.first,
+                  let last = embeddedEnglishCues.last
+            else { return false }
+            return last.start - first.start >= 240
+        }
+        let hasEmbeddedEnglish = embeddedSubtitleLabels
+            .contains { label in
+                let external = request.subtitles.contains {
+                    BestSubtitlePipeline
+                        .labelMatchesTrackName(
+                            label, $0.trackName)
+                }
+                return !external
+                    && wamdaLanguageMatches(
+                        label, preferred: "en")
+            }
+        if hasEmbeddedEnglish {
+            for _ in 0..<40
+            where !embeddedReferenceReady() {
+                if Task.isCancelled
+                    || generation != playbackGeneration {
+                    return
+                }
+                try? await Task.sleep(
+                    nanoseconds: 200_000_000)
+            }
+        }
+        // External English fallback from the full list
+        // already fetched. Re-asking the same add-ons
+        // with the same config cannot create English
+        // files an Arabic-only config filters out —
+        // that re-query only burned the time cap.
         var references = await BestSubtitlePipeline
             .bestReferences(subtitles: request.subtitles,
                             stream: request.stream)
-        if references.count < 2 {
-            // Internal English reference (build 50,
-            // item 9): the viewer's add-on config may
-            // return Arabic only, leaving nothing to
-            // measure against. Re-query add-ons for
-            // sync only; display stays Arabic-only.
-            let fetched = await store.addonClient
-                .allSubtitles(
-                    addons: store.enabledAddons,
-                    type: request.type,
-                    videoID: request.videoID)
-            var seen = Set(request.subtitles.map(\.url))
-            let merged = request.subtitles + fetched.filter {
-                seen.insert($0.url).inserted
-            }
-            references = await BestSubtitlePipeline
-                .bestReferences(subtitles: merged,
-                                stream: request.stream)
-        }
 
         var downloads: [String: [SubtitleCueTiming]?] = [:]
         let urls = candidates.map(\.subtitle.url)
@@ -5908,9 +6033,14 @@ struct PlayerView: View {
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
+        // Separate fetch budget: reference/candidate
+        // fetching does not eat the measurement cap,
+        // but a fetch that drags past 30 s reports
+        // failure instead of swapping mid-scene.
+        guard Date().timeIntervalSince(fetchStartedAt)
+            <= 30 else { finish(.failed); return }
         // Promote references that actually downloaded
-        // and parsed (build 52): a dead top pick no
-        // longer wastes the primary slot.
+        // and parsed; dead picks waste no slot.
         references.sort { a, b in
             let aOK = ((downloads[a.url] ?? nil)?.count ?? 0) >= 20
             let bOK = ((downloads[b.url] ?? nil)?.count ?? 0) >= 20
@@ -5918,36 +6048,31 @@ struct PlayerView: View {
             return false
         }
         // Auto-sync application (swap/offset/toast) is
-        // deferred while the picker is open (item 5);
-        // picker time does not eat the time cap.
-        let pickerWaitStart = Date()
+        // deferred while the picker is open (item 5).
         guard await waitForSubtitlePickerClosed(
             generation: generation) else { return }
-        startedAt = startedAt.addingTimeInterval(
-            Date().timeIntervalSince(pickerWaitStart))
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
-        // Time cap: verification that lands late keeps
-        // the provisional file and reports unverified
-        // rather than swapping mid-scene.
-        guard Date().timeIntervalSince(startedAt)
-            <= (allowSwap ? 14 : 25)
-        else { finish(.failed); return }
-
-        func referenceCues(
-            _ index: Int) -> [SubtitleCueTiming]? {
-            guard references.indices.contains(index)
-            else { return nil }
-            return downloads[references[index].url] ?? nil
+        var referenceInputs: [(url: String?,
+                               cues: [SubtitleCueTiming],
+                               isEmbedded: Bool)] = []
+        if embeddedReferenceReady() {
+            referenceInputs.append(
+                (url: nil, cues: embeddedEnglishCues,
+                 isEmbedded: true))
+        }
+        for reference in references {
+            if let cues = downloads[reference.url] ?? nil,
+               cues.count >= 20 {
+                referenceInputs.append(
+                    (url: reference.url, cues: cues,
+                     isEmbedded: false))
+            }
         }
         let analysed = await BestSubtitlePipeline.analyse(
             candidates: candidates, downloads: downloads,
-            referenceCues: referenceCues(0),
-            referenceURL: references.first?.url,
-            secondReferenceCues: referenceCues(1),
-            secondReferenceURL: references.dropFirst()
-                .first?.url,
+            references: referenceInputs,
             duration: duration, playhead: playhead)
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
@@ -5970,106 +6095,55 @@ struct PlayerView: View {
             _ analysis: SubtitleCandidateAnalysis
         ) -> (strong: Bool, measured: Bool,
               offset: Double, driftRate: Double) {
-            var refs: [(correlation: Double?,
-                        offset: Double?, slope: Double?,
-                        span: Double, pairs: Int)] = []
-            for (index, reference) in references.prefix(2).enumerated()
-            where reference.url != analysis.subtitle.url {
-                guard let cues = referenceCues(index),
-                      cues.count >= 20 else { continue }
-                if index == 0 {
-                    refs.append((analysis.correlation,
-                                 analysis.offsetSeconds,
-                                 analysis.driftSlope,
-                                 analysis.driftSpan,
-                                 analysis.matchedPairs))
-                } else {
-                    refs.append((analysis.correlation2,
-                                 analysis.offsetSeconds2,
-                                 analysis.driftSlope2,
-                                 analysis.driftSpan2,
-                                 analysis.matchedPairs2))
-                }
+            let results = analysis.referenceResults
+            let measured = !results.isEmpty
+            func usable(
+                _ result: SubtitleReferenceResult
+            ) -> Bool {
+                result.score >= 0.45
+                    && result.pairs >= 25
+                    && result.span >= 240
+                    && result.offset.isFinite
             }
-            let measured = refs.contains {
-                $0.correlation != nil
-            }
-            // Graded confidence (build 50, item 9): one
-            // reference at >= 0.45 is enough for a careful
-            // apply; a second reference only vetoes when
-            // it is itself strong (>= 0.60) AND disagrees
-            // on offset by > 1.5 s. It no longer nukes a
-            // good primary by merely existing weaker.
-            let usableRefs = refs.filter { ref in
-                guard ref.offset?.isFinite == true,
-                      let offset = ref.offset else {
-                    return false
-                }
-                let corr = ref.correlation ?? 0
-                if corr >= 0.45 { return true }
-                // Measured near-zero alignment over
-                // many pairs / a wide span IS synced
-                // (build 52) — a merged-cue Arabic
-                // file scoring 0.30-0.44 was reported
-                // unverified while its timing was
-                // excellent on screen.
-                if corr >= 0.30, ref.pairs >= 80,
-                   ref.span >= 300, abs(offset) <= 0.5 {
-                    return true
-                }
-                return corr >= 0.35 && ref.pairs >= 120
-                    && ref.span >= 600
-            }
-            guard analysis.isUsable, !usableRefs.isEmpty
-            else { return (false, measured, 0, 0) }
-            let primary = usableRefs.max {
-                ($0.correlation ?? 0) < ($1.correlation ?? 0)
-            }
-            guard let primary,
-                  let primaryOffset = primary.offset
-            else { return (false, measured, 0, 0) }
-            let veto = usableRefs.contains {
-                ($0.correlation ?? 0) >= 0.60
-                    && abs(($0.offset ?? primaryOffset)
-                           - primaryOffset) > 1.5
-            }
-            guard !veto else {
+            // Embedded English is ground truth for this
+            // release: if it measured and did not pass,
+            // no external file can overrule it.
+            if let embedded = results.first(
+                where: { $0.isEmbedded }),
+               !usable(embedded) {
                 return (false, measured, 0, 0)
             }
-            let agreeing = usableRefs.filter {
-                abs(($0.offset ?? primaryOffset)
-                    - primaryOffset) <= 0.75
-            }
-            let offsets = agreeing.compactMap { $0.offset }
-            // Slope-fit noise around 1.0 is not drift
-            // disagreement (build 52).
-            let slopes = agreeing.map { ref -> Double in
-                let slope = ref.slope ?? 1
-                return abs(slope - 1) <= 0.002 ? 1 : slope
-            }
-            guard let minSlope = slopes.min(),
-                  let maxSlope = slopes.max(),
-                  maxSlope - minSlope <= 0.0025
+            let usableResults = results.filter(usable)
+            guard analysis.isUsable,
+                  let primary = usableResults.first
             else { return (false, measured, 0, 0) }
-            let offset = offsets.reduce(0, +)
-                / Double(offsets.count)
+            // Until two valid references agree: when a
+            // second usable reference exists, at least
+            // two must agree on offset; a strong
+            // disagreement vetoes. A single usable
+            // reference (embedded, or the only external
+            // file that exists) is enough.
+            let agreeing = usableResults.filter {
+                abs($0.offset - primary.offset) <= 0.75
+            }
+            if usableResults.count >= 2,
+               agreeing.count < 2 {
+                return (false, measured, 0, 0)
+            }
+            if usableResults.contains(where: {
+                abs($0.offset - primary.offset) > 1.5
+            }) {
+                return (false, measured, 0, 0)
+            }
+            let offset = agreeing.map(\.offset)
+                .reduce(0, +) / Double(agreeing.count)
             // Beyond the 15 s cap the remainder would be
             // unapplied, so no sync claim.
             guard abs(offset)
                     <= Double(SubtitleOffsetStore.capMs)
                         / 1000
             else { return (false, measured, 0, 0) }
-            var driftRate = slopes.reduce(0, +)
-                / Double(slopes.count) - 1
-            if abs(driftRate) <= 0.002 {
-                driftRate = 0
-            } else {
-                let minSpan = agreeing.map { $0.span }.min() ?? 0
-                guard abs(driftRate) <= 0.05,
-                      minSpan >= 900
-                else { return (false, measured, 0, 0) }
-            }
-            return (true, measured, offset, driftRate)
+            return (true, measured, offset, 0)
         }
 
         // The viewer may have chosen a file / track
@@ -6638,7 +6712,7 @@ struct PlayerView: View {
         if let chosenSubtitleURL,
            let chosen = request.subtitles.first(
                where: { $0.url == chosenSubtitleURL }) {
-            return chosen.pickerLabel
+            return chosen.source ?? chosen.pickerLabel
         }
         return activeSubtitleLabel
             ?? store.tr("تلقائي", "Automatic")
@@ -8525,8 +8599,13 @@ struct RemuxPlayerView: View {
     /// 6 = subtitles, 7 = source, 8 = ⇄ subtitle-file,
     /// 9 = close, 10 = skip pill, 11 = hidden anchor.
     var playerFocus: FocusState<Int?>.Binding
-    /// Host-recorded last transport button (build 53).
-    var lastTransportFocus: Int = 14
+    /// Host-recorded last transport button, read LIVE
+    /// at the Down press (build 54): bookkeeping is a
+    /// class in @State, so mutating it does not redraw
+    /// the host — a value snapshot stayed at the
+    /// initial 14 and Down flashed Episodes before a
+    /// later restore landed on the real last button.
+    var lastTransportFocus: () -> Int = { 14 }
     /// Manual skip pill currently showing (host): the
     /// timeline's Up move lands on it (focus 10) instead
     /// of jumping past it to Close, so the pill is
@@ -8562,6 +8641,8 @@ struct RemuxPlayerView: View {
     var subtitlesExplicitlyOff: Bool = false
     var onSubtitleTracks: ([String], String?) -> Void = { _, _ in }
     var onSubtitleCues: ([SubtitleCueTiming]) -> Void = { _ in }
+    var onEmbeddedEnglishCues:
+        ([SubtitleCueTiming]) -> Void = { _ in }
     var onProgress: (Double, Double) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
     var onPlayingChange: (Bool) -> Void = { _ in }
@@ -8687,6 +8768,12 @@ struct RemuxPlayerView: View {
     /// track lists until this load completes; preference
     /// application and host track reporting wait for it.
     @State private var loadCompleted = false
+    /// Secondary-track embedded-English reference
+    /// harvest (build 54): track id armed once per
+    /// load, cues accumulated by onset.
+    @State private var referenceTrackID: Int? = nil
+    @State private var referenceCuesByOnset:
+        [Int: SubtitleCueTiming] = [:]
     @State private var engineOwnerID: UUID?
     @State private var seekTask: Task<Void, Never>?
     /// Host seek (skip) that arrived while the engine
@@ -8770,6 +8857,7 @@ struct RemuxPlayerView: View {
                 // next presentation a fresh engine instead.
                 RemuxEngineHost.shared.recreateEngine()
             } else {
+                engine?.clearSecondarySubtitle()
                 engine?.stop()
             }
         }
@@ -8920,6 +9008,8 @@ struct RemuxPlayerView: View {
                             reassertDesiredSubtitle(engine)
                             applySubtitleFormatPreference(
                                 engine, tracks: tracks)
+                            armEmbeddedEnglishReference(
+                                engine, tracks: tracks)
                         }
                     }
                     .onReceive(engine.$activeAudioTrackIndex) {
@@ -8958,6 +9048,32 @@ struct RemuxPlayerView: View {
                                     start: $0.startTime,
                                     end: $0.endTime)
                             })
+                        }
+                    }
+                    .onReceive(engine.$secondarySubtitleCues) {
+                        newCues in
+                        guard loadCompleted,
+                              referenceTrackID != nil
+                        else { return }
+                        var changed = false
+                        for cue in newCues
+                        where cue.endTime > cue.startTime {
+                            let key = Int(
+                                (cue.startTime * 10).rounded())
+                            if referenceCuesByOnset[key] == nil {
+                                referenceCuesByOnset[key] =
+                                    SubtitleCueTiming(
+                                        start: cue.startTime,
+                                        end: cue.endTime)
+                                changed = true
+                            }
+                        }
+                        if changed {
+                            onEmbeddedEnglishCues(
+                                referenceCuesByOnset.values
+                                    .sorted {
+                                        $0.start < $1.start
+                                    })
                         }
                     }
                     .onReceive(engine.$hasFirstFrameReadyForDisplay) {
@@ -9250,6 +9366,8 @@ struct RemuxPlayerView: View {
             activeAudioID = engine.activeAudioTrackIndex
             activeSubtitleID = engine.activeSubtitleTrackIndex
             loadCompleted = true
+            armEmbeddedEnglishReference(
+                engine, tracks: engine.subtitleTracks)
             loadStartOverride = nil
             isRecoveringAudioSwitch = false
             if resumePausedAfterRecovery {
@@ -9594,6 +9712,9 @@ struct RemuxPlayerView: View {
         didReportFailure = false
         state = .idle
         cues = []
+        referenceTrackID = nil
+        referenceCuesByOnset = [:]
+        onEmbeddedEnglishCues([])
         audioTracks = []
         subtitleTracks = []
         activeAudioID = nil
@@ -9803,6 +9924,37 @@ struct RemuxPlayerView: View {
 
     /// Codec/format preferences the engine's language pick cannot express:
     /// applied once after load by selecting the matching track.
+    /// Arm the embedded-English timing reference on
+    /// the engine's SECONDARY subtitle track (build
+    /// 54). The host never draws secondary cues, so
+    /// nothing appears on screen; timings accumulate
+    /// for add-on sync verification. Plain English
+    /// preferred over SDH/forced; external add-on
+    /// tracks (name == trackName) are excluded.
+    private func armEmbeddedEnglishReference(
+        _ engine: AetherEngine, tracks: [TrackInfo]) {
+        guard referenceTrackID == nil,
+              loadCompleted, !didStopEngine else { return }
+        let externalNames = Set(
+            request.subtitles.map(\.trackName))
+        let english = tracks.filter { track in
+            guard let name = track.name,
+                  !externalNames.contains(name)
+            else { return false }
+            return wamdaLanguageMatches(
+                    track.language, preferred: "en")
+                || wamdaLanguageMatches(
+                    name, preferred: "en")
+        }
+        guard let pick = english.first(where: {
+            !BestSubtitlePipeline.isSDHOrForced(
+                ($0.name ?? "") + " "
+                    + ($0.language ?? ""))
+        }) ?? english.first else { return }
+        referenceTrackID = pick.id
+        engine.selectSecondarySubtitleTrack(index: pick.id)
+    }
+
     private func reportSubtitleTracks() {
         let labels = subtitleTracks.map {
             trackLabel([$0], activeID: $0.id, fallback: "—")
@@ -10345,13 +10497,13 @@ struct RemuxPlayerView: View {
                 // use that is the rightmost (episodes),
                 // so traversal goes right then left —
                 // never a direct drop to bottom-left.
-                if lastTransportFocus == 4,
+                let lastButton = lastTransportFocus()
+                if lastButton == 4,
                    onNextEpisode == nil {
                     playerFocus.wrappedValue = 14
                 } else if [12, 4, 13, 8, 5, 7, 14]
-                    .contains(lastTransportFocus) {
-                    playerFocus.wrappedValue =
-                        lastTransportFocus
+                    .contains(lastButton) {
+                    playerFocus.wrappedValue = lastButton
                 } else {
                     playerFocus.wrappedValue = 14
                 }
