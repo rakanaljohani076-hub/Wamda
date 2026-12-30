@@ -3109,6 +3109,10 @@ final class PlayerBookkeeping {
     /// first use is the middle slot (8, subtitles),
     /// never an extreme end.
     var lastTransportFocus: Int = 8
+    /// Build 55: while a panel close / chrome wake
+    /// transaction settles, geometric focus landings
+    /// must not be recorded as the viewer's last slot.
+    var suppressFocusRecordingUntil = Date.distantPast
     /// Focus value held before the skip pill took focus;
     /// restored when the pill hides (never zero-forced).
     var preSkipFocus: Int? = nil
@@ -4131,6 +4135,11 @@ struct PlayerView: View {
             // Track the viewer's bar position for
             // hide/show restore (item 6). Skip pill and
             // hidden anchor are not bar positions.
+            // Build 55: landings during a panel-close /
+            // wake transaction are the focus engine's,
+            // not the viewer's — never record them.
+            guard Date() >= book.suppressFocusRecordingUntil
+            else { return }
             if let focus, focus != 10, focus != 11 {
                 book.lastBarFocus = focus
             }
@@ -4455,9 +4464,18 @@ struct PlayerView: View {
     /// still on the hidden anchor / nowhere: an arrow
     /// press that woke the chrome also moves focus
     /// geometrically, and that move is the viewer's.
+    /// Build 55: open a focus-transition window in
+    /// which onChange landings are not recorded as
+    /// the viewer's last slot (panel close / wake).
+    private func beginFocusTransition() {
+        book.suppressFocusRecordingUntil =
+            Date().addingTimeInterval(0.45)
+    }
+
     private func showControls() {
         guard !isExiting else { return }
         if !controlsVisible {
+            beginFocusTransition()
             withAnimation(.easeOut(duration: 0.25)) {
                 controlsVisible = true
             }
@@ -4682,6 +4700,8 @@ struct PlayerView: View {
             closeSubtitlePanel(refocus: true)
             return
         }
+        beginFocusTransition()
+        playerFocus = nil
         showSubtitlePanel = true
         book.controlsHideTask?.cancel()
         if !controlsVisible {
@@ -4706,12 +4726,16 @@ struct PlayerView: View {
 
     private func closeSubtitlePanel(refocus: Bool) {
         guard showSubtitlePanel else { return }
-        showSubtitlePanel = false
-        subtitlePanelFocused = false
+        beginFocusTransition()
         if refocus, engine == .remux {
-            // Hand focus back to the ⇄ button in the row.
+            // Target set BEFORE the panel unmounts, so
+            // the focus engine never picks a geometric
+            // (possibly extreme) candidate (build 55).
+            playerFocus = 8
             subtitleFileFocusNonce += 1
         }
+        showSubtitlePanel = false
+        subtitlePanelFocused = false
         if controlsVisible, !isExiting { showControls() }
         focusSkipButtonSoon()
     }
@@ -6686,6 +6710,8 @@ struct PlayerView: View {
     }
 
     private func openListPanel(_ panel: PlayerListPanel) {
+        beginFocusTransition()
+        playerFocus = nil
         showSubtitlePanel = false
         listPanelSeason = episodeRows
             .first(where: \.isCurrent)?.season
@@ -6697,10 +6723,14 @@ struct PlayerView: View {
 
     private func closeListPanel() {
         let panel = listPanel
+        beginFocusTransition()
+        // Target BEFORE unmount (build 55): assigning
+        // the same value after removal does not move
+        // focus and the engine lands geometrically.
+        playerFocus = panel == .episodes ? 14 : 7
         listPanel = nil
         menuOpen = false
         showControls()
-        playerFocus = panel == .episodes ? 14 : 7
         focusSkipButtonSoon()
     }
 
@@ -6900,6 +6930,8 @@ struct PlayerView: View {
         section: SubtitlePickerEntry.Kind? = nil) {
         guard subtitlePickerSnapshot == nil,
               !subtitlePickerPending, !isExiting else { return }
+        beginFocusTransition()
+        playerFocus = nil
         subtitlePickerReturn = returnTo
         subtitlePickerPending = true
         menuOpen = true
@@ -7001,35 +7033,37 @@ struct PlayerView: View {
     private func closeSubtitlePicker(refocus: Bool) {
         guard subtitlePickerSnapshot != nil
                 || subtitlePickerPending else { return }
+        beginFocusTransition()
         subtitlePickerOpenNonce += 1
+        // Target BEFORE the picker unmounts (build
+        // 55): a same-value assignment afterwards
+        // does not move focus, and the engine's
+        // geometric landing could be an extreme slot.
+        if refocus, !isExiting,
+           subtitlePickerReturn == .bar {
+            playerFocus = 8
+        }
         subtitlePickerPending = false
         subtitlePickerSnapshot = nil
         clearMenuOpen()
-        if refocus, !isExiting {
-            let returnTo = subtitlePickerReturn
+        if refocus, !isExiting,
+           subtitlePickerReturn == .panel {
+            // Panel rows mount only once the picker is
+            // gone, so this claim runs next runloop;
+            // the transition guard covers recording.
             DispatchQueue.main.async {
                 guard !isExiting,
-                      subtitlePickerSnapshot == nil
+                      subtitlePickerSnapshot == nil,
+                      showSubtitlePanel
                 else { return }
-                switch returnTo {
-                case .bar:
-                    // One merged subtitle button (⇄).
-                    playerFocus = 8
-                case .panel:
-                    if hasArabicEmbeddedSubtitle {
-                                subtitleFileMenuFocused = true
-                            } else {
-                                subtitleAddonMenuFocused = true
-                            }
+                if hasArabicEmbeddedSubtitle {
+                    subtitleFileMenuFocused = true
+                } else {
+                    subtitleAddonMenuFocused = true
                 }
             }
         }
         if controlsVisible, !isExiting { showControls() }
-        // Blocker closed (build 45, item 1): re-steal
-        // for a manual pill that appeared under the
-        // picker. Returning to the panel keeps the
-        // panel blocker, so this no-ops there and the
-        // panel's own close re-steals instead.
         focusSkipButtonSoon()
     }
 
@@ -10855,7 +10889,6 @@ struct RemuxPlayerView: View {
             belowBarMenus
                 .frame(maxWidth: .infinity,
                        alignment: .leading)
-                .focusSection()
         }
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
