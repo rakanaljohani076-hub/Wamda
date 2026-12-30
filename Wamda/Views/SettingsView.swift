@@ -50,7 +50,14 @@ struct SettingsView: View {
     /// that was the requested/first-run target, so entry never
     /// renders Profiles first and then rebuilds into Add-ons
     /// one runloop later (entry-crash pattern).
-    init(initialSection: SettingsSection = .profiles) {
+    /// Build 56: opened by resting on الإعدادات — the
+    /// sidebar must not claim focus until the user
+    /// presses down from the top bar himself.
+    let suppressInitialFocus: Bool
+
+    init(initialSection: SettingsSection = .profiles,
+         suppressInitialFocus: Bool = false) {
+        self.suppressInitialFocus = suppressInitialFocus
         // Restore where the user left Settings, unless a
         // specific section was requested (Add-ons route).
         let restored = initialSection == .addons
@@ -599,7 +606,8 @@ struct SettingsView: View {
                     // claiming in the same update is the focus
                     // contention that exited the app on entry.
                     claimSideFocus(target)
-                } else if !didInitialSection {
+                } else if !didInitialSection,
+                          !suppressInitialFocus {
                     if Self.rememberedSection != nil,
                        store.requestedSettingsSection == nil {
                         // Returning to Settings: land back
@@ -624,6 +632,9 @@ struct SettingsView: View {
                 // (both owners nil), in which case restore
                 // the sidebar rather than stranding arrows.
                 if didInitialSection,
+                   !suppressInitialFocus
+                    || sideFocus != nil
+                    || contentFocus != nil,
                    sideFocus == nil, contentFocus == nil,
                    activePopup == nil {
                     claimSideFocus(selectedSection)

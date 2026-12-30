@@ -5750,6 +5750,12 @@ struct PlayerView: View {
         let generation = generation ?? playbackGeneration
         guard !request.isTrailer, !Task.isCancelled,
               generation == playbackGeneration else { return }
+        // Build 56: manual-off outranks every automatic
+        // layer; a fallback re-entry or «مزامنة الآن»
+        // must never re-pick a track the viewer turned
+        // off. An explicit embedded pick clears the flag.
+        if explicitEmbeddedLabel == nil,
+           subtitleManuallyOff { return }
         if explicitEmbeddedLabel == nil,
            (chosenSubtitleURL != nil
             || !hasArabicEmbeddedSubtitle) {
@@ -5888,12 +5894,12 @@ struct PlayerView: View {
             self.chosenSubtitleURL = nil
         }
 
-        if language == "original" {
-            // Viewer asked not to force a language: the
-            // engine's pick stands, but nothing was
-            // verified — say so honestly.
-            return .failed
-        }
+        // Build 56: "original" no longer bails before
+        // measurement — with no Arabic embedded the
+        // player still auto-picks a synced Arabic add-on
+        // file. An explicit other language is respected.
+        let language = language == "original"
+            ? "ar" : language
         // Track labels publish right after load; give them
         // a brief window so layer (a) can see embedded
         // tracks. Longer when there is no external
@@ -6020,7 +6026,7 @@ struct PlayerView: View {
         // choice made in the meantime. The final toast
         // comes from verification (nil outcome here).
         subtitleVerificationTask?.cancel()
-        let top = Array(candidates.prefix(3))
+        let top = Array(candidates.prefix(5))
         subtitleVerificationTask = Task {
             await verifySubtitleCandidates(
                 top, provisional: activeAddon,
@@ -6072,7 +6078,8 @@ struct PlayerView: View {
         func finish(_ outcome: SubtitleSyncToast,
                     reason: String? = nil) {
             guard generation == playbackGeneration,
-                  !isExiting else { return }
+                  !isExiting, !Task.isCancelled,
+                  !subtitleManuallyOff else { return }
             subtitleSyncReason =
                 outcome == .failed ? reason : nil
             showSubtitleToast(outcome)
@@ -6358,12 +6365,18 @@ struct PlayerView: View {
         if allowSwap {
             let provisionalStrong = provisionalAnalysis
                 .map { strongInfo($0).strong } ?? false
-            if !provisionalStrong,
-               let strongBest = analysed
-                   .filter({ strongInfo($0).strong })
-                   .max(by: {
-                       $0.finalScore < $1.finalScore
-                   }) {
+            // Build 56: among STRONG (synced) files pick
+            // the clearest; a strong provisional is only
+            // swapped when a rival leads it clearly, so
+            // the track does not churn for a tie.
+            let strongBest = analysed
+                .filter({ strongInfo($0).strong })
+                .max(by: { $0.finalScore < $1.finalScore })
+            if let strongBest,
+               !provisionalStrong
+                || strongBest.finalScore
+                    > (provisionalAnalysis?
+                        .finalScore ?? 0) + 10 {
                 winner = strongBest
             } else if !provisionalStrong,
                       best.subtitle.url != provisional.url,
@@ -6389,11 +6402,20 @@ struct PlayerView: View {
         }
         // Source switch (or same source): zero except
         // this exact file's saved entry / manual stamp.
-        resetSubtitleOffset(external: winner.subtitle)
         guard swapActive else {
+            // Build 56: a winner that never activates
+            // must not strand the viewer — restore the
+            // provisional track that was already playing.
+            if winner.subtitle.url != provisional.url {
+                subtitleSelectionName =
+                    provisional.trackName
+                subtitleSelectionNonce += 1
+                resetSubtitleOffset(external: provisional)
+            }
             finish(.failed, reason: "ACTIVE0")
             return
         }
+        resetSubtitleOffset(external: winner.subtitle)
 
         let info = strongInfo(winner)
         guard info.strong else {

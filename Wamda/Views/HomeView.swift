@@ -160,6 +160,10 @@ struct HomeView: View {
     /// rebuilt when catalogs/recommendations/platform
     /// fetches/language/profile change — never per body pass.
     @State private var cachedDisplayRows: [DisplayRow] = []
+    /// Build 56: repeat-sinking sets, rebuilt once per
+    /// curated refresh (pickScore runs inside sorts).
+    @State private var pickInListIDs: Set<String> = []
+    @State private var pickWatchedIDs: Set<String> = []
     @State private var cachedPlatforms: [PlatformCollection] = []
     /// Cached row configuration + Continue Watching row +
     /// progress. visibleRows scans settings/add-ons and
@@ -387,6 +391,9 @@ struct HomeView: View {
             $0.kind == .continueWatching
         }
         guard config?.isHidden != true else {
+            // Build 56 diagnostic: why the row is zero.
+            UserDefaults.standard.set(
+                "CFG-HIDDEN", forKey: "wamdaDiagContinue")
             cachedContinueRow = nil
             cachedContinueProgress = [:]
             cachedContinueDetails = [:]
@@ -653,11 +660,28 @@ struct HomeView: View {
                 type: $0.type, metaID: $0.id)
         }).deduplicatedByTypeScopedID()
         guard !items.isEmpty else {
+            // Build 56 diagnostic (photographable):
+            // counts + reason the row is zero.
+            let reason = profile.isKidsProfile
+                ? "KIDS"
+                : (profile.continueItems.isEmpty
+                    && profile.watchHistory.isEmpty
+                    && profile.watchedVideoIDs.isEmpty
+                    ? "EMPTY" : "ALL-HIDDEN")
+            UserDefaults.standard.set(
+                "\(reason) ci=\(profile.continueItems.count)"
+                + " hist=\(profile.watchHistory.count)"
+                + " watched=\(profile.watchedVideoIDs.count)"
+                + " hidden=\(profile.hiddenContinue.count)",
+                forKey: "wamdaDiagContinue")
             cachedContinueRow = nil
             cachedContinueProgress = [:]
             cachedContinueDetails = [:]
             return
         }
+        UserDefaults.standard.set(
+            "OK n=\(items.count)",
+            forKey: "wamdaDiagContinue")
         let keptKeys = Set(items.map(\.typeScopedID))
         cachedContinueRow = DisplayRow(
             id: config?.id ?? "row.continue",
@@ -927,6 +951,12 @@ struct HomeView: View {
     }
 
     private func refreshCuratedRows() {
+        let profile = store.activeProfile
+        pickInListIDs = Set(
+            (profile.watchlist + profile.library)
+                .map(\.metaID))
+        pickWatchedIDs = Set(
+            profile.watchHistory.map(\.metaID))
         let pool = catalogPool()
         cachedDisplayRows = curatedRows(from: pool)
         cachedPlatforms = platformCollections(from: pool)
@@ -1060,8 +1090,33 @@ struct HomeView: View {
     /// Editorial score for أفضل اختياراتنا: rating first,
     /// then real artwork/synopsis, recency, and how the
     /// add-ons themselves ranked the title.
+    /// Build 56 daily rotation: a deterministic
+    /// per-day jitter so the same pool does not present
+    /// the identical head every day (Rakan had started
+    /// memorising Home). Same day = same order, so
+    /// focus/scroll never churn within a session.
+    private func dailyJitter(_ entry: PoolItem) -> Double {
+        let day = Calendar.current.ordinality(
+            of: .day, in: .era, for: Date()) ?? 0
+        var hash: UInt64 = 1469598103934665603
+        for byte in "\(day)|\(entry.item.type)|\(entry.item.id)"
+            .utf8 {
+            hash = (hash ^ UInt64(byte)) &* 1099511628211
+        }
+        return Double(hash % 1400) / 100.0
+    }
+
     private func pickScore(_ entry: PoolItem) -> Double {
-        var score = entry.rating * 10
+        var score = entry.rating * 10 + dailyJitter(entry)
+        // Build 56: titles already in قائمتي or watched
+        // sink in discovery rows (never hidden outright,
+        // and Continue Watching is untouched).
+        if pickInListIDs.contains(entry.item.id) {
+            score -= 25
+        }
+        if pickWatchedIDs.contains(entry.item.id) {
+            score -= 18
+        }
         if Self.isBannerWorthy(entry.item) { score += 15 }
         if entry.item.poster != nil { score += 5 }
         if entry.item.background != nil { score += 5 }
@@ -1251,6 +1306,91 @@ struct HomeView: View {
         add("curated.newMovies", "أفلام جديدة",
             "New Movies",
             new(movies, excluding: popularIDs), minimum: 3)
+
+        // Build 56 Home diversification (all five):
+        // taste row, platform rows, year rows. Daily
+        // rotation + repeat-sinking live in pickScore.
+        let profile = store.activeProfile
+        let inListIDs = Set(
+            (profile.watchlist + profile.library)
+                .map(\.metaID))
+        let watchedIDs = Set(
+            profile.watchHistory.map(\.metaID))
+        // Taste: genres of قائمتي/library/history,
+        // matched against pool genres; in-list and
+        // watched titles excluded so it discovers.
+        var genreWeight: [String: Int] = [:]
+        for item in profile.watchlist + profile.library {
+            for genre in item.genres ?? [] {
+                genreWeight[genre.lowercased(),
+                            default: 0] += 2
+            }
+        }
+        for event in profile.watchHistory {
+            for genre in event.genres {
+                genreWeight[genre.lowercased(),
+                            default: 0] += 1
+            }
+        }
+        if !genreWeight.isEmpty {
+            let taste = pool.filter { entry in
+                !inListIDs.contains(entry.item.id)
+                    && !watchedIDs.contains(entry.item.id)
+                    && (entry.item.genres ?? []).contains {
+                        genreWeight[$0.lowercased()] != nil
+                    }
+            }.sorted { a, b in
+                func weight(_ entry: PoolItem) -> Int {
+                    (entry.item.genres ?? []).reduce(0) {
+                        $0 + (genreWeight[
+                            $1.lowercased()] ?? 0)
+                    }
+                }
+                let wa = weight(a), wb = weight(b)
+                if wa != wb { return wa > wb }
+                return pickScore(a) > pickScore(b)
+            }
+            add("curated.taste", "حسب ذوقك",
+                "Because of Your Taste",
+                Array(taste.prefix(30)).map(\.item),
+                minimum: 4)
+        }
+        // Platforms: real collections only (TMDB with
+        // the user's token and/or add-on evidence).
+        for collection in platformCollections(from: pool)
+        where ["netflix", "hbo", "apple"]
+            .contains(collection.id)
+            && collection.detected {
+            let mixed = (collection.series
+                + collection.movies)
+                .deduplicatedByTypeScopedID()
+            add("curated.platform.\(collection.id)",
+                collection.name, collection.name,
+                Array(mixed.prefix(30)), minimum: 4)
+        }
+        // Years: this year, last year, classics.
+        let currentYear = Calendar.current.component(
+            .year, from: Date())
+        func yearRow(_ year: Int) -> [MetaPreview] {
+            Array(pool.filter {
+                $0.item.yearValue == year
+            }.sorted { pickScore($0) > pickScore($1) }
+                .prefix(30)).map(\.item)
+        }
+        add("curated.year.current",
+            "أعمال \(currentYear)",
+            "\(currentYear) Titles",
+            yearRow(currentYear), minimum: 4)
+        add("curated.year.previous",
+            "أعمال \(currentYear - 1)",
+            "\(currentYear - 1) Titles",
+            yearRow(currentYear - 1), minimum: 4)
+        let classics = Array(pool.filter {
+            ($0.item.yearValue ?? 9999) <= 2000
+        }.sorted { pickScore($0) > pickScore($1) }
+            .prefix(30)).map(\.item)
+        add("curated.classics", "كلاسيكيات", "Classics",
+            classics, minimum: 4)
         return rows
     }
 

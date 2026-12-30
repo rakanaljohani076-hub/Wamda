@@ -1042,6 +1042,9 @@ struct LibraryView: View {
 /// microphone (that only exists inside the full-screen system
 /// keyboard this replaces).
 struct SearchView: View {
+    /// Build 56: opened by resting on بحث — do not
+    /// claim the keyboard until the user presses down.
+    var suppressInitialFocus = false
     @EnvironmentObject private var store: AppStore
     @State private var query = ""
     @State private var results: [MetaPreview] = []
@@ -1381,7 +1384,9 @@ struct SearchView: View {
             // Deferred: claiming focus synchronously in
             // onAppear fought the chrome's own claim before.
             Task { @MainActor in
-                if let lastFocusedResultID,
+                if suppressInitialFocus {
+                    // Cursor stays on the top bar.
+                } else if let lastFocusedResultID,
                    cachedFiltered.contains(where: {
                        $0.typeScopedID == lastFocusedResultID
                    }) {
@@ -2327,6 +2332,10 @@ private struct SearchFilterChipStyle: ButtonStyle {
 // MARK: - قائمتي (My List: local list unified with Trakt watchlist)
 
 struct MyListView: View {
+    /// Build 56: opened by resting on قائمتي — do not
+    /// claim the first title until the user presses
+    /// down himself.
+    var suppressInitialFocus = false
     @EnvironmentObject private var store: AppStore
     /// Default focus: first poster; restored after detail.
     @FocusState private var focusedItemID: String?
@@ -2428,7 +2437,9 @@ struct MyListView: View {
                     // Restore the last poster after detail;
                     // first entry lands on the first poster.
                     Task { @MainActor in
-                        if let lastFocusedItemID,
+                        if suppressInitialFocus {
+                            // Cursor stays on the top bar.
+                        } else if let lastFocusedItemID,
                            items.contains(where: {
                                $0.typeScopedID
                                    == lastFocusedItemID

@@ -1036,6 +1036,13 @@ struct RootView: View {
     /// every page passed (same pattern as Settings
     /// sidebar preview). Resting on an item opens it.
     @State private var chromePreviewWork: DispatchWorkItem?
+    /// Build 56: section opened by RESTING on the top
+    /// bar (not OK). Its page must not claim focus —
+    /// the cursor stays on the bar until the user
+    /// presses down himself (بحث keyboard / قائمتي
+    /// first title / الإعدادات first option were
+    /// stealing it). Cleared on any OK press entry.
+    @State private var restOpenedSection: AppSection?
     /// Home claims initial focus (hero banner) exactly once per
     /// launch; returning to Home from another section keeps
     /// focus in the chrome the user is navigating.
@@ -1105,6 +1112,8 @@ struct RootView: View {
     private var diagScrollCode = ""
     @AppStorage("wamdaDiagTrailer")
     private var diagTrailerCode = ""
+    @AppStorage("wamdaDiagContinue")
+    private var diagContinueCode = ""
     /// Title/detail page on screen: the clock hides there and
     /// ONLY there. A COUNT, not a Bool: similar titles stack
     /// a second DetailView over the first, and appear/
@@ -1272,6 +1281,7 @@ struct RootView: View {
                         else { return }
                         target = parsed
                     }
+                    restOpenedSection = nil
                     section = target
                     // Single focus owner on Settings/Add-ons
                     // entry: SettingsView's sidebar claims focus
@@ -1477,6 +1487,9 @@ struct RootView: View {
                     Text("trailer: "
                         + (diagTrailerCode.isEmpty
                             ? "-" : diagTrailerCode))
+                    Text("continue: "
+                        + (diagContinueCode.isEmpty
+                            ? "-" : diagContinueCode))
                 }
                 .font(.system(size: 20, design: .monospaced))
                 .foregroundColor(.white)
@@ -1820,7 +1833,9 @@ struct RootView: View {
             // non-nil while Settings (sidebar owns focus) or
             // the launch picker is up, however it got set.
             if newValue != nil,
-               section == .settings || showLaunchProfilePicker {
+               (section == .settings
+                && restOpenedSection != .settings)
+                || showLaunchProfilePicker {
                 chromeFocus = nil
                 return
             }
@@ -1856,11 +1871,9 @@ struct RootView: View {
                           !detailPageVisible,
                           !showLaunchProfilePicker
                     else { return }
-                    // Settings sidebar owns focus on entry;
-                    // resign chrome first (press path parity).
-                    if target == .settings {
-                        chromeFocus = nil
-                    }
+                    // Build 56: resting opens the page
+                    // WITHOUT surrendering chrome focus.
+                    restOpenedSection = target
                     section = target
                 }
                 chromePreviewWork = work
@@ -2109,7 +2122,8 @@ struct RootView: View {
     /// while the splash is still up, so a deferred/stale
     /// claim can never fight the real owner.
     private func claimChromeFocus(_ target: String) {
-        guard section != .settings,
+        guard section != .settings
+                || restOpenedSection == .settings,
               !showLaunchProfilePicker,
               navPath.isEmpty,
               !store.settings.splashEnabled || introGateDone
@@ -2287,13 +2301,19 @@ struct RootView: View {
                                 && !pickerSlideSettled))
             case .series, .movies:
                 EmptyView()
-            case .search: SearchView()
-            case .myList: MyListView()
+            case .search:
+                SearchView(suppressInitialFocus:
+                    restOpenedSection == .search)
+            case .myList:
+                MyListView(suppressInitialFocus:
+                    restOpenedSection == .myList)
             case .calendar: CalendarView()
             case .settings:
                 SettingsView(initialSection:
                     (store.requestedSettingsSection == "addons"
-                     || store.addons.isEmpty) ? .addons : .profiles)
+                     || store.addons.isEmpty) ? .addons : .profiles,
+                    suppressInitialFocus:
+                        restOpenedSection == .settings)
             }
         }
     }
@@ -2547,6 +2567,7 @@ struct RootView: View {
             // update exited before Settings appeared
             // (breadcrumb press:settings, no section mark).
             DispatchQueue.main.async {
+                restOpenedSection = nil
                 if item == .settings { chromeFocus = nil }
                 section = item
             }
@@ -2684,6 +2705,7 @@ struct RootView: View {
             // update exited before Settings appeared
             // (breadcrumb press:settings, no section mark).
             DispatchQueue.main.async {
+                restOpenedSection = nil
                 if item == .settings { chromeFocus = nil }
                 section = item
             }

@@ -532,6 +532,37 @@ final class AppStore: ObservableObject {
         self.profiles = loadedProfiles.map {
             Self.prunedProfile($0)
         }
+        // Build 56 (Rakan, one time only): wipe the
+        // main account's WATCH HISTORY as if nothing
+        // was ever watched — progress, watched marks,
+        // sessions, continue items and hides. List,
+        // settings, add-ons and other accounts are
+        // untouched. The flag makes it run exactly
+        // once; a fresh install has nothing to wipe.
+        var build56WipedHistory = false
+        if !defaults.bool(
+            forKey: "wamda.build56HistoryWipeDone") {
+            build56WipedHistory = true
+            defaults.set(true,
+                forKey: "wamda.build56HistoryWipeDone")
+            if let index = self.profiles.firstIndex(
+                where: {
+                    $0.name == "راكان" && !$0.isKidsProfile
+                }) ?? self.profiles.indices.first {
+                self.profiles[index].watchedVideoIDs = []
+                self.profiles[index].progress = [:]
+                self.profiles[index].progressUpdatedAt = [:]
+                self.profiles[index].progressSeconds = [:]
+                self.profiles[index].progressDurations = [:]
+                self.profiles[index].continueItems = []
+                self.profiles[index].hiddenContinue = [:]
+                self.profiles[index].watchHistory = []
+                var manualOff = loadManualWatchedOff()
+                manualOff.removeValue(
+                    forKey: self.profiles[index].id)
+                saveManualWatchedOff(manualOff)
+            }
+        }
         // Build 50: Trakt has ONE owner profile — the
         // main account named «راكان» (Rakan's decision),
         // sticky once stored, fallback first profile.
@@ -560,6 +591,12 @@ final class AppStore: ObservableObject {
         // during init/migration can never write defaults over the
         // stored data (item 16).
         isPersistenceArmed = true
+        if build56WipedHistory {
+            // Land the wipe durably now: the flag is
+            // already set, so a kill before the first
+            // coalesced flush must not lose the wipe.
+            flushPersistence(forceRotation: true)
+        }
         // Home rows for every enabled add-on, every profile
         // (item 18): rows used to be created only for the profile
         // active at import time, so switching profile (or an
@@ -1457,6 +1494,14 @@ final class AppStore: ObservableObject {
             return
         }
         updateProfile(id: profileID) { profile in
+            // Build 56: new playback cancels any old
+            // manual hide for this title. A stale/future
+            // hiddenContinue stamp made the row vanish
+            // forever however much was watched after.
+            let hideSuffix = "|" + (metaID
+                ?? identity?.localMetaID ?? videoID)
+            profile.hiddenContinue = profile.hiddenContinue
+                .filter { !$0.key.hasSuffix(hideSuffix) }
             if clamped <= 0 || clamped >= 0.95 {
                 // Finished/reset: progress and the continue row
                 // go together. The old code stored >=0.95
@@ -2089,6 +2134,11 @@ final class AppStore: ObservableObject {
         guard !isGuestMode, seconds.isFinite,
               seconds >= 20 || completed else { return }
         updateActiveProfile { profile in
+            // Build 56: a real session also cancels an
+            // old manual hide (see applyProgress).
+            let hideSuffix = "|" + (metaID ?? videoID)
+            profile.hiddenContinue = profile.hiddenContinue
+                .filter { !$0.key.hasSuffix(hideSuffix) }
             profile.watchHistory.append(WatchEvent(
                 videoID: videoID, metaID: metaID ?? videoID,
                 type: type,
@@ -3543,11 +3593,21 @@ final class AppStore: ObservableObject {
     /// True when the title is currently shown in Continue Watching.
     func isInContinueWatching(type: String, metaID: String) -> Bool {
         let profile = activeProfile
+        // Build 56: synthesized next-episode entries
+        // have no continueItem/progress of their own —
+        // watched/session evidence counts too, so the
+        // long-press «إزالة من أكمل المشاهدة» appears
+        // on every card the row actually shows.
         let started = profile.continueItems.contains {
             $0.metaID == metaID && $0.type.lowercased() == type.lowercased()
                 && $0.progress > 0 && $0.progress < 0.95
-        } || (profile.progress[metaID] ?? 0) > 0
-            && profile.library.contains { $0.metaID == metaID }
+        } || ((profile.progress[metaID] ?? 0) > 0
+            && profile.library.contains { $0.metaID == metaID })
+            || profile.watchHistory.contains {
+                $0.metaID == metaID }
+            || profile.watchedVideoIDs.contains {
+                $0 == metaID
+                    || $0.hasPrefix(metaID + ":") }
         return started
             && !profile.isHiddenFromContinue(type: type, metaID: metaID)
     }
