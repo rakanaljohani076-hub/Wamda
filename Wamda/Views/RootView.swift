@@ -1426,6 +1426,7 @@ struct RootView: View {
         }
         .overlay(alignment: clockAlignment) {
             if store.settings.showClock, !detailPageVisible,
+               store.settings.navigationStyle != .topBar,
                !(store.cinemaModeActive && store.isPlaybackActive) {
                 // minuteTick read: recompute effective theme hourly
                 let _ = minuteTick
@@ -2422,9 +2423,10 @@ struct RootView: View {
         HStack(spacing: 0) {
             // Build 54: the same elements/logo/order,
             // now inside one glass capsule (visual only).
-            // The capsule hugs the cluster; the Spacer
-            // outside it takes the row's spare width, so
-            // nothing inside can stretch (build 46 rule).
+            // Build 55: the capsule sits at the top of
+            // the banner, horizontally centred; the
+            // cluster inside is fixed-size so nothing
+            // can stretch (build 46 rule).
             HStack(spacing: 14) {
                 profileCircle
                 logoButton
@@ -2441,8 +2443,26 @@ struct RootView: View {
             .padding(.horizontal, 26)
             .padding(.vertical, 10)
             .wamdaGlassCapsule()
-            Spacer(minLength: 0)
+            .overlay(alignment: .bottomLeading) {
+                // Clock stays under the profile picture
+                // (capsule leading edge + its 26pt
+                // padding = profile start), following
+                // the centred capsule (build 55).
+                if store.settings.showClock,
+                   !detailPageVisible,
+                   !(store.cinemaModeActive
+                       && store.isPlaybackActive) {
+                    clockView
+                        .frame(width: 48)
+                        .environment(\.layoutDirection,
+                                     .leftToRight)
+                        .padding(.leading, 26)
+                        .offset(y: 52)
+                        .allowsHitTesting(false)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .center)
         .frame(minHeight: 64)
         .padding(.horizontal, 60)
         .padding(.top, 30)

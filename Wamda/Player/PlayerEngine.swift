@@ -1497,7 +1497,7 @@ private final class CappedDownloadDelegate: NSObject,
         if self.data.count > maxBytes {
             // Over cap mid-download: stop the transfer now.
             dataTask.cancel()
-            finish(Data(data.prefix(maxBytes)))
+            finish(Data(self.data.prefix(maxBytes)))
         }
     }
 
@@ -1878,9 +1878,29 @@ enum BestSubtitlePipeline {
     /// can never compete with playback for long.
     static func downloadCues(urlString: String) async
         -> [SubtitleCueTiming]? {
+        // Build 55: some add-on hosts reject Range or
+        // header-less requests while the engine (its
+        // own downloader) displays the file fine — a
+        // failed/short first attempt retries once
+        // without Range before any verdict.
+        if let data = await downloadCapped(
+            urlString: urlString, maxBytes: 3_200_000,
+            timeout: 8, rangeBytes: 3_145_728) {
+            let cues = parseCues(data: data)
+            if cues.count >= 10 { return cues }
+            if let retry = await downloadCapped(
+                urlString: urlString,
+                maxBytes: 3_200_000, timeout: 12,
+                rangeBytes: nil) {
+                let retryCues = parseCues(data: retry)
+                return retryCues.count > cues.count
+                    ? retryCues : cues
+            }
+            return cues
+        }
         guard let data = await downloadCapped(
             urlString: urlString, maxBytes: 3_200_000,
-            timeout: 8, rangeBytes: 3_145_728)
+            timeout: 12, rangeBytes: nil)
         else { return nil }
         return parseCues(data: data)
     }
@@ -1897,6 +1917,9 @@ enum BestSubtitlePipeline {
         else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        request.setValue("Wamda/0.2.8 (tvOS)",
+                         forHTTPHeaderField: "User-Agent")
         if let rangeBytes {
             request.setValue("bytes=0-\(rangeBytes - 1)",
                              forHTTPHeaderField: "Range")
@@ -2446,12 +2469,14 @@ enum BestSubtitlePipeline {
                 analysed[index].sanityScore = sanityScore(
                     cues: cues, duration: duration)
                 for reference in references
-                where reference.cues.count >= 20
+                where reference.cues.count >= 12
                     && url != reference.url {
                     guard let result = correlate(
                         candidate: cues,
                         reference: reference.cues,
-                        playhead: playhead) else {
+                        playhead: playhead,
+                        windowReference:
+                            reference.isEmbedded) else {
                         continue
                     }
                     analysed[index].referenceResults.append(
@@ -2617,10 +2642,16 @@ enum BestSubtitlePipeline {
     static func correlate(
         candidate: [SubtitleCueTiming],
         reference: [SubtitleCueTiming],
-        playhead: Double
+        playhead: Double,
+        windowReference: Bool = false
     ) -> (score: Double, offset: Double, slope: Double,
           span: Double, pairs: Int)? {
-        guard candidate.count >= 20, reference.count >= 20
+        // Build 55: an embedded-English WINDOW reference
+        // is a harvested slice, not a full file — 12+
+        // cues can measure when prominence, background
+        // and quarter-coverage gates below all pass.
+        guard candidate.count >= 20,
+              reference.count >= (windowReference ? 12 : 20)
         else { return nil }
         let candOnsets = candidate.map(\.start).sorted()
         let refOnsets = reference.map(\.start).sorted()
@@ -2723,12 +2754,12 @@ enum BestSubtitlePipeline {
             return pairs
         }
         var pairs = matchedPairs(at: roughOffset)
-        guard pairs.count >= 15 else { return nil }
+        guard pairs.count >= 12 else { return nil }
         let matchedDiffs = pairs.map { $0.cand - $0.ref }
             .sorted()
         let medianOffset = matchedDiffs[matchedDiffs.count / 2]
         pairs = matchedPairs(at: medianOffset)
-        guard pairs.count >= 15 else { return nil }
+        guard pairs.count >= 12 else { return nil }
 
         // Two-sided coverage; candidate denominator is
         // only the cues inside the reference window, so
@@ -2741,14 +2772,45 @@ enum BestSubtitlePipeline {
             / Double(max(candidateInWindow, 1))
         let referenceCoverage = Double(pairs.count)
             / Double(refOnsets.count)
-        let rawScore = candidateCoverage + referenceCoverage > 0
-            ? 2 * candidateCoverage * referenceCoverage
-                / (candidateCoverage + referenceCoverage)
-            : 0
+        // Build 55: for a harvested window the harmonic
+        // mean punishes a sparse/SDH-thinned reference
+        // (candidate cues in-window far outnumber it),
+        // so the window score is reference coverage;
+        // chance is excluded by prominence/background
+        // plus outer-quarter coverage — a different cut
+        // matches only one side of the window and its
+        // unmatched quarter caps the score.
+        let rawScore = windowReference
+            ? referenceCoverage
+            : (candidateCoverage + referenceCoverage > 0
+                ? 2 * candidateCoverage
+                    * referenceCoverage
+                    / (candidateCoverage
+                        + referenceCoverage)
+                : 0)
+        let windowSpan = refLast - refFirst
+        func quarterCoverage(
+            _ from: Double, _ to: Double) -> Double {
+            let denominator = refOnsets.filter {
+                $0 >= from && $0 < to
+            }.count
+            guard denominator > 0 else { return 1 }
+            let matched = pairs.filter {
+                $0.ref >= from && $0.ref < to
+            }.count
+            return Double(matched) / Double(denominator)
+        }
+        let quartersOK = !windowReference
+            || (quarterCoverage(
+                    refFirst, refFirst + windowSpan / 4)
+                    >= 0.30
+                && quarterCoverage(
+                    refFirst + 3 * windowSpan / 4,
+                    refLast + 1) >= 0.30)
         // A peak that does not stand out from chance is
         // not a measurement, whatever the raw coverage.
         let score = prominence >= 1.35
-            && backgroundRatio >= 1.8
+            && backgroundRatio >= 1.8 && quartersOK
             ? rawScore : min(rawScore, 0.34)
         let span = (pairs.last?.ref ?? 0)
             - (pairs.first?.ref ?? 0)
@@ -3043,8 +3105,10 @@ final class PlayerBookkeeping {
     // 9 close, 10 skip pill, 11 hidden anchor.
     var lastBarFocus: Int? = nil
     /// Last transport-bar button landed on (build 53):
-    /// Down from timeline returns here; first use 14.
-    var lastTransportFocus: Int = 14
+    /// Down from timeline returns here. Build 55:
+    /// first use is the middle slot (8, subtitles),
+    /// never an extreme end.
+    var lastTransportFocus: Int = 8
     /// Focus value held before the skip pill took focus;
     /// restored when the pill hides (never zero-forced).
     var preSkipFocus: Int? = nil
@@ -3230,6 +3294,10 @@ struct PlayerView: View {
         case offsetUnsupported
     }
     @State private var subtitleToast: SubtitleSyncToast? = nil
+    /// Build 55 diagnostic code appended to a failed
+    /// sync toast (REFSPAN/DL0/WEAK/…) so a device
+    /// screenshot names the exact gate that failed.
+    @State private var subtitleSyncReason: String? = nil
     @State private var subtitleToastTask: Task<Void, Never>?
     @State private var subtitleSyncAttempted = false
     @State private var embeddedSubtitleLabels: [String] = []
@@ -4399,6 +4467,21 @@ struct PlayerView: View {
                         [0, 4, 5, 7, 8, 12, 13, 14]
                             .contains($0) ? $0 : nil
                     }
+                // Build 55: claim the restore slot in
+                // the SAME transaction that unhides the
+                // chrome, so no geometric landing on an
+                // extreme button can flash first. The
+                // async pass below stays as a backup
+                // only if focus is still nowhere.
+                if activeSkipSegment != nil,
+                   skipPillIsManual(activeSkipSegment!),
+                   !menuOpen, !showSubtitlePanel,
+                   subtitlePickerSnapshot == nil,
+                   !subtitlePickerPending {
+                    takeSkipFocus()
+                } else {
+                    playerFocus = restore ?? 0
+                }
                 DispatchQueue.main.async {
                     guard controlsVisible, !isExiting,
                           playerFocus == 11
@@ -5962,29 +6045,40 @@ struct PlayerView: View {
         generation: Int,
         allowSwap: Bool
     ) async {
-        func finish(_ outcome: SubtitleSyncToast) {
+        func finish(_ outcome: SubtitleSyncToast,
+                    reason: String? = nil) {
             guard generation == playbackGeneration,
                   !isExiting else { return }
+            subtitleSyncReason =
+                outcome == .failed ? reason : nil
             showSubtitleToast(outcome)
         }
-        let fetchStartedAt = Date()
         let duration = durationSeconds
         let playhead = currentSeconds
 
-        // References (build 54): embedded English
+        // References (build 55): embedded English
         // first — harvested on the secondary track,
-        // same release as the video. Give the harvest
-        // a bounded window to accumulate a usable span
-        // when an English embedded track exists.
-        func embeddedReferenceReady() -> Bool {
-            guard embeddedEnglishCues.count >= 25,
-                  let first = embeddedEnglishCues.first,
+        // same release as the video. Build 54 demanded
+        // a 240 s harvest span after an 8 s wait, which
+        // no real-time harvest can reach, so every
+        // add-on file failed before measurement. Now
+        // the wait polls while playback advances until
+        // a measurable window exists (20+ cues over
+        // 120+ s), bounded by playhead advance and
+        // wall clock; the provisional file keeps
+        // playing and the toast stays «جاري الموازنة».
+        func embeddedSpan() -> Double {
+            guard let first = embeddedEnglishCues.first,
                   let last = embeddedEnglishCues.last
-            else { return false }
-            return last.start - first.start >= 240
+            else { return 0 }
+            return last.start - first.start
         }
-        let hasEmbeddedEnglish = embeddedSubtitleLabels
-            .contains { label in
+        func embeddedReferenceReady() -> Bool {
+            embeddedEnglishCues.count >= 20
+                && embeddedSpan() >= 120
+        }
+        func hasEmbeddedEnglish() -> Bool {
+            embeddedSubtitleLabels.contains { label in
                 let external = request.subtitles.contains {
                     BestSubtitlePipeline
                         .labelMatchesTrackName(
@@ -5994,17 +6088,53 @@ struct PlayerView: View {
                     && wamdaLanguageMatches(
                         label, preferred: "en")
             }
-        if hasEmbeddedEnglish {
-            for _ in 0..<40
-            where !embeddedReferenceReady() {
-                if Task.isCancelled
-                    || generation != playbackGeneration {
-                    return
-                }
-                try? await Task.sleep(
-                    nanoseconds: 200_000_000)
-            }
         }
+        let waitStartedAt = Date()
+        var lastHarvestCount = embeddedEnglishCues.count
+        var lastHarvestGrowthAt = Date()
+        while !embeddedReferenceReady() {
+            if Task.isCancelled
+                || generation != playbackGeneration
+                || isExiting {
+                return
+            }
+            let wall = Date()
+                .timeIntervalSince(waitStartedAt)
+            let advanced = currentSeconds - playhead
+            // No embedded English and none harvested:
+            // a short grace for labels to publish, then
+            // external references are the only hope.
+            if !hasEmbeddedEnglish(),
+               embeddedEnglishCues.isEmpty, wall > 15 {
+                break
+            }
+            if wall > 360 || advanced > 300 { break }
+            // Dead harvest (secondary track dropped):
+            // no new cues for 45 s while playing means
+            // waiting longer proves nothing — measure
+            // what exists and report the reason code.
+            if embeddedEnglishCues.count
+                != lastHarvestCount {
+                lastHarvestCount =
+                    embeddedEnglishCues.count
+                lastHarvestGrowthAt = Date()
+            } else if !isPaused, wall > 45,
+                      Date().timeIntervalSince(
+                          lastHarvestGrowthAt) > 45 {
+                break
+            }
+            // Harvest already measurable at the lower
+            // tier and playback is paused (it cannot
+            // grow): measure what exists.
+            if isPaused,
+               embeddedEnglishCues.count >= 12,
+               embeddedSpan() >= 50 {
+                break
+            }
+            try? await Task.sleep(
+                nanoseconds: 500_000_000)
+        }
+        let fetchStartedAt = Date()
         // External English fallback from the full list
         // already fetched. Re-asking the same add-ons
         // with the same config cannot create English
@@ -6038,7 +6168,7 @@ struct PlayerView: View {
         // but a fetch that drags past 30 s reports
         // failure instead of swapping mid-scene.
         guard Date().timeIntervalSince(fetchStartedAt)
-            <= 30 else { finish(.failed); return }
+            <= 30 else { finish(.failed, reason: "TIMEOUT"); return }
         // Promote references that actually downloaded
         // and parsed; dead picks waste no slot.
         references.sort { a, b in
@@ -6057,7 +6187,11 @@ struct PlayerView: View {
         var referenceInputs: [(url: String?,
                                cues: [SubtitleCueTiming],
                                isEmbedded: Bool)] = []
-        if embeddedReferenceReady() {
+        // Measurable tier (build 55): even a window
+        // short of the ready tier is measured; the
+        // verdict gates decide, not acquisition.
+        if embeddedEnglishCues.count >= 12,
+           embeddedSpan() >= 50 {
             referenceInputs.append(
                 (url: nil, cues: embeddedEnglishCues,
                  isEmbedded: true))
@@ -6079,7 +6213,7 @@ struct PlayerView: View {
         else { return }
         guard let best = analysed.max(
             by: { $0.finalScore < $1.finalScore })
-        else { finish(.failed); return }
+        else { finish(.failed, reason: "DL0"); return }
         let provisionalAnalysis = analysed.first {
             $0.subtitle.url == provisional.url
         }
@@ -6094,29 +6228,61 @@ struct PlayerView: View {
         func strongInfo(
             _ analysis: SubtitleCandidateAnalysis
         ) -> (strong: Bool, measured: Bool,
-              offset: Double, driftRate: Double) {
+              offset: Double, driftRate: Double,
+              reason: String?) {
             let results = analysis.referenceResults
             let measured = !results.isEmpty
             func usable(
                 _ result: SubtitleReferenceResult
             ) -> Bool {
-                result.score >= 0.45
-                    && result.pairs >= 25
-                    && result.span >= 240
-                    && result.offset.isFinite
+                // Build 55 tiered gates: a harvested
+                // embedded window measures at 12+ pairs
+                // over 50+ s (prominence/background/
+                // quarter gates already inside the
+                // score); a full external file keeps
+                // the strict 25/240 gate. A weak
+                // embedded result no longer vetoes a
+                // strong external agreement.
+                guard result.offset.isFinite,
+                      result.score >= 0.45 else {
+                    return false
+                }
+                return result.isEmbedded
+                    ? result.pairs >= 12
+                        && result.span >= 50
+                    : result.pairs >= 25
+                        && result.span >= 240
             }
-            // Embedded English is ground truth for this
-            // release: if it measured and did not pass,
-            // no external file can overrule it.
-            if let embedded = results.first(
-                where: { $0.isEmbedded }),
-               !usable(embedded) {
-                return (false, measured, 0, 0)
+            // Truncated candidate: timing can match an
+            // early window while the file ends long
+            // before the episode does.
+            if duration > 600,
+               let lastCue = analysis.cues.last,
+               lastCue.end < duration - 300 {
+                return (false, measured, 0, 0, "TRUNC")
             }
             let usableResults = results.filter(usable)
-            guard analysis.isUsable,
-                  let primary = usableResults.first
-            else { return (false, measured, 0, 0) }
+            guard analysis.isUsable else {
+                return (false, measured, 0, 0,
+                        analysis.downloaded
+                            ? "PARSE" : "DL0")
+            }
+            guard let primary = usableResults.first
+            else {
+                if results.isEmpty {
+                    return (false, measured, 0, 0,
+                            referenceInputs.isEmpty
+                                ? "REF0 \(embeddedEnglishCues.count)/\(Int(embeddedSpan()))"
+                                : "WEAK0")
+                }
+                let bestResult = results.max {
+                    $0.score < $1.score
+                }
+                let detail = bestResult.map {
+                    "WEAK \(Int($0.score * 100))/\($0.pairs)/\(Int($0.span))"
+                } ?? "WEAK"
+                return (false, measured, 0, 0, detail)
+            }
             // Until two valid references agree: when a
             // second usable reference exists, at least
             // two must agree on offset; a strong
@@ -6128,12 +6294,12 @@ struct PlayerView: View {
             }
             if usableResults.count >= 2,
                agreeing.count < 2 {
-                return (false, measured, 0, 0)
+                return (false, measured, 0, 0, "DISAGREE")
             }
             if usableResults.contains(where: {
                 abs($0.offset - primary.offset) > 1.5
             }) {
-                return (false, measured, 0, 0)
+                return (false, measured, 0, 0, "DISAGREE")
             }
             let offset = agreeing.map(\.offset)
                 .reduce(0, +) / Double(agreeing.count)
@@ -6142,8 +6308,8 @@ struct PlayerView: View {
             guard abs(offset)
                     <= Double(SubtitleOffsetStore.capMs)
                         / 1000
-            else { return (false, measured, 0, 0) }
-            return (true, measured, offset, 0)
+            else { return (false, measured, 0, 0, "CAP") }
+            return (true, measured, offset, 0, nil)
         }
 
         // The viewer may have chosen a file / track
@@ -6153,10 +6319,10 @@ struct PlayerView: View {
         if allowSwap {
             guard chosenSubtitleURL == nil,
                   subtitleSelectionName == provisional.trackName
-            else { finish(.failed); return }
+            else { finish(.failed, reason: "MANUAL"); return }
         } else {
             guard chosenSubtitleURL == provisional.url
-            else { finish(.failed); return }
+            else { finish(.failed, reason: "MANUAL"); return }
         }
 
         // Winner: a strong candidate beats a non-strong
@@ -6201,7 +6367,7 @@ struct PlayerView: View {
         // this exact file's saved entry / manual stamp.
         resetSubtitleOffset(external: winner.subtitle)
         guard swapActive else {
-            finish(.failed)
+            finish(.failed, reason: "ACTIVE0")
             return
         }
 
@@ -6226,7 +6392,7 @@ struct PlayerView: View {
                 // entry or zero — nothing inherited.
                 subtitleDriftRate = 0
             }
-            finish(.failed)
+            finish(.failed, reason: info.reason)
             return
         }
 
@@ -6351,8 +6517,12 @@ struct PlayerView: View {
                 "ترجمة مدمجة — ما تحتاج مزامنة",
                 "Embedded subtitles — no sync needed")
         case .failed:
-            return store.tr(
+            let base = store.tr(
                 "فشلت المزامنة", "Subtitle sync failed")
+            if let subtitleSyncReason {
+                return base + " · " + subtitleSyncReason
+            }
+            return base
         case .offsetUnsupported:
             return store.tr(
                 "المشغّل السريع ما يطبق إزاحة الترجمة — الإزاحة تشتغل في مشغّل الريمكس",
@@ -8344,20 +8514,41 @@ struct PlayerBarPill: View {
         .foregroundColor(.white)
         .frame(minWidth: 72, minHeight: 72)
         .padding(.horizontal, isFocused ? 24 : 0)
+        // Build 55 material only — same shape, size
+        // and order: a vertical glass gradient with a
+        // top gloss sheen and a bright top rim, so the
+        // pill reads as lit glass IN the scene instead
+        // of a flat printed sticker. No blur (perf),
+        // no glow.
         .background(
-            isFocused
-                ? Color(red: 0.85, green: 0.07, blue: 0.12)
-                    .opacity(0.96)
-                : Color.black.opacity(0.78),
+            LinearGradient(
+                colors: isFocused
+                    ? [Color(red: 0.96, green: 0.22,
+                             blue: 0.26).opacity(0.97),
+                       Color(red: 0.72, green: 0.04,
+                             blue: 0.09).opacity(0.97)]
+                    : [Color.white.opacity(0.22),
+                       Color.black.opacity(0.62)],
+                startPoint: .top, endPoint: .bottom),
             in: Capsule())
+        .overlay(
+            Capsule()
+                .fill(LinearGradient(
+                    colors: [Color.white.opacity(
+                                isFocused ? 0.38 : 0.30),
+                             Color.white.opacity(0.02)],
+                    startPoint: .top,
+                    endPoint: .center))
+                .padding(1.5)
+                .allowsHitTesting(false))
         .overlay(Capsule().stroke(
-            Color.white.opacity(isFocused ? 0.22 : 0.16),
+            LinearGradient(
+                colors: [Color.white.opacity(0.55),
+                         Color.white.opacity(0.08)],
+                startPoint: .top, endPoint: .bottom),
             lineWidth: 1))
-        // No red glow (build 52): a small neutral
-        // shadow only, so the pill sits IN the scene
-        // instead of looking printed over it.
-        .shadow(color: .black.opacity(0.45),
-                radius: 6, y: 2)
+        .shadow(color: .black.opacity(0.40),
+                radius: 10, y: 4)
         .animation(.easeOut(duration: 0.22), value: isFocused)
     }
 }
@@ -8605,7 +8796,7 @@ struct RemuxPlayerView: View {
     /// the host — a value snapshot stayed at the
     /// initial 14 and Down flashed Episodes before a
     /// later restore landed on the real last button.
-    var lastTransportFocus: () -> Int = { 14 }
+    var lastTransportFocus: () -> Int = { 8 }
     /// Manual skip pill currently showing (host): the
     /// timeline's Up move lands on it (focus 10) instead
     /// of jumping past it to Close, so the pill is
@@ -9341,6 +9532,9 @@ struct RemuxPlayerView: View {
             hasFirstFrame = false
             loadError = nil
             didReportFailure = false
+            referenceTrackID = nil
+            referenceCuesByOnset = [:]
+            onEmbeddedEnglishCues([])
             engineSurfaceGeneration += 1
             return
         }
@@ -9367,7 +9561,8 @@ struct RemuxPlayerView: View {
             activeSubtitleID = engine.activeSubtitleTrackIndex
             loadCompleted = true
             armEmbeddedEnglishReference(
-                engine, tracks: engine.subtitleTracks)
+                engine, tracks: engine.subtitleTracks,
+                force: true)
             loadStartOverride = nil
             isRecoveringAudioSwitch = false
             if resumePausedAfterRecovery {
@@ -9507,6 +9702,9 @@ struct RemuxPlayerView: View {
         audioSwitchStartedAt = nil
         audioSwitchWasPaused = false
         reassertDesiredSubtitle(engine)
+        armEmbeddedEnglishReference(
+            engine, tracks: engine.subtitleTracks,
+            force: true)
         // Re-arm both watchdog deadlines from the settled
         // switch: the reload may have reset the first-frame
         // latch, and the original load start is long past.
@@ -9932,8 +10130,13 @@ struct RemuxPlayerView: View {
     /// preferred over SDH/forced; external add-on
     /// tracks (name == trackName) are excluded.
     private func armEmbeddedEnglishReference(
-        _ engine: AetherEngine, tracks: [TrackInfo]) {
-        guard referenceTrackID == nil,
+        _ engine: AetherEngine, tracks: [TrackInfo],
+        force: Bool = false) {
+        // Build 55: force re-arms after a reload/audio
+        // switch, which can silently drop the engine's
+        // secondary selection while referenceTrackID
+        // stayed set and blocked every later arm.
+        guard force || referenceTrackID == nil,
               loadCompleted, !didStopEngine else { return }
         let externalNames = Set(
             request.subtitles.map(\.trackName))
@@ -9951,6 +10154,12 @@ struct RemuxPlayerView: View {
                 $0.name + " "
                     + ($0.language ?? ""))
         }) ?? english.first else { return }
+        if referenceTrackID != pick.id {
+            // Different track than the harvested one:
+            // its cues are a different reference.
+            referenceCuesByOnset = [:]
+            onEmbeddedEnglishCues([])
+        }
         referenceTrackID = pick.id
         engine.selectSecondarySubtitleTrack(index: pick.id)
     }
@@ -10500,12 +10709,14 @@ struct RemuxPlayerView: View {
                 let lastButton = lastTransportFocus()
                 if lastButton == 4,
                    onNextEpisode == nil {
-                    playerFocus.wrappedValue = 14
+                    // Next disabled: nearest slot, not
+                    // an extreme end (build 55).
+                    playerFocus.wrappedValue = 13
                 } else if [12, 4, 13, 8, 5, 7, 14]
                     .contains(lastButton) {
                     playerFocus.wrappedValue = lastButton
                 } else {
-                    playerFocus.wrappedValue = 14
+                    playerFocus.wrappedValue = 8
                 }
             @unknown default:
                 break
