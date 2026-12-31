@@ -6227,6 +6227,11 @@ struct PlayerView: View {
                embeddedEnglishCues.isEmpty, wall > 15 {
                 break
             }
+            // Manual sync must not wait minutes for a
+            // harvest, especially while paused (it cannot
+            // grow). Measure existing/external refs now.
+            if !allowSwap, isPaused { break }
+            if !allowSwap, wall > 25 { break }
             if wall > 360 || advanced > 300 { break }
             // Dead harvest (secondary track dropped):
             // no new cues for 45 s while playing means
@@ -6415,9 +6420,12 @@ struct PlayerView: View {
                agreeing.count < 2 {
                 return (false, measured, 0, 0, "DISAGREE")
             }
-            if usableResults.contains(where: {
-                abs($0.offset - primary.offset) > 1.5
-            }) {
+            // A third disagreeing reference does not veto
+            // an agreeing pair (embedded + one external).
+            if agreeing.count < 2,
+               usableResults.contains(where: {
+                   abs($0.offset - primary.offset) > 1.5
+               }) {
                 return (false, measured, 0, 0, "DISAGREE")
             }
             let offset = agreeing.map(\.offset)
@@ -6888,10 +6896,11 @@ struct PlayerView: View {
                 BestSubtitlePipeline.labelMatchesTrackName(
                     label, $0.trackName)
             }
+            // Lock embedded unless Arabic is positively
+            // identified; unknown/codec-only labels and
+            // unmatched add-on labels are not Arabic proof.
             return !external
-                && (BestSubtitlePipeline.isArabicText(label)
-                    || BestSubtitlePipeline
-                        .isUnknownLanguageText(label))
+                && BestSubtitlePipeline.isArabicText(label)
         }
     }
 

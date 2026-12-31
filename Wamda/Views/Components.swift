@@ -1877,15 +1877,15 @@ struct PosterRow: View {
                     // row's trailing end in RTL and leading end
                     // in LTR.
                     .padding(.leading, WamdaMetrics.sideMargin
-                             + (isRTL ? 0 : leadingChromeInset))
-                    .padding(.trailing, WamdaMetrics.sideMargin
-                             + (isRTL ? leadingChromeInset : 0))
+                             + leadingChromeInset)
+                    .padding(.trailing,
+                             WamdaMetrics.sideMargin)
                     // Room for the glass glow + subtle scale so the
                     // focused poster is never clipped by the row.
                     .padding(.vertical, 16)
                 }
                 }
-                .environment(\.layoutDirection, .leftToRight)
+                .defaultScrollAnchor(.leading)
                 .frame(maxWidth: .infinity)
                 .focusSection()
             }

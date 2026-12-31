@@ -207,6 +207,7 @@ struct DetailView: View {
     /// episode's streams load and autoplay resolves, so
     /// dismissing the player never flashes this page.
     @State private var episodeTransitionCover = false
+    @State private var sourceSwitchInFlight = false
     /// Build 57: the continue-autoplay actually reached
     /// the player once (so leaving it pops Home, while
     /// a sources-panel detour stays manual-choice).
@@ -491,7 +492,59 @@ struct DetailView: View {
 
     private var bestStream: RankedStream? { cachedBest }
 
+    private var activeSeasonEpisode: String? {
+        guard let episode = activeVideo,
+              let season = episode.season,
+              let number = episode.episodeNumber
+        else { return nil }
+        return "\(season):\(number)"
+    }
+
+    /// Build 59: the exact source last played for THIS
+    /// episode/movie, from persisted identity. Beats
+    /// quality/chip/auto filters (it was the user's own
+    /// manual choice); only playability/debrid-provider
+    /// gates apply. Nil when absent or another episode.
+    private func exactLastSourcePick() -> RankedStream? {
+        let memory = store.serverMemory(metaID: preview.id)
+            ?? preview.resolvedIMDbID.flatMap {
+                store.serverMemory(metaID: $0)
+            }
+        guard let memory,
+              memory.lastSeasonEpisode
+                == activeSeasonEpisode,
+              memory.lastInfoHash != nil
+                || memory.lastStreamName != nil
+        else { return nil }
+        let debridOK = !DebridService.activeProviders(
+            preferred: store.settings.debridProvider)
+            .isEmpty
+        return rankedStreams.first { ranked in
+            guard ranked.addonID == memory.addonName
+                    || ranked.addonName == memory.addonName,
+                  ranked.stream.isPlayable
+                    || (ranked.stream.isDebridResolvable
+                        && debridOK)
+            else { return false }
+            if let hash = memory.lastInfoHash {
+                return ranked.stream.infoHash?
+                        .lowercased() == hash
+                    && ranked.stream.fileIdx
+                        == memory.lastFileIdx
+            }
+            let name = [ranked.stream.name,
+                        ranked.stream.title,
+                        ranked.stream.description]
+                .compactMap { $0 }
+                .joined(separator: "|").lowercased()
+            return name == memory.lastStreamName
+        }
+    }
+
     private func computeBestStream() -> RankedStream? {
+        if let exact = exactLastSourcePick() {
+            return exact
+        }
         // Build 43: quality ALWAYS wins and breaks
         // release/binge continuity. Continuity (same
         // bingeGroup as the previous episode, server
@@ -1195,6 +1248,7 @@ struct DetailView: View {
         _ rankedID: String, seconds: Double) {
         guard let ranked = displayedStreams.first(
             where: { $0.id == rankedID }) else { return }
+        sourceSwitchInFlight = true
         playback = nil
         playInFlight = false
         openSourcesPanel(returnEpisodeID: activeVideoID)
@@ -1240,7 +1294,7 @@ struct DetailView: View {
         -> (ranked: RankedStream, changed: Bool)? {
         let group = pendingPreviousSourceGroup
         let signature = pendingPreviousSourceSignature
-        let sameAvailable = displayedStreams.contains {
+        let sameAvailable = rankedStreams.contains {
             ranked in
             (group != nil && !group!.isEmpty
                 && ranked.stream.behaviorHints?
@@ -1257,9 +1311,14 @@ struct DetailView: View {
         // is unavailable — its add-on may not have
         // answered yet. Wait for the final load before
         // declaring a change.
-        if !final, pendingNextEpisodeAutoPlay,
-           (group != nil || signature != nil),
-           !sameAvailable {
+        if !final,
+           (group != nil || signature != nil
+            || exactLastSourcePick() == nil
+                && store.serverMemory(
+                    metaID: preview.id)?
+                    .lastStreamName != nil),
+           !sameAvailable,
+           exactLastSourcePick() == nil {
             return nil
         }
         if let best = bestStream {
@@ -1699,6 +1758,7 @@ struct DetailView: View {
         }
         .onChange(of: playback) { _, newValue in
             if newValue != nil {
+                sourceSwitchInFlight = false
                 stopTrailerPreview()
                 if autoPlayFromContinue {
                     continueAutoPlayStarted = true
@@ -1716,6 +1776,7 @@ struct DetailView: View {
                 if autoPlayFromContinue,
                    continueAutoPlayStarted,
                    !pendingAutoPlayNext,
+                   !sourceSwitchInFlight,
                    !episodeTransitionCover {
                     DispatchQueue.main.async {
                         dismiss()
@@ -4315,7 +4376,6 @@ struct DetailView: View {
                     // Poster grids scroll LTR like poster
                     // rows (focus geometry); the header above
                     // follows the UI language.
-                    .environment(\.layoutDirection, .leftToRight)
                     .focusSection()
                 } else if !similarLoaded {
                     HStack(spacing: 16) {
@@ -5190,7 +5250,16 @@ let subtitleLanguage = chosenSubtitle?.lang
             else { return }
             store.rememberServer(
                 metaID: preview.id, addonName: identity,
-                info: info, subtitleLanguage: subtitleLanguage)
+                info: info, subtitleLanguage: subtitleLanguage,
+                stream: stream,
+                seasonEpisode: episode.flatMap { ep in
+                    ep.season.flatMap { season in
+                        ep.episodeNumber.map {
+                            "\(season):\($0)"
+                        }
+                    }
+                },
+                alternateMetaID: preview.resolvedIMDbID)
         }
         playTask?.cancel()
         playTask = Task { @MainActor in

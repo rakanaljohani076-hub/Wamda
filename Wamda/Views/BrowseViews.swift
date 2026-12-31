@@ -1973,7 +1973,6 @@ struct SearchView: View {
                     .padding(.bottom, 40)
                     // LTR grid geometry (RTL focus fix, see
                     // PosterRow); card text stays RTL-aware.
-                    .environment(\.layoutDirection, .leftToRight)
                 }
                 .focusSection()
             }
@@ -2420,7 +2419,6 @@ struct MyListView: View {
                                          equals: meta.typeScopedID)
                             }
                         }
-                        .environment(\.layoutDirection, .leftToRight)
                     }
                     .padding(.horizontal, WamdaMetrics.sideMargin)
                     .padding(.top, WamdaMetrics.verticalMargin)
@@ -2609,7 +2607,6 @@ struct PersonWorksView: View {
                                      equals: meta.typeScopedID)
                         }
                     }
-                    .environment(\.layoutDirection, .leftToRight)
                 }
             }
             .padding(.horizontal, WamdaMetrics.sideMargin)

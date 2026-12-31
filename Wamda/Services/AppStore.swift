@@ -3639,6 +3639,17 @@ final class AppStore: ObservableObject {
         publishTopShelf(force: true)
     }
 
+    func hideFromContinueWatching(aliases: [String]) {
+        guard !isGuestMode, !aliases.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        updateActiveProfile { profile in
+            for key in aliases {
+                profile.hiddenContinue[key] = now
+            }
+        }
+        publishTopShelf(force: true)
+    }
+
     func publishTopShelf(force: Bool = false) {
         let elapsed = Date().timeIntervalSince(
             lastTopShelfPublish)
@@ -4290,7 +4301,10 @@ final class AppStore: ObservableObject {
     }
 
     func rememberServer(metaID: String, addonName: String,
-                        info: StreamInfo, subtitleLanguage: String?) {
+                        info: StreamInfo, subtitleLanguage: String?,
+                        stream: AddonStream? = nil,
+                        seasonEpisode: String? = nil,
+                        alternateMetaID: String? = nil) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
             if profile.serverMemory[metaID] == nil,
@@ -4301,7 +4315,7 @@ final class AppStore: ObservableObject {
                 profile.serverMemory.removeValue(forKey: oldest)
             }
             let previous = profile.serverMemory[metaID]
-            profile.serverMemory[metaID] = ServerMemory(
+            let memory = ServerMemory(
                 signature: StreamRanker.signature(
                     addonName: addonName, info: info),
                 addonName: addonName,
@@ -4310,7 +4324,24 @@ final class AppStore: ObservableObject {
                 subtitleLanguage: subtitleLanguage
                     ?? previous?.subtitleLanguage,
                 subtitleURL: previous?.subtitleURL,
-                subtitleLabel: previous?.subtitleLabel)
+                subtitleLabel: previous?.subtitleLabel,
+                lastBingeGroup: stream?.behaviorHints?
+                    .bingeGroup,
+                lastInfoHash: stream?.infoHash?.lowercased(),
+                lastFileIdx: stream?.fileIdx,
+                lastStreamName: stream.map {
+                    [$0.name, $0.title, $0.description]
+                        .compactMap { $0 }
+                        .joined(separator: "|")
+                        .lowercased()
+                },
+                lastSizeGB: info.sizeGB,
+                lastSeasonEpisode: seasonEpisode)
+            profile.serverMemory[metaID] = memory
+            if let alternateMetaID,
+               alternateMetaID != metaID {
+                profile.serverMemory[alternateMetaID] = memory
+            }
         }
     }
 

@@ -1417,6 +1417,16 @@ struct ServerMemory: Codable, Hashable {
     var subtitleURL: String?
     var subtitleLabel: String?
     var updatedAt: Double = Date().timeIntervalSince1970
+    /// Exact last-source identity (build 59): returning
+    /// to the same episode replays THIS source, not a
+    /// same-signature/top-quality substitute. Optional
+    /// so old saves decode unchanged. No URL stored.
+    var lastBingeGroup: String?
+    var lastInfoHash: String?
+    var lastFileIdx: Int?
+    var lastStreamName: String?
+    var lastSizeGB: Double?
+    var lastSeasonEpisode: String?
 }
 
 /// Learned segment marks per show (smart skip). Recap/intro ends are
