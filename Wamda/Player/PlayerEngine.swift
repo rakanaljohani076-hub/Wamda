@@ -3751,6 +3751,9 @@ struct PlayerView: View {
                     onManualSeek: {
                         cancelSkipSeekVerification()
                     },
+                    onOKTogglePlay: {
+                        togglePlaybackFromOK()
+                    },
                     subtitleSelectionName: subtitleSelectionName,
                     subtitleSelectionNonce: subtitleSelectionNonce,
                     subtitleDriftRate: subtitleDriftRate,
@@ -3982,7 +3985,18 @@ struct PlayerView: View {
             // remote press lands somewhere we can react to (show
             // controls) instead of triggering an invisible button.
             if !controlsVisible, activeSkipSegment == nil {
-                Button { showControls() } label: {
+                Button {
+                    // Build 57: OK with chrome hidden
+                    // pauses/resumes, not just opens
+                    // the bar. Remux routes through its
+                    // select observer (scrub-commit
+                    // gate); native toggles here.
+                    if engine == .native {
+                        togglePlaybackFromOK()
+                    } else {
+                        showControls()
+                    }
+                } label: {
                     Color.clear.frame(maxWidth: .infinity,
                                       maxHeight: .infinity)
                 }
@@ -4492,6 +4506,28 @@ struct PlayerView: View {
     private func beginFocusTransition() {
         book.suppressFocusRecordingUntil =
             Date().addingTimeInterval(0.45)
+    }
+
+    /// Build 57: OK on the timeline / hidden chrome
+    /// pauses/resumes (it used to only open the bar).
+    /// Bar buttons, skip pill, panels, menus and the
+    /// picker keep their own OK behaviour — callers
+    /// gate on focus, and this re-checks blockers.
+    /// Scrub commit is handled in Remux before this
+    /// is ever called, so one OK never does both.
+    private func togglePlaybackFromOK() {
+        guard !isExiting, !menuOpen,
+              !showSubtitlePanel,
+              subtitlePickerSnapshot == nil,
+              !subtitlePickerPending,
+              listPanel == nil else { return }
+        showControls()
+        if engine == .remux {
+            togglePlayNonce += 1
+        } else if engine == .native {
+            if isPaused { nativeController.play() }
+            else { nativeController.pause() }
+        }
     }
 
     /// Last-used transport slot, adjusted when Next
@@ -8014,6 +8050,10 @@ final class NativePlaybackController: ObservableObject {
         player?.pause()
     }
 
+    func play() {
+        player?.play()
+    }
+
     /// Fresh stats value on demand (build 43, item 8):
     /// publishing pauses while the stats UI is hidden,
     /// so opening it asks for a value immediately.
@@ -8906,6 +8946,9 @@ struct RemuxPlayerView: View {
     /// (build 46, chunk A): the host cancels any
     /// pending skip-seek verification.
     var onManualSeek: () -> Void = {}
+    /// Build 57: OK on timeline/hidden anchor with no
+    /// scrub open — host pauses/resumes.
+    var onOKTogglePlay: () -> Void = {}
     /// Subtitle track to select (chosen file trackName or embedded
     /// label); bump nonce to re-apply during playback.
     var subtitleSelectionName: String? = nil
@@ -11290,6 +11333,13 @@ struct RemuxPlayerView: View {
             if scrubTarget != nil,
                focus == 0 || focus == 11 {
                 commitScrub()
+            } else if scrubTarget == nil,
+                      focus == 0 || focus == 11 {
+                // Build 57: no scrub open — OK pauses/
+                // resumes. Bar buttons (12/4/13/8/5/7/
+                // 14), skip pill (10) and close (9)
+                // keep their native OK action.
+                onOKTogglePlay()
             }
             return
         }
