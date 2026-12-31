@@ -14,7 +14,7 @@ jobs:
             xcodebuild -version
             ls -lh Wamda/Resources/Intro/ || echo "WARNING: intro assets not in repo"
       - run:
-          name: Build unsigned Wamda tvOS app build 56
+          name: Build unsigned Wamda tvOS app build 57
           command: |
             set -euo pipefail
             xcodebuild -project Wamda.xcodeproj -scheme Wamda -configuration Release -sdk appletvos -destination 'generic/platform=tvOS' -derivedDataPath build/DerivedData SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" clean build
@@ -26,19 +26,21 @@ jobs:
             test -d "$APP_PATH"
             BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")"
             echo "CFBundleVersion=$BUILD_NUMBER"
-            test "$BUILD_NUMBER" = "56"
+            test "$BUILD_NUMBER" = "57"
             ls -la "$APP_PATH/PlugIns/" || true
             test -d "$APP_PATH/PlugIns/WamdaTopShelf.appex"
             test -f "$APP_PATH/tv-background-candle-smoke.mp4"
             test -f "$APP_PATH/fireplace-crackle-real.mp3"
+            test -f "$APP_PATH/throne-intro.mp4"
+            test -f "$APP_PATH/throne-sting.mp3"
             rm -rf Payload artifacts
             mkdir -p Payload artifacts
             cp -R "$APP_PATH" Payload/
-            ditto -c -k --sequesterRsrc --keepParent Payload artifacts/Wamda-unsigned-build56.ipa
+            ditto -c -k --sequesterRsrc --keepParent Payload artifacts/Wamda-unsigned-build57.ipa
             ls -lh artifacts/
       - store_artifacts:
           path: artifacts
-          destination: wamda-unsigned-build56
+          destination: wamda-unsigned-build57
 
 workflows:
   build:

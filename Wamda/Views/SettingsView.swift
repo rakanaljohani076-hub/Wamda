@@ -1847,12 +1847,16 @@ struct SettingsView: View {
                     // after a reorder the index pointed at a
                     // different row, so hiding Continue/custom
                     // rows hid (or unhid) the wrong one.
-                    Toggle(store.tr("إخفاء", "Hide"), isOn: Binding(
+                    // Build 57: «إظهار» — on means the row
+                    // shows. The old «إخفاء» switch read
+                    // backwards and hid أكمل المشاهدة
+                    // while looking enabled.
+                    Toggle(store.tr("إظهار", "Show"), isOn: Binding(
                         get: {
                             Self.onMain {
-                                store.settings.homeRows.first(
+                                !(store.settings.homeRows.first(
                                     where: { $0.id == rowConfig.id })?
-                                    .isHidden ?? false
+                                    .isHidden ?? false)
                             }
                         },
                         set: { newValue in
@@ -1864,7 +1868,7 @@ struct SettingsView: View {
                                         })
                                 else { return }
                                 store.settings.homeRows[liveIndex]
-                                    .isHidden = newValue
+                                    .isHidden = !newValue
                                 store.flushPersistence()
                             }
                         }

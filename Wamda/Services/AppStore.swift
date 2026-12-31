@@ -540,15 +540,32 @@ final class AppStore: ObservableObject {
         // untouched. The flag makes it run exactly
         // once; a fresh install has nothing to wipe.
         var build56WipedHistory = false
-        if !defaults.bool(
-            forKey: "wamda.build56HistoryWipeDone") {
-            build56WipedHistory = true
-            defaults.set(true,
-                forKey: "wamda.build56HistoryWipeDone")
-            if let index = self.profiles.firstIndex(
-                where: {
-                    $0.name == "راكان" && !$0.isKidsProfile
-                }) ?? self.profiles.indices.first {
+        if let index = self.profiles.firstIndex(
+            where: {
+                $0.name == "راكان" && !$0.isKidsProfile
+            }) ?? self.profiles.indices.first {
+            if self.profiles[index]
+                .historyWipeBuild56Done {
+                // Marker in the profile data itself:
+                // never wipe again, whatever happened
+                // to UserDefaults.
+                defaults.set(true,
+                    forKey: "wamda.build56HistoryWipeDone")
+            } else if defaults.bool(
+                forKey: "wamda.build56HistoryWipeDone") {
+                // Build 56 already wiped; stamp the
+                // durable in-profile marker (persisted
+                // by the flush below) without touching
+                // any history recorded since.
+                self.profiles[index]
+                    .historyWipeBuild56Done = true
+                build56WipedHistory = true
+            } else {
+                build56WipedHistory = true
+                defaults.set(true,
+                    forKey: "wamda.build56HistoryWipeDone")
+                self.profiles[index]
+                    .historyWipeBuild56Done = true
                 self.profiles[index].watchedVideoIDs = []
                 self.profiles[index].progress = [:]
                 self.profiles[index].progressUpdatedAt = [:]

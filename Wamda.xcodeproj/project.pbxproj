@@ -188,7 +188,7 @@
 			name = "Embed App Fonts";
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# Readex Pro (OFL, Assets/Fonts/OFL.txt) ships as base64 text masters like the app icon, so the repo stays text-only for snapshot pushes. Decode the five weights into the app bundle root, where Info.plist UIAppFonts registers them. Fail the build if any weight is missing instead of silently falling back to the system font.\nset -eu\nDEST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$DEST\"\nfor name in Light Regular Medium SemiBold Bold; do\n  src=\"$SRCROOT/Assets/Fonts/ReadexPro-$name.ttf.b64\"\n  out=\"$DEST/ReadexPro-$name.ttf\"\n  base64 -D -i \"$src\" -o \"$out\"\n  test -s \"$out\"\n  echo \"ReadexPro-$name.ttf embedded ($(stat -f%z \"$out\") bytes)\"\ndone\ncp \"$SRCROOT/Assets/Fonts/OFL.txt\" \"$DEST/ReadexPro-OFL.txt\"\nbase64 -D -i \"$SRCROOT/Assets/Fonts/ReemKufi-SemiBold.ttf.b64\" -o \"$DEST/ReemKufi-SemiBold.ttf\"\ntest -s \"$DEST/ReemKufi-SemiBold.ttf\"\necho \"ReemKufi-SemiBold.ttf embedded ($(stat -f%z \"$DEST/ReemKufi-SemiBold.ttf\") bytes)\"\ncp \"$SRCROOT/Assets/Fonts/ReemKufi-OFL.txt\" \"$DEST/ReemKufi-OFL.txt\"\n# Intro assets (approved 2026-12-26) ship as base64 text masters like the fonts, so the repo stays text-only for snapshot pushes. Decode the candlelight background video + real fireplace recording into the bundle root, where SplashView loads them. Fail the build if either is missing.\nbase64 -D -i \"$SRCROOT/Assets/Intro/tv-background-candle-smoke.mp4.b64\" -o \"$DEST/tv-background-candle-smoke.mp4\"\ntest -s \"$DEST/tv-background-candle-smoke.mp4\"\necho \"tv-background-candle-smoke.mp4 embedded ($(stat -f%z \"$DEST/tv-background-candle-smoke.mp4\") bytes)\"\nbase64 -D -i \"$SRCROOT/Assets/Intro/fireplace-crackle-real.mp3.b64\" -o \"$DEST/fireplace-crackle-real.mp3\"\ntest -s \"$DEST/fireplace-crackle-real.mp3\"\necho \"fireplace-crackle-real.mp3 embedded ($(stat -f%z \"$DEST/fireplace-crackle-real.mp3\") bytes)\"\n";
+			shellScript = "# Readex Pro (OFL, Assets/Fonts/OFL.txt) ships as base64 text masters like the app icon, so the repo stays text-only for snapshot pushes. Decode the five weights into the app bundle root, where Info.plist UIAppFonts registers them. Fail the build if any weight is missing instead of silently falling back to the system font.\nset -eu\nDEST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$DEST\"\nfor name in Light Regular Medium SemiBold Bold; do\n  src=\"$SRCROOT/Assets/Fonts/ReadexPro-$name.ttf.b64\"\n  out=\"$DEST/ReadexPro-$name.ttf\"\n  base64 -D -i \"$src\" -o \"$out\"\n  test -s \"$out\"\n  echo \"ReadexPro-$name.ttf embedded ($(stat -f%z \"$out\") bytes)\"\ndone\ncp \"$SRCROOT/Assets/Fonts/OFL.txt\" \"$DEST/ReadexPro-OFL.txt\"\nbase64 -D -i \"$SRCROOT/Assets/Fonts/ReemKufi-SemiBold.ttf.b64\" -o \"$DEST/ReemKufi-SemiBold.ttf\"\ntest -s \"$DEST/ReemKufi-SemiBold.ttf\"\necho \"ReemKufi-SemiBold.ttf embedded ($(stat -f%z \"$DEST/ReemKufi-SemiBold.ttf\") bytes)\"\ncp \"$SRCROOT/Assets/Fonts/ReemKufi-OFL.txt\" \"$DEST/ReemKufi-OFL.txt\"\n# Intro assets (approved 2026-12-26) ship as base64 text masters like the fonts, so the repo stays text-only for snapshot pushes. Decode the candlelight background video + real fireplace recording into the bundle root, where SplashView loads them. Fail the build if either is missing.\nbase64 -D -i \"$SRCROOT/Assets/Intro/tv-background-candle-smoke.mp4.b64\" -o \"$DEST/tv-background-candle-smoke.mp4\"\ntest -s \"$DEST/tv-background-candle-smoke.mp4\"\necho \"tv-background-candle-smoke.mp4 embedded ($(stat -f%z \"$DEST/tv-background-candle-smoke.mp4\") bytes)\"\nbase64 -D -i \"$SRCROOT/Assets/Intro/fireplace-crackle-real.mp3.b64\" -o \"$DEST/fireplace-crackle-real.mp3\"\ntest -s \"$DEST/fireplace-crackle-real.mp3\"\necho \"fireplace-crackle-real.mp3 embedded ($(stat -f%z \"$DEST/fireplace-crackle-real.mp3\") bytes)\"\nbase64 -D -i \"$SRCROOT/Assets/Intro/throne-intro.mp4.b64\" -o \"$DEST/throne-intro.mp4\"\ntest -s \"$DEST/throne-intro.mp4\"\necho \"throne-intro.mp4 embedded ($(stat -f%z \"$DEST/throne-intro.mp4\") bytes)\"\nbase64 -D -i \"$SRCROOT/Assets/Intro/throne-sting.mp3.b64\" -o \"$DEST/throne-sting.mp3\"\ntest -s \"$DEST/throne-sting.mp3\"\necho \"throne-sting.mp3 embedded ($(stat -f%z \"$DEST/throne-sting.mp3\") bytes)\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -355,7 +355,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 56;
+				CURRENT_PROJECT_VERSION = 57;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wamda/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -376,7 +376,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				CODE_SIGN_ENTITLEMENTS = Wamda/Wamda.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 56;
+				CURRENT_PROJECT_VERSION = 57;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wamda/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -394,7 +394,7 @@
 		BB0000000000000000000033 = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 56;
+				CURRENT_PROJECT_VERSION = 57;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -413,7 +413,7 @@
 		BB0000000000000000000034 = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = WamdaTopShelf/WamdaTopShelf.entitlements;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 56;
+				CURRENT_PROJECT_VERSION = 57;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WamdaTopShelf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

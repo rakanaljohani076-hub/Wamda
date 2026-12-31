@@ -19,6 +19,12 @@ struct DetailView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let preview: MetaPreview
+    /// Build 57: pressed from «أكمل المشاهدة» — play
+    /// the episode (defaultVideo: last stopped-at, or
+    /// next when finished) directly behind a black
+    /// cover; the work page itself never shows, and
+    /// leaving the player returns Home, not here.
+    var autoPlayFromContinue: Bool = false
 
     @State private var autoPlayGraceGeneration = -1
     @State private var detail: MetaDetail?
@@ -191,6 +197,10 @@ struct DetailView: View {
     /// episode's streams load and autoplay resolves, so
     /// dismissing the player never flashes this page.
     @State private var episodeTransitionCover = false
+    /// Build 57: the continue-autoplay actually reached
+    /// the player once (so leaving it pops Home, while
+    /// a sources-panel detour stays manual-choice).
+    @State private var continueAutoPlayStarted = false
     /// Chosen subtitle file URL (اختيار ملف الترجمة); nil = automatic
     /// preferred-language sync. Restored from per-title memory.
     @State private var selectedSubtitleURL: String?
@@ -1376,9 +1386,13 @@ struct DetailView: View {
                     VStack(spacing: 24) {
                         ProgressView()
                             .controlSize(.large)
-                        Text(store.tr(
-                            "جارٍ تجهيز الحلقة التالية…",
-                            "Preparing the next episode…"))
+                        Text(autoPlayFromContinue
+                            ? store.tr(
+                                "جارٍ تجهيز التشغيل…",
+                                "Preparing playback…")
+                            : store.tr(
+                                "جارٍ تجهيز الحلقة التالية…",
+                                "Preparing the next episode…"))
                             .font(.readex(size: 28,
                                           weight: .semibold))
                             .foregroundColor(.white)
@@ -1481,6 +1495,15 @@ struct DetailView: View {
             // Sort is global (chip writes Settings), so a
             // change made in Settings reaches this page on
             // return instead of the first-appear snapshot.
+            if autoPlayFromContinue,
+               !continueAutoPlayStarted {
+                // Arm before streams land; loadStreams
+                // consumes pendingAutoPlayNext exactly
+                // once (partial grace or final), and the
+                // black cover hides this page meanwhile.
+                episodeTransitionCover = true
+                pendingAutoPlayNext = true
+            }
             sortOrderLoaded = true
             sortOrder = store.settings.streamSortOrder
             filtersLoaded = true
@@ -1599,11 +1622,27 @@ struct DetailView: View {
         .onChange(of: playback) { _, newValue in
             if newValue != nil {
                 stopTrailerPreview()
+                if autoPlayFromContinue {
+                    continueAutoPlayStarted = true
+                }
             } else {
                 // Player dismissed: next press may play again,
                 // and watched/progress/default refresh.
                 playInFlight = false
                 refreshDefaultEpisode()
+                // Build 57: entered from أكمل المشاهدة —
+                // leaving the player goes back Home,
+                // never lands on the work page. Episode
+                // switches set the cover/pending first,
+                // so they are not mistaken for leaving.
+                if autoPlayFromContinue,
+                   continueAutoPlayStarted,
+                   !pendingAutoPlayNext,
+                   !episodeTransitionCover {
+                    DispatchQueue.main.async {
+                        dismiss()
+                    }
+                }
             }
         }
         .task(id: detailRetryToken) { await loadDetail() }
@@ -1698,6 +1737,14 @@ struct DetailView: View {
     private func closeSourcesPanel() {
         guard showSourcesPanel else { return }
         pendingStreamFocus = false
+        if autoPlayFromContinue,
+           !continueAutoPlayStarted {
+            // Manual-choice detour from أكمل المشاهدة:
+            // backing out returns Home, not the page.
+            showSourcesPanel = false
+            DispatchQueue.main.async { dismiss() }
+            return
+        }
         withAnimation(.easeOut(duration: 0.25)) {
             showSourcesPanel = false
         }

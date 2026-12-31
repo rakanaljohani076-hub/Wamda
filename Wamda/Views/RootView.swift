@@ -406,8 +406,13 @@ private struct RemoteTouchBlocker: UIViewRepresentable {
             guard !detached, let window = view.window
             else { return }
             if recognizer == nil {
+                // Build 57: a real target/action so the
+                // guard actually recognises (a nil-target
+                // pan never began, so touch worked whether
+                // the setting was on or off).
                 let pan = UIPanGestureRecognizer(
-                    target: nil, action: nil)
+                    target: self,
+                    action: #selector(guardPan(_:)))
                 pan.allowedTouchTypes = [
                     NSNumber(
                         value: UITouch.TouchType
@@ -430,11 +435,29 @@ private struct RemoteTouchBlocker: UIViewRepresentable {
             recognizer = nil
         }
 
+        @objc func guardPan(
+            _ recognizer: UIPanGestureRecognizer) {}
+
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith
                 other: UIGestureRecognizer
         ) -> Bool { false }
+
+        // Build 57 root cause: build 51 removed the
+        // failure requirement to fix heavy arrows, which
+        // also removed the guard's teeth. Restore it
+        // ONLY against touch pan recognizers (swipes):
+        // press recognizers (arrows/OK/Menu) are never
+        // made to wait, so arrows stay light.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRequireFailureOf
+                other: UIGestureRecognizer
+        ) -> Bool {
+            other is UIPanGestureRecognizer
+                && other !== gestureRecognizer
+        }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
@@ -1073,6 +1096,12 @@ struct RootView: View {
     @State private var showLaunchProfilePicker = false
     @State private var launchProfilePickerShown = false
     @FocusState private var launchProfileFocus: String?
+    /// Build 57: default-focus scope so the engine
+    /// itself lands on the far-right (first) account
+    /// the moment the picker mounts — it used to park
+    /// on the leftmost item, then jump right when the
+    /// settle claim ran (visible flash, both intros).
+    @Namespace private var launchPickerFocusScope
     /// Accounts slide in from the right and settle
     /// (approved sample C), never pop in suddenly.
     @State private var pickerSlideOffset: CGFloat = 1200
@@ -1203,7 +1232,16 @@ struct RootView: View {
                 // from the tree entirely there, not merely
                 // disabled, so its focusSection cannot compete
                 // during entry (entry crash). Menu exits.
-                if section != .settings {
+                // Build 57: rest-opened Settings keeps
+                // the top bar mounted and focusable, so
+                // the cursor stays on «الإعدادات» until
+                // he presses down into the page himself
+                // (build 56 removed chrome here, which
+                // dropped focus into Settings). OK entry
+                // clears restOpenedSection, unmounting
+                // chrome as before.
+                if section != .settings
+                    || restOpenedSection == .settings {
                     chrome
                         .opacity(chromeOpacity)
                         .allowsHitTesting(chromeOpacity > 0)
@@ -1436,7 +1474,6 @@ struct RootView: View {
         }
         .overlay(alignment: clockAlignment) {
             if store.settings.showClock, !detailPageVisible,
-               store.settings.navigationStyle != .topBar,
                !(store.cinemaModeActive && store.isPlaybackActive) {
                 // minuteTick read: recompute effective theme hourly
                 let _ = minuteTick
@@ -1453,14 +1490,7 @@ struct RootView: View {
                 // inside so the digits never mirror; see
                 // clockAlignment/clockHorizontalPadding/
                 // clockTopPadding for the per-style math.
-                Group {
-                    if store.settings.navigationStyle
-                        == .topBar {
-                        clockView.frame(width: 48)
-                    } else {
-                        clockView
-                    }
-                }
+                clockView
                     .environment(\.layoutDirection, .leftToRight)
                     .padding(.horizontal, clockHorizontalPadding)
                     .padding(.top, clockTopPadding)
@@ -2178,10 +2208,10 @@ struct RootView: View {
     /// (item 4). An overlay on the root either way, so
     /// it never scrolls with Home.
     private var clockAlignment: Alignment {
-        if store.settings.navigationStyle == .topBar {
-            return .topLeading
-        }
-        return store.settings.language.layoutDirection
+        // Build 57 (Rakan): clock at the physical top
+        // far right in every style — leading in RTL,
+        // trailing in LTR both name that corner.
+        store.settings.language.layoutDirection
             == .rightToLeft ? .topLeading : .topTrailing
     }
 
@@ -2204,14 +2234,9 @@ struct RootView: View {
     private var clockTopPadding: CGFloat {
         switch store.settings.navigationStyle {
         case .topBar:
-            // Under the profile picture (build 45):
-            // bar top padding 30 + 64 row height with
-            // the 48pt profile centred in it puts the
-            // profile's bottom at 30 + 8 + 48 = 86;
-            // +8 gap = 94. The small capsule (~40 tall)
-            // then sits in the bar's bottom-padding
-            // zone over the banner, clear of the words.
-            return 94
+            // Build 57: top far right, aligned with
+            // the centred capsule's top edge (30).
+            return 30
         case .sidebar: return 40
         case .none:
             // The minimal bar runs its icons/profile/
@@ -2463,24 +2488,6 @@ struct RootView: View {
             .padding(.horizontal, 26)
             .padding(.vertical, 10)
             .wamdaGlassCapsule()
-            .overlay(alignment: .bottomLeading) {
-                // Clock stays under the profile picture
-                // (capsule leading edge + its 26pt
-                // padding = profile start), following
-                // the centred capsule (build 55).
-                if store.settings.showClock,
-                   !detailPageVisible,
-                   !(store.cinemaModeActive
-                       && store.isPlaybackActive) {
-                    clockView
-                        .frame(width: 48)
-                        .environment(\.layoutDirection,
-                                     .leftToRight)
-                        .padding(.leading, 26)
-                        .offset(y: 52)
-                        .allowsHitTesting(false)
-                }
-            }
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .frame(minHeight: 64)
@@ -2781,12 +2788,14 @@ struct RootView: View {
             player.setVolume(0.22, fadeDuration: 2.4)
             pickerFirePlayer = player
         }
-        // Focus lands after the slide settles; Home's
-        // heavy load is released at the same moment.
+        // Build 57: claim the far-right account from
+        // the first frame (retry loop covers the mount)
+        // so no leftmost focus ever paints; Home's
+        // heavy load still waits for the slide settle.
+        claimLaunchProfileFocus(attempt: 0)
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 1.45) {
             pickerSlideSettled = true
-            claimLaunchProfileFocus(attempt: 0)
         }
     }
 
@@ -2809,18 +2818,23 @@ struct RootView: View {
     /// user move is never yanked back. Add-profile is the
     /// target only when no account exists.
     private func claimLaunchProfileFocus(attempt: Int) {
-        guard showLaunchProfilePicker, attempt < 12 else {
+        guard showLaunchProfilePicker, attempt < 14 else {
             return
         }
         let target = uniqueLaunchProfiles.first?.id
             ?? "add-profile"
-        if attempt <= 2 || launchProfileFocus == nil {
+        // Re-assert through the whole slide (~1.2 s):
+        // the engine may park leftmost as the row
+        // mounts/scrolls; the user cannot meaningfully
+        // move focus mid-entrance, and after the window
+        // only a nil focus is corrected.
+        if attempt <= 10 || launchProfileFocus == nil {
             launchProfileFocus = target
         }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 0.12) {
             guard showLaunchProfilePicker else { return }
-            if attempt < 2 || launchProfileFocus == nil {
+            if attempt < 10 || launchProfileFocus == nil {
                 claimLaunchProfileFocus(attempt: attempt + 1)
             }
         }
@@ -2910,6 +2924,7 @@ struct RootView: View {
             .opacity(pickerOpacity)
             .environment(\.layoutDirection, .leftToRight)
         }
+        .focusScope(launchPickerFocusScope)
         .ignoresSafeArea()
         .onExitCommand { dismissLaunchProfilePicker() }
     }
@@ -2938,6 +2953,10 @@ struct RootView: View {
                             glassBorder: false))
                     .focused($launchProfileFocus,
                              equals: profile.id)
+                    .prefersDefaultFocus(
+                        profile.id
+                            == uniqueLaunchProfiles.first?.id,
+                        in: launchPickerFocusScope)
                 }
                 Button {
                     addLaunchProfile()

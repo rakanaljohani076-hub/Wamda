@@ -3108,7 +3108,15 @@ final class PlayerBookkeeping {
     /// Down from timeline returns here. Build 55:
     /// first use is the middle slot (8, subtitles),
     /// never an extreme end.
-    var lastTransportFocus: Int = 8
+    var lastTransportFocus: Int = {
+        // Build 57: last-used slot survives across
+        // presentations/episodes, so entry starts
+        // directly there — never left/play by default.
+        let stored = UserDefaults.standard.integer(
+            forKey: "wamda.player.lastTransportFocus")
+        return [12, 4, 13, 8, 5, 7, 14].contains(stored)
+            ? stored : 8
+    }()
     /// Build 55: while a panel close / chrome wake
     /// transaction settles, geometric focus landings
     /// must not be recorded as the viewer's last slot.
@@ -4094,7 +4102,10 @@ struct PlayerView: View {
                         .compactMap { $0 }
                         .first { $0 != 10 && $0 != 11 }
                     playerFocus = controlsVisible
-                        ? (restore ?? 0) : 11
+                        ? (restore
+                            ?? validatedTransportFocus(
+                                book.lastTransportFocus))
+                        : 11
                 }
                 book.preSkipFocus = nil
                 return
@@ -4146,6 +4157,9 @@ struct PlayerView: View {
             if let focus,
                [12, 4, 13, 8, 5, 7, 14].contains(focus) {
                 book.lastTransportFocus = focus
+                UserDefaults.standard.set(
+                    focus,
+                    forKey: "wamda.player.lastTransportFocus")
             }
         }
         .onChange(of: showStats) { open in
@@ -4159,6 +4173,14 @@ struct PlayerView: View {
             }
         }
         .onAppear {
+            // Build 57: claim the last-used button slot
+            // before the engine/bar mount, so the focus
+            // engine never parks on left/play first.
+            beginFocusTransition()
+            if playerFocus == nil || playerFocus == 11 {
+                playerFocus = validatedTransportFocus(
+                    book.lastTransportFocus)
+            }
             if baseEngine == nil {
                 baseEngine = PlayerEngineSelector.select(
                     for: request.stream,
@@ -4472,6 +4494,15 @@ struct PlayerView: View {
             Date().addingTimeInterval(0.45)
     }
 
+    /// Last-used transport slot, adjusted when Next
+    /// is disabled (nearest slot, never an extreme).
+    private func validatedTransportFocus(
+        _ id: Int) -> Int {
+        if id == 4, onNextEpisode == nil { return 13 }
+        return [12, 4, 13, 8, 5, 7, 14].contains(id)
+            ? id : 8
+    }
+
     private func showControls() {
         guard !isExiting else { return }
         if !controlsVisible {
@@ -4480,11 +4511,15 @@ struct PlayerView: View {
                 controlsVisible = true
             }
             if playerFocus == 11 || playerFocus == nil {
-                let restore = book.lastBarFocus
-                    .flatMap {
-                        [0, 4, 5, 7, 8, 12, 13, 14]
+                // Build 57: wake lands directly on the
+                // last-used BUTTON slot (a saved timeline
+                // position resolves to that button too),
+                // never left/play or an extreme flash.
+                let restore = validatedTransportFocus(
+                    book.lastBarFocus.flatMap {
+                        [4, 5, 7, 8, 12, 13, 14]
                             .contains($0) ? $0 : nil
-                    }
+                    } ?? book.lastTransportFocus)
                 // Build 55: claim the restore slot in
                 // the SAME transaction that unhides the
                 // chrome, so no geometric landing on an
@@ -4498,7 +4533,7 @@ struct PlayerView: View {
                    !subtitlePickerPending {
                     takeSkipFocus()
                 } else {
-                    playerFocus = restore ?? 0
+                    playerFocus = restore
                 }
                 DispatchQueue.main.async {
                     guard controlsVisible, !isExiting,
@@ -4515,7 +4550,7 @@ struct PlayerView: View {
                        !subtitlePickerPending {
                         takeSkipFocus()
                     } else {
-                        playerFocus = restore ?? 0
+                        playerFocus = restore
                     }
                 }
             }
@@ -9545,7 +9580,12 @@ struct RemuxPlayerView: View {
                 // is never overwritten here (item 6).
                 if controlsVisible,
                    playerFocus.wrappedValue == nil {
-                    playerFocus.wrappedValue = 0
+                    // Build 57: last-used button slot
+                    // directly, never timeline/left-play.
+                    let last = lastTransportFocus()
+                    playerFocus.wrappedValue =
+                        [12, 4, 13, 8, 5, 7, 14]
+                            .contains(last) ? last : 8
                 }
                 if cachedStreamInfo == nil {
                     cachedStreamInfo = StreamParser.parse(

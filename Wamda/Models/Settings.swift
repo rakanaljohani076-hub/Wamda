@@ -1490,6 +1490,13 @@ struct Profile: Codable, Identifiable, Hashable {
     /// ("type|metaID" -> epoch). Progress and Trakt stay untouched;
     /// newer playback shows the title again.
     var hiddenContinue: [String: Double] = [:]
+    /// Build 57: the build-56 one-time history wipe
+    /// marker lives IN the profile data, persisted in
+    /// the same write as the wipe itself. The old
+    /// UserDefaults-only flag could be lost while the
+    /// profile file survived, repeating the wipe over
+    /// new progress.
+    var historyWipeBuild56Done: Bool = false
 
     func isHiddenFromContinue(type: String, metaID: String) -> Bool {
         // Build 54: a manual hide must yield to ANY newer
@@ -1557,7 +1564,8 @@ struct Profile: Codable, Identifiable, Hashable {
              progressSeconds, progressDurations,
              continueItems, watchlist, watchlistSyncedIDs, watchHistory,
              subtitleOffsetsMs, audioOffsetsMs, isKidsProfile, personalRatings,
-             verdicts, serverMemory, skipMarks, hiddenContinue
+             verdicts, serverMemory, skipMarks, hiddenContinue,
+             historyWipeBuild56Done
     }
 
     /// Tolerant decoding: profiles saved before avatars existed (only
@@ -1598,6 +1606,7 @@ struct Profile: Codable, Identifiable, Hashable {
         progressDurations = c.tolerant([String: Double].self, forKey: .progressDurations, default: [:])
         continueItems = c.tolerantLossy([ContinueItem].self, forKey: .continueItems)
         hiddenContinue = c.tolerant([String: Double].self, forKey: .hiddenContinue, default: [:])
+        historyWipeBuild56Done = c.tolerant(Bool.self, forKey: .historyWipeBuild56Done, default: false)
         watchlist = c.tolerantLossy([MediaCollection.Item].self, forKey: .watchlist)
         watchlistSyncedIDs = c.tolerant([String].self, forKey: .watchlistSyncedIDs, default: [])
         watchHistory = c.tolerantLossy([WatchEvent].self, forKey: .watchHistory)
@@ -1634,6 +1643,7 @@ struct Profile: Codable, Identifiable, Hashable {
         try c.encode(progressDurations, forKey: .progressDurations)
         try c.encode(continueItems, forKey: .continueItems)
         try c.encode(hiddenContinue, forKey: .hiddenContinue)
+        try c.encode(historyWipeBuild56Done, forKey: .historyWipeBuild56Done)
         try c.encode(watchlist, forKey: .watchlist)
         try c.encode(watchlistSyncedIDs, forKey: .watchlistSyncedIDs)
         try c.encode(watchHistory, forKey: .watchHistory)

@@ -226,6 +226,10 @@ struct HomeView: View {
     @State private var tmdbFranchises: [FranchiseCollection] = []
     @State private var tmdbBritish: [MetaPreview] = []
     @State private var selectedFranchise: FranchiseCollection?
+    /// Build 57: أكمل المشاهدة card press plays the
+    /// episode directly (DetailView auto-play behind a
+    /// cover), never opens the work page.
+    @State private var continuePlayMeta: MetaPreview?
 
     /// One TMDB movie collection («السلاسل» row): real
     /// collection data only — resolved by exact-name
@@ -2112,7 +2116,10 @@ struct HomeView: View {
                                 continueDetails:
                                     continueDetails,
                                 wideCards: true,
-                                focus: $focus)
+                                focus: $focus,
+                                onSelect: { meta in
+                                    continuePlayMeta = meta
+                                })
                             .id(continueRow.id)
                             .zIndex(1)
                         }
@@ -2288,6 +2295,11 @@ struct HomeView: View {
         .navigationDestination(
             item: $selectedPlatform) { platform in
             PlatformPageView(platform: platform)
+        }
+        .navigationDestination(
+            item: $continuePlayMeta) { meta in
+            DetailView(preview: meta,
+                       autoPlayFromContinue: true)
         }
         .navigationDestination(
             item: $selectedFranchise) { franchise in
@@ -3566,9 +3578,9 @@ struct HomeView: View {
                                height: 8)
                 }
             }
-            .padding(.horizontal, 16)
+            // Build 57 (approved mock): dots only,
+            // no capsule/outline around them.
             .padding(.vertical, 12)
-            .wamdaGlassCapsule(focused: focus == .banner)
             .animation(.easeInOut(duration: 0.35),
                        value: currentHeroIndex)
             .accessibilityHidden(true)

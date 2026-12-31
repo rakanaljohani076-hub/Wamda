@@ -35,3 +35,9 @@ Bundled app font (Light/Regular/Medium/SemiBold/Bold), from Google Fonts.
 Copyright 2018 The Readex Pro Project Authors, licensed under the SIL
 Open Font License 1.1; full text in `Assets/Fonts/OFL.txt` (also copied
 into the app bundle as `ReadexPro-OFL.txt`).
+
+## Intro sting
+
+"Horror Cinematic Logo (Version 2)" by AleXZavesa, from Pixabay
+(https://pixabay.com/sound-effects/film-special-effects-horror-cinematic-logo-version-2-500075/),
+free for use under the Pixabay Content License.
