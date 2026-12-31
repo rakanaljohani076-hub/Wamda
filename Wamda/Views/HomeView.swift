@@ -235,7 +235,7 @@ struct HomeView: View {
     /// Build 57: أكمل المشاهدة card press plays the
     /// episode directly (DetailView auto-play behind a
     /// cover), never opens the work page.
-    private struct ContinueRoute: Identifiable {
+    private struct ContinueRoute: Identifiable, Hashable {
         let meta: MetaPreview
         let autoPlay: Bool
         var id: String {
