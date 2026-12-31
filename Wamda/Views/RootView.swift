@@ -444,26 +444,29 @@ private struct RemoteTouchBlocker: UIViewRepresentable {
                 other: UIGestureRecognizer
         ) -> Bool { false }
 
-        // Build 57 root cause: build 51 removed the
-        // failure requirement to fix heavy arrows, which
-        // also removed the guard's teeth. Restore it
-        // ONLY against touch pan recognizers (swipes):
-        // press recognizers (arrows/OK/Menu) are never
-        // made to wait, so arrows stay light.
+        // Build 58 root cause: build 57 wired the
+        // failure requirement BACKWARDS — the guard
+        // required failure of the system pan, so the
+        // system swipe always won and touch worked in
+        // both states. The guard must win instead:
+        // other pan recognizers (swipes/scrolls) are
+        // required to fail by the guard, while press
+        // recognizers (arrows/OK/Menu) are never made
+        // to wait, so arrows stay light.
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRequireFailureOf
                 other: UIGestureRecognizer
-        ) -> Bool {
-            other is UIPanGestureRecognizer
-                && other !== gestureRecognizer
-        }
+        ) -> Bool { false }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy
                 other: UIGestureRecognizer
-        ) -> Bool { false }
+        ) -> Bool {
+            other is UIPanGestureRecognizer
+                && other !== gestureRecognizer
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }

@@ -193,6 +193,16 @@ struct DetailView: View {
     /// تخطي النهاية asked for the next episode: auto-play its best
     /// stream as soon as its streams finish loading.
     @State private var pendingAutoPlayNext = false
+    /// Build 58: identity of the source playing the
+    /// previous episode (bingeGroup + signature),
+    /// captured when moving to the next episode. If
+    /// that same source is truly unavailable there,
+    /// autoplay takes the next-best source directly
+    /// and shows «تم تغيير المصدر»; if it IS
+    /// available it is kept, with no message.
+    @State private var pendingPreviousSourceGroup: String?
+    @State private var pendingPreviousSourceSignature: String?
+    @State private var pendingNextEpisodeAutoPlay = false
     /// Black transition cover while the next/previous
     /// episode's streams load and autoplay resolves, so
     /// dismissing the player never flashes this page.
@@ -1197,12 +1207,77 @@ struct DetailView: View {
 
     private func moveToEpisode(_ video: MetaVideo?) {
         guard let video else { return }
+        let current = displayedStreams.first {
+            $0.id == currentRankedID
+        }
+        let group = current?.stream.behaviorHints?
+            .bingeGroup ?? store.lastBingeGroups[preview.id]
+        let signature = current?.signature
+            ?? store.serverMemory(metaID: preview.id)?
+                .signature
         episodeTransitionCover = true
         playback = nil
         playInFlight = false
         selectEpisode(video)
         // Set AFTER selectEpisode, which clears stale intents.
+        pendingPreviousSourceGroup =
+            (group?.isEmpty == false) ? group : nil
+        pendingPreviousSourceSignature =
+            (signature?.isEmpty == false)
+                ? signature : nil
+        pendingNextEpisodeAutoPlay = true
         pendingAutoPlayNext = true
+    }
+
+    /// Build 58 autoplay pick for a next episode: keep
+    /// the previous episode's source when it exists
+    /// here (bestStream already prefers it); only when
+    /// it is truly unavailable fall to the next-best
+    /// source in the established ordering/preferences
+    /// and flag the change for «تم تغيير المصدر».
+    private func nextEpisodeAutoPlayPick(
+        final: Bool = true)
+        -> (ranked: RankedStream, changed: Bool)? {
+        let group = pendingPreviousSourceGroup
+        let signature = pendingPreviousSourceSignature
+        let sameAvailable = displayedStreams.contains {
+            ranked in
+            (group != nil && !group!.isEmpty
+                && ranked.stream.behaviorHints?
+                    .bingeGroup == group)
+                || (signature != nil
+                    && !signature!.isEmpty
+                    && (ranked.signature == signature
+                        || StreamRanker.signature(
+                            addonName: ranked.addonID,
+                            info: ranked.info)
+                            == signature))
+        }
+        // Partial answers cannot prove the same source
+        // is unavailable — its add-on may not have
+        // answered yet. Wait for the final load before
+        // declaring a change.
+        if !final, pendingNextEpisodeAutoPlay,
+           (group != nil || signature != nil),
+           !sameAvailable {
+            return nil
+        }
+        if let best = bestStream {
+            let changed = pendingNextEpisodeAutoPlay
+                && (group != nil || signature != nil)
+                && !sameAvailable
+            return (best, changed)
+        }
+        // Nothing auto-qualifies under preferences:
+        // still play the next-best displayed source
+        // directly instead of dead-ending in the panel.
+        guard pendingNextEpisodeAutoPlay,
+              let fallback = displayedStreams.first(where: {
+                  $0.stream.isPlayable
+                      || $0.stream.isDebridResolvable
+              }) else { return nil }
+        return (fallback, !sameAvailable
+            && (group != nil || signature != nil))
     }
 
     /// Single episode-switch path: per-episode state that must
@@ -1238,6 +1313,9 @@ struct DetailView: View {
         // auto-play/focus from the previous episode, and
         // per-episode notes/confirmations must not leak.
         pendingAutoPlayNext = false
+        pendingNextEpisodeAutoPlay = false
+        pendingPreviousSourceGroup = nil
+        pendingPreviousSourceSignature = nil
         pendingStreamFocus = false
         focusedStreamID = nil
         pendingUncachedKey = nil
@@ -5030,7 +5108,8 @@ struct DetailView: View {
                             addonName: String? = nil,
                             addonID: String? = nil,
                             rankedID: String? = nil,
-                            resumeOverride: Double? = nil) {
+                            resumeOverride: Double? = nil,
+                            sourceChangedNotice: Bool = false) {
         // One attempt at a time: double presses used to spawn
         // two resolves/presentations and double-write memory.
         // The guard releases on failure (so the uncached-
@@ -5156,6 +5235,11 @@ let subtitleLanguage = chosenSubtitle?.lang
                     subtitleList: subtitleList,
                     preferredSubtitle: preferredSubtitle)
                 if opened, stillCurrent() {
+                    if sourceChangedNotice {
+                        actionNote = store.tr(
+                            "تم تغيير المصدر",
+                            "Source changed")
+                    }
                     rememberAfterSuccess()
                     closeSourcesPanelForPlayback()
                 }
@@ -5220,7 +5304,9 @@ let subtitleLanguage = chosenSubtitle?.lang
                     // language, for «صوت العمل الأصلي»
                     // auto-selection in the player.
                     originalLanguageCode:
-                        originalLanguageCode)
+                        originalLanguageCode,
+                    sourceChangedNotice:
+                        sourceChangedNotice)
                 currentRankedID = rankedID
                 rememberAfterSuccess()
             }
@@ -6001,11 +6087,17 @@ let subtitleLanguage = chosenSubtitle?.lang
                         guard stillCurrent(requestedID),
                               pendingAutoPlayNext,
                               !showSourcesPanel,
-                              let best = bestStream else { return }
+                              let pick =
+                                nextEpisodeAutoPlayPick(final: false)
+                        else { return }
                         pendingAutoPlayNext = false
-                        playStream(best.stream,
-                                   addonName: best.addonName,
-                                   addonID: best.addonID, rankedID: best.id)
+                        pendingNextEpisodeAutoPlay = false
+                        playStream(pick.ranked.stream,
+                                   addonName: pick.ranked.addonName,
+                                   addonID: pick.ranked.addonID,
+                                   rankedID: pick.ranked.id,
+                                   sourceChangedNotice:
+                                       pick.changed)
                     }
                 }
             })
@@ -6035,8 +6127,13 @@ let subtitleLanguage = chosenSubtitle?.lang
         pendingAutoPlayNext = false
         pendingStreamFocus = false
         if shouldAutoPlay {
-            if let best = bestStream {
-                playStream(best.stream, addonName: best.addonName, addonID: best.addonID, rankedID: best.id)
+            if let pick = nextEpisodeAutoPlayPick() {
+                pendingNextEpisodeAutoPlay = false
+                playStream(pick.ranked.stream,
+                           addonName: pick.ranked.addonName,
+                           addonID: pick.ranked.addonID,
+                           rankedID: pick.ranked.id,
+                           sourceChangedNotice: pick.changed)
             } else if playback == nil {
                 // Nothing auto-qualifies (تخطي النهاية / next
                 // episode): open the sources panel for manual

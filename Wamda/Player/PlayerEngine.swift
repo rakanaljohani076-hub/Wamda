@@ -76,6 +76,10 @@ struct PlaybackRequest: Identifiable, Hashable {
     /// when the metadata knows it; nil = unknown, and
     /// original-audio preference simply does not apply.
     var originalLanguageCode: String? = nil
+    /// Build 58: next episode had no same source as the
+    /// previous one, so the next-best source was chosen
+    /// automatically; player shows «تم تغيير المصدر».
+    var sourceChangedNotice: Bool = false
 
     /// Canonical content type. Add-ons spell series as
     /// tv/show/tvshow and movie as film; every player gate
@@ -107,7 +111,8 @@ struct PlaybackRequest: Identifiable, Hashable {
          preferredSubtitleURL: String? = nil,
          subtitleMemoryKey: String? = nil,
          preferredSubtitleTrackName: String? = nil,
-         originalLanguageCode: String? = nil) {
+         originalLanguageCode: String? = nil,
+         sourceChangedNotice: Bool = false) {
         self.stream = stream
         self.title = title
         self.subtitleLine = subtitleLine
@@ -128,6 +133,7 @@ struct PlaybackRequest: Identifiable, Hashable {
         self.preferredSubtitleTrackName =
             preferredSubtitleTrackName
         self.originalLanguageCode = originalLanguageCode
+        self.sourceChangedNotice = sourceChangedNotice
     }
 }
 
@@ -3311,6 +3317,7 @@ struct PlayerView: View {
     /// screenshot names the exact gate that failed.
     @State private var subtitleSyncReason: String? = nil
     @State private var subtitleToastTask: Task<Void, Never>?
+    @State private var sourceChangedToast = false
     @State private var subtitleSyncAttempted = false
     @State private var embeddedSubtitleLabels: [String] = []
     /// Active-track cue timings reported by remux, used
@@ -3848,6 +3855,7 @@ struct PlayerView: View {
         skipSegmentOverlay
         nextEpisodeCountdownOverlay
         subtitleSyncToast
+        sourceChangedToastView
         topChromeOverlay
             .opacity(controlsVisible ? 1 : 0)
             .disabled(!controlsVisible)
@@ -4201,6 +4209,15 @@ struct PlayerView: View {
                     preference: store.settings.playerPreference)
             }
             showControls()
+            if request.sourceChangedNotice {
+                withAnimation { sourceChangedToast = true }
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 3.5) {
+                    withAnimation {
+                        sourceChangedToast = false
+                    }
+                }
+            }
             store.isPlaybackActive = true
             store.cinemaModeActive = store.settings.cinemaModeEnabled
             guard !extrasLoaded else {
@@ -6578,6 +6595,34 @@ struct PlayerView: View {
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         return false
+    }
+
+    @ViewBuilder
+    private var sourceChangedToastView: some View {
+        if sourceChangedToast {
+            VStack {
+                Label(
+                    store.tr("تم تغيير المصدر",
+                             "Source changed"),
+                    systemImage:
+                        "arrow.triangle.2.circlepath")
+                    .font(.readex(size: 27,
+                                  weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .playerSolid(cornerRadius: 999)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity,
+                   alignment: .trailing)
+            .padding(.horizontal, 80)
+            .padding(.top, 60)
+            .environment(\.layoutDirection,
+                         .leftToRight)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
     }
 
     private func showSubtitleToast(

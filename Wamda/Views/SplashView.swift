@@ -114,21 +114,6 @@ enum WamdaAuthGate {
 /// options: Stremio, Nuvio, or a new in-app account
 /// (external add-on links are added later from Settings).
 /// Once signed in, later launches skip straight through.
-/// Build 57 intro alternation, decided ONCE per
-/// process: a @State initializer closure would flip
-/// the flag on every SplashView struct recreation.
-/// First launch of this build shows the throne.
-enum IntroAlternation {
-    static let throneThisLaunch: Bool = {
-        let defaults = UserDefaults.standard
-        let key = "wamda.intro.throneNext"
-        let throne = defaults.object(forKey: key) == nil
-            ? true : defaults.bool(forKey: key)
-        defaults.set(!throne, forKey: key)
-        return throne
-    }()
-}
-
 struct SplashView: View {
     let soundEnabled: Bool
     /// Build 42: RootView sets this when the account is
@@ -172,17 +157,6 @@ struct SplashView: View {
     @State private var started = false
     @State private var firePlayer: AVAudioPlayer?
     @FocusState private var focus: String?
-    /// Build 57: two intros alternate per launch,
-    /// never random — Tommy one launch, the throne
-    /// the next. First launch of this build shows
-    /// the throne; the flag flips as soon as the
-    /// intro starts, so even a kill mid-intro keeps
-    /// the alternation.
-    @State private var throneIntro: Bool =
-        IntroAlternation.throneThisLaunch
-    /// Throne clip reached its end (or was skipped):
-    /// freeze on the last frame behind the accounts.
-    @State private var throneFrozen = false
 
     private static let gold = Color(
         red: 233 / 255, green: 196 / 255, blue: 106 / 255)
@@ -253,8 +227,7 @@ struct SplashView: View {
             guard !started else { return }
             started = true
             if soundEnabled {
-                if throneIntro { startThroneSting() }
-                else { startFireplace() }
+                startFireplace()
             }
         }
         .task { await runTimeline() }
@@ -295,27 +268,13 @@ struct SplashView: View {
         // from the right over it. Slight overscale so
         // the slide never exposes an edge; no blur, so
         // quality stays full.
-        // Throne: no sideways slide; a slight zoom
-        // over the clip's end (pushIn), same light
-        // dimming, no blur — accounts then slide in
-        // from the right over the frozen last frame,
-        // exactly like the Tommy background.
-        let scale = throneIntro
-            ? 1.02 + pushIn * 0.05
-            : 1.24 + pushIn * 0.04
-        let shiftX = throneIntro ? 0
-            : size.width * 0.075
+        let scale = 1.24 + pushIn * 0.04
+        let shiftX = size.width * 0.075
                 - size.width * 0.15 * slideProgress
                 - size.width * 0.02 * pushIn
         let shiftY: CGFloat = 0
         Group {
-            if throneIntro,
-               let url = Bundle.main.url(
-                forResource: "throne-intro",
-                withExtension: "mp4") {
-                IntroVideoView(url: url, loops: false,
-                               frozenAtEnd: throneFrozen)
-            } else if let url = Bundle.main.url(
+            if let url = Bundle.main.url(
                 forResource: "tv-background-candle-smoke",
                 withExtension: "mp4") {
                 IntroVideoView(url: url)
@@ -345,10 +304,6 @@ struct SplashView: View {
         // when that page opens. Same frozen skip
         // button on both intros.
         focus = "skip"
-        if throneIntro {
-            await runThroneTimeline()
-            return
-        }
         // Cinematic lead-in from black (Tommy must not
         // appear abruptly like a photo) + slow sideways
         // slide across the whole 4.5 s intro.
@@ -411,64 +366,6 @@ struct SplashView: View {
         }
     }
 
-    /// Throne intro (build 57, approved clip + sting):
-    /// fade from black like Tommy, clip plays once
-    /// (8.2 s), slight zoom over its end, and only
-    /// AFTER it ends do the accounts/login slide in
-    /// from the right over the frozen last frame.
-    private func runThroneTimeline() async {
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + (reduceMotion ? 0.1 : 0.3)) {
-            withAnimation(self.film(
-                self.reduceMotion ? 0.4 : 1.1)) {
-                self.backgroundOpacity = 1
-            }
-        }
-        // Slight zoom across the last ~2.4 s.
-        try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 400 : 5600))
-        guard phase == .background else { return }
-        withAnimation(film(reduceMotion ? 0.3 : 2.4)) {
-            pushIn = 1
-        }
-        try? await Task.sleep(
-            for: .milliseconds(reduceMotion ? 300 : 2400))
-        guard phase == .background else { return }
-        throneFrozen = true
-        phase = .faceFocus
-        if WamdaAuthGate.isSignedIn {
-            finish()
-        } else {
-            phase = .login
-            withAnimation(film(reduceMotion ? 0.3 : 1.2)) {
-                loginOffset = 0
-                loginOpacity = 1
-            }
-            try? await Task.sleep(
-                for: .milliseconds(reduceMotion ? 300 : 1200))
-            guard phase == .login else { return }
-            focus = LoginOption.stremio.rawValue
-        }
-    }
-
-    /// Approved dark strings sting, extracted from
-    /// the approved clip so it stays in sync and can
-    /// fade out with the Home crossfade. One shot,
-    /// never loops; silence while idle on accounts.
-    private func startThroneSting() {
-        guard let url = Bundle.main.url(
-            forResource: "throne-sting",
-            withExtension: "mp3"),
-              let player = try? AVAudioPlayer(
-                contentsOf: url) else { return }
-        player.numberOfLoops = 0
-        player.volume = 0
-        player.prepareToPlay()
-        player.play()
-        player.setVolume(0.9, fadeDuration: 0.35)
-        firePlayer = player
-    }
-
     private func skipIntroMotion() {
         guard phase == .background || phase == .faceFocus
         else { return }
@@ -476,10 +373,6 @@ struct SplashView: View {
             backgroundOpacity = 1
             pushIn = 1
             slideProgress = 1
-        }
-        if throneIntro {
-            throneFrozen = true
-            firePlayer?.setVolume(0, fadeDuration: 0.4)
         }
         phase = .faceFocus
         Task { @MainActor in

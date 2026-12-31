@@ -659,7 +659,52 @@ struct HomeView: View {
                 poster: followedMeta[metaID]?.poster,
                 value: 0, episodeSourceID: nextSourceID)
         }
-        items = store.kidsFiltered(items.filter {
+        // Build 58: the same work can arrive under two
+        // identities (tt… vs tmdb:…, series vs tv, Arabic
+        // vs English name) and rendered as two cards for
+        // one episode — one with percent, one with time
+        // remaining. Merge by canonical identity (IMDb
+        // id, else shared artwork) and keep ONLY the
+        // card that shows time remaining.
+        var mergedItems: [MetaPreview] = []
+        var mergedKeys: [Set<String>] = []
+        func identityKeys(_ item: MetaPreview) -> Set<String> {
+            var keys: Set<String> = []
+            if let imdb = details[item.typeScopedID]?.imdbID
+                ?? item.resolvedIMDbID {
+                keys.insert("imdb|" + imdb)
+            }
+            if let poster = item.poster, !poster.isEmpty {
+                keys.insert("poster|" + poster)
+            }
+            if let background = item.background,
+               !background.isEmpty {
+                keys.insert("bg|" + background)
+            }
+            return keys
+        }
+        func showsTime(_ item: MetaPreview) -> Bool {
+            guard let label = details[item.typeScopedID]?
+                .remainingLabel else { return false }
+            return !label.contains("%")
+                && !label.contains("\u{066A}")
+        }
+        for item in items {
+            let keys = identityKeys(item)
+            if let index = mergedKeys.firstIndex(where: {
+                !$0.isDisjoint(with: keys)
+            }) {
+                if showsTime(item),
+                   !showsTime(mergedItems[index]) {
+                    mergedItems[index] = item
+                }
+                mergedKeys[index].formUnion(keys)
+            } else {
+                mergedItems.append(item)
+                mergedKeys.append(keys)
+            }
+        }
+        items = store.kidsFiltered(mergedItems.filter {
             !profile.isHiddenFromContinue(
                 type: $0.type, metaID: $0.id)
         }).deduplicatedByTypeScopedID()
