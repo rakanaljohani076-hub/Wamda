@@ -175,14 +175,68 @@ enum ArtworkURL {
         upgraded(urlString, quality: .uhd4k, kind: .backdrop)
     }
 
-    /// Highest clearlogo variant worth requesting: TMDB
-    /// w1280 (round-8 sizing — `original` logos are often
-    /// multi-MB PNGs for a ~700pt slot), Metahub logo ->
-    /// `large`. Callers that still hand-bump Metahub
-    /// /logo/small|medium/ keep working; this makes the
-    /// hand-bump unnecessary. Nil/empty pass through.
+    /// THE clearlogo variant (build 44): one size for
+    /// Home banner, detail page, detail warm and the
+    /// player, so every surface shares one cache key and
+    /// one download. TMDB -> w780 (was w1280: multi-MB
+    /// PNGs for a <=980pt slot, and the player logo sat
+    /// behind the whole detail page at that weight);
+    /// Metahub logo -> `medium` (was `large`); Amazon/
+    /// Google/query/generic sizing capped at 780px.
+    /// Same artwork, smaller file. Nil/empty pass
+    /// through; unknown hosts pass through unchanged.
+    static func logo(_ urlString: String?) -> String? {
+        guard let urlString, !urlString.isEmpty
+        else { return urlString }
+        let host = URL(string: urlString)?.host?
+            .lowercased() ?? ""
+        func hostIs(_ domain: String) -> Bool {
+            host == domain || host.hasSuffix("." + domain)
+        }
+        if hostIs("image.tmdb.org") {
+            return replaceSegment(
+                in: urlString, regex: tmdbRegex,
+                with: "/t/p/w780/")
+        }
+        if hostIs("metahub.space") {
+            // Only the logo segment: a Metahub poster/
+            // background URL handed here by mistake must
+            // not be shrunk.
+            return urlString
+                .replacingOccurrences(
+                    of: "/logo/small/",
+                    with: "/logo/medium/")
+                .replacingOccurrences(
+                    of: "/logo/large/",
+                    with: "/logo/medium/")
+        }
+        if hostIs("media-amazon.com") {
+            return replaceSegment(
+                in: urlString, regex: amazonRegex,
+                with: "_SX780_")
+        }
+        if hostIs("googleusercontent.com") {
+            return replaceSegment(
+                in: urlString, regex: googleRegex,
+                with: "=w780")
+        }
+        if urlString.contains("?width=")
+            || urlString.contains("&width=")
+            || urlString.contains("?w=")
+            || urlString.contains("&w=") {
+            return replaceSegment(
+                in: urlString, regex: querySizeRegex,
+                with: "$1" + "780")
+        }
+        return replaceSegment(
+            in: urlString, regex: genericRegex,
+            with: "/w780/")
+    }
+
+    /// Legacy name; now the unified w780 logo variant
+    /// above (build 44), not the largest available.
     static func highestLogo(_ urlString: String?) -> String? {
-        upgraded(urlString, quality: .high, kind: .backdrop)
+        logo(urlString)
     }
 
     private static func replaceSegment(in text: String,
@@ -202,9 +256,181 @@ enum ArtworkURL {
 enum ArtworkLoadPriority: Sendable {
     case visible
     case prefetch
+    /// Build 43, item 7: the CURRENT title's clearlogo in
+    /// the player session only. Jumps the fetch queue
+    /// (evicting prefetch) and bypasses the negative
+    /// cache, so a transient failure moments earlier does
+    /// not block the player's capped retry for five
+    /// minutes. Nothing else may use this priority.
+    case playerLogo
 
     var gatePriority: GatePriority {
-        self == .visible ? .high : .low
+        switch self {
+        case .prefetch: return .low
+        case .visible: return .high
+        // Build 44: above visible. Joining an in-flight
+        // detail warm PROMOTES that fetch to this tier
+        // (ArtworkImageCache.image), so the current
+        // title's logo no longer queues FIFO behind the
+        // detail backdrop/poster/episodes/cast.
+        case .playerLogo: return .critical
+        }
+    }
+}
+
+/// THE clearlogo contract (build 44, item 2): one
+/// resolved URL (ArtworkURL.logo — TMDB w780, Metahub
+/// medium) and one decode size for Home banner, detail
+/// page, detail warm and the player, so all four share
+/// a single ArtworkImageCache key/download instead of
+/// the old w500-AsyncImage / w1280-1600px split that
+/// never hit across surfaces. PlayerEngine's
+/// ClearLogoArtwork should delegate here:
+///   resolvedURL -> LogoArtwork.resolvedURL
+///   maxPixelSize -> LogoArtwork.maxPixelSize
+///   seed: _logoImage = State(initialValue:
+///       LogoArtwork.cachedImage(logoURLString: request.logo))
+///   TMDB fallback -> LogoArtwork.fetchTMDBLogoURL(...)
+enum LogoArtwork {
+    /// THE logo decode size (bucket 800, matching the
+    /// w780 source; was 1600 for a w1280 download).
+    static let maxPixelSize: CGFloat = 800
+
+    /// Canonical logo URL, or nil for anything that is
+    /// not an http(s) URL with a host. Idempotent:
+    /// resolving an already-resolved URL returns it.
+    static func resolvedURL(_ logoURLString: String?)
+        -> String? {
+        guard let logoURLString,
+              let url = URL(string: logoURLString
+                  .trimmingCharacters(in: .whitespaces)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else { return nil }
+        return ArtworkURL.logo(logoURLString) ?? logoURLString
+    }
+
+    /// Synchronous cache seed (no network, no decode):
+    /// a surface whose logo is already warm renders it
+    /// on the FIRST frame instead of flashing the plain
+    /// title text while an async load notices the hit.
+    /// Accepts a raw or already-resolved URL.
+    static func cachedImage(logoURLString: String?)
+        -> UIImage? {
+        guard let resolved = resolvedURL(logoURLString)
+        else { return nil }
+        return ArtworkImageCache.shared.cachedImage(
+            urlString: resolved, maxPixelSize: maxPixelSize)
+    }
+
+    /// Async load at the shared key. `.playerLogo` is
+    /// for the current title in the player only; it
+    /// promotes a queued warm of the same URL to the
+    /// critical gate tier on join.
+    static func image(
+        logoURLString: String?,
+        priority: ArtworkLoadPriority = .visible)
+        async -> UIImage? {
+        guard let resolved = resolvedURL(logoURLString)
+        else { return nil }
+        return await ArtworkImageCache.shared.image(
+            urlString: resolved,
+            maxPixelSize: maxPixelSize,
+            priority: priority)
+    }
+
+    /// Fire-and-forget warm in a detached task no view
+    /// lifecycle can cancel. Returns the resolved URL
+    /// (for ClearLogoRegistry registration) or nil.
+    @discardableResult
+    static func warm(
+        logoURLString: String?,
+        priority: ArtworkLoadPriority = .visible)
+        -> String? {
+        guard let resolved = resolvedURL(logoURLString)
+        else { return nil }
+        Task.detached(
+            priority: priority == .prefetch
+                ? .utility : .userInitiated) {
+            _ = await ArtworkImageCache.shared.image(
+                urlString: resolved,
+                maxPixelSize: maxPixelSize,
+                priority: priority)
+        }
+        return resolved
+    }
+
+    /// TMDB clearlogo for a title whose meta carries no
+    /// logo (Arabic, then English, then neutral — the
+    /// ranking Home/player already used), at the unified
+    /// w780 size so a detail-page warm, the Home banner
+    /// and the player all share the cache entry. Nil
+    /// without a saved token or a resolvable id; callers
+    /// run this off the playback path — playback never
+    /// waits on it.
+    static func fetchTMDBLogoURL(metaID: String?,
+                                 type: String,
+                                 imdbID: String? = nil)
+        async -> String? {
+        guard let token = DiscoveryService.tmdbToken()
+        else { return nil }
+        let isSeries = ["series", "tv", "show"]
+            .contains(type.lowercased())
+        let resolveType = isSeries ? "series" : "movie"
+        var tmdbID: Int?
+        if let metaID, !metaID.isEmpty {
+            tmdbID = await DiscoveryService.resolveTMDBID(
+                metaID: metaID, type: resolveType,
+                token: token)
+        }
+        if tmdbID == nil, let imdbID, !imdbID.isEmpty,
+           imdbID != metaID {
+            tmdbID = await DiscoveryService.resolveTMDBID(
+                metaID: imdbID, type: resolveType,
+                token: token)
+        }
+        guard let tmdbID,
+              (1...999_999_999).contains(tmdbID),
+              let json = await DiscoveryService.tmdbGET(
+                path: "/\(isSeries ? "tv" : "movie")"
+                    + "/\(tmdbID)/images"
+                    + "?include_image_language=ar,en,null",
+                token: token),
+              let logos = json["logos"]
+                as? [[String: Any]],
+              !logos.isEmpty else { return nil }
+        func languageRank(_ logo: [String: Any]) -> Int {
+            switch logo["iso_639_1"] as? String {
+            case "ar": return 0
+            case "en": return 1
+            case nil: return 2
+            default: return 3
+            }
+        }
+        let best = logos.sorted { a, b in
+            let rankA = languageRank(a)
+            let rankB = languageRank(b)
+            if rankA != rankB { return rankA < rankB }
+            let voteA = (a["vote_average"] as? NSNumber)?
+                .doubleValue ?? 0
+            let voteB = (b["vote_average"] as? NSNumber)?
+                .doubleValue ?? 0
+            if voteA != voteB { return voteA > voteB }
+            let widthA = (a["width"] as? NSNumber)?
+                .intValue ?? 0
+            let widthB = (b["width"] as? NSNumber)?
+                .intValue ?? 0
+            return widthA > widthB
+        }.first
+        guard let path = best?["file_path"] as? String,
+              path.hasPrefix("/"), path.count <= 300,
+              !path.contains(".."), !path.contains("?"),
+              !path.contains("#"),
+              path.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || "/._-".contains($0)
+              }) else { return nil }
+        return "https://image.tmdb.org/t/p/w780" + path
     }
 }
 
@@ -229,6 +455,9 @@ final class ArtworkImageCache: @unchecked Sendable {
     private struct InFlight {
         var task: Task<FetchOutcome, Never>
         var waiters: Int
+        /// Gate handle for this fetch, so a more urgent
+        /// joiner can promote it while it is queued.
+        var gateToken: ConcurrencyGate.Token
     }
     private enum FetchOutcome {
         case image(UIImage?)
@@ -370,24 +599,41 @@ final class ArtworkImageCache: @unchecked Sendable {
             if var existing = inFlight[key] {
                 existing.waiters += 1
                 inFlight[key] = existing
+                // Promotion on join (build 44): the
+                // player joining the detail page's queued
+                // logo warm raises that fetch above every
+                // visible artwork fetch instead of
+                // inheriting its FIFO place. No-op when
+                // the fetch is already running/granted.
+                existing.gateToken.promote(
+                    to: priority.gatePriority)
                 return .joined(existing.task)
             }
-            if let failedAt = failures[urlString],
+            if priority != .playerLogo,
+               let failedAt = failures[urlString],
                Date().timeIntervalSince(failedAt)
                    < Self.failureTTL {
                 return .recentlyFailed
             }
             let taskPriority: TaskPriority =
-                priority == .visible
-                ? .userInitiated : .utility
+                priority == .prefetch
+                ? .utility : .userInitiated
+            // Token first, task second: a joiner arriving
+            // before the fetch reaches the gate can still
+            // promote it (the gate reads the promoted
+            // priority when the fetch queues).
+            let gateToken = fetchGate.makeToken(
+                priority: priority.gatePriority)
             let task = Task.detached(
                 priority: taskPriority) { [self] in
                 await self.fetch(
                     urlString: urlString,
                     maxPixelSize: CGFloat(bucket),
-                    priority: priority)
+                    priority: priority,
+                    gateToken: gateToken)
             }
-            inFlight[key] = InFlight(task: task, waiters: 1)
+            inFlight[key] = InFlight(
+                task: task, waiters: 1, gateToken: gateToken)
             return .joined(task)
         }
         let task: Task<FetchOutcome, Never>
@@ -471,7 +717,8 @@ final class ArtworkImageCache: @unchecked Sendable {
     /// main actor (detached task in `image`).
     private func fetch(urlString: String,
                        maxPixelSize: CGFloat,
-                       priority: ArtworkLoadPriority)
+                       priority: ArtworkLoadPriority,
+                       gateToken: ConcurrencyGate.Token)
         async -> FetchOutcome {
         if Task.isCancelled { return .image(nil) }
         if let disk = diskImage(urlString: urlString,
@@ -480,9 +727,9 @@ final class ArtworkImageCache: @unchecked Sendable {
         }
         do {
             try await fetchGate.acquire(
-                priority: priority.gatePriority,
+                token: gateToken,
                 maxWaiters: Self.maxQueuedFetches,
-                evictLowerPriority: priority == .visible)
+                evictLowerPriority: priority != .prefetch)
         } catch is ConcurrencyGateError {
             return .dropped
         } catch {

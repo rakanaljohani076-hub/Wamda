@@ -147,7 +147,7 @@ email) against official docs or the providers' own clients, then implement.
 - **Native engine**: `AVPlayerViewController` — fast path for HLS/MP4/MOV,
   Dolby Vision Profile 5 / 8.1 and E-AC-3 Atmos where the stream supports
   it. AVKit drives Match Content on this path.
-- **Remux engine**: **AetherEngine 7.84.0** (exact-version pin, SwiftPM),
+- **Remux engine**: **AetherEngine 7.86.0** (exact-version pin, SwiftPM),
   FFmpeg demux + VideoToolbox decode + AVPlayer presentation. Unlike
   VLCKit/libmpv it keeps Apple's Dolby Vision / HDR / Match Content
   handling instead of tone-mapping around it — the reason it was chosen
@@ -238,7 +238,7 @@ connects it in Wamda's Sync section.
   **unverified live** until Rakan connects his account; the Infuse
   side depends on his Infuse Trakt setting and Pro for two-way sync.
 
-### Remux support matrix (AetherEngine 7.84.0, per upstream docs)
+### Remux support matrix (AetherEngine 7.86.0, per upstream docs)
 
 | Area | Support |
 |---|---|
@@ -285,7 +285,7 @@ AetherEngine is LGPL-3.0 with an App Store exception; FFmpeg ships as
 dynamic `AetherLib*` frameworks (LGPL-2.1+) and must stay dynamically
 embedded. libdovi (MIT, © quietvoid) and Anime4K (MIT, © bloc97) notices
 are in `LICENSES.md` and the in-app About section. Exact tag pinned:
-7.84.0. Estimated size impact ≈ +11 MB (one adopter's measurement);
+7.86.0. Estimated size impact ≈ +11 MB (one adopter's measurement);
 confirm from the first CI artifact.
 
 ### Persistence & privacy

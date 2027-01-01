@@ -59,6 +59,208 @@ struct StreamInfo: Hashable {
     var sizeGB: Double? = nil
     var bitrateMbps: Double? = nil
     var languageHints: [String] = []
+    /// Dialogue/audio languages stated by the add-on, as
+    /// ISO-ish codes ("en", "hi", …) in mention order.
+    /// Empty = not stated (the card shows «غير معروف»,
+    /// never a guess).
+    var audioLanguageCodes: [String] = []
+    /// Embedded-subtitle languages stated by the add-on,
+    /// Arabic first when present. Empty = not stated.
+    var subtitleLanguageCodes: [String] = []
+    /// A subtitle track is stated (subs/hardsub/مترجم/…)
+    /// even when its language is not.
+    var hasSubtitleHint: Bool = false
+    /// The add-on explicitly states there are no subtitles
+    /// ("no subs" / «بدون ترجمة») and states no positive
+    /// subtitle signal beside it.
+    var subtitlesExplicitlyNone: Bool = false
+    var isMultiAudio: Bool = false
+    var isDualAudio: Bool = false
+    var isMultiSubtitles: Bool = false
+    /// The add-on EXPLICITLY states original dialogue:
+    /// "original audio/language", subbed/VOSTFR, undubbed,
+    /// «الأصلية». This is the only signal that may put the
+    /// «الأصلية» tag on the card when no dialogue language
+    /// is stated — never inferred from absence, and English
+    /// audio alone no longer counts (build 43: the work's
+    /// real original_language decides, see languageTier).
+    var hasOriginalLanguageHint: Bool = false
+    /// Dubbed dialogue stated (dubbed/dub/مدبلج/Latino/VF…).
+    var isDubbed: Bool = false
+    /// Build 45: an explicit season-pack marker was stated
+    /// ("complete season" / "season pack" / "S01 complete" /
+    /// «الموسم كامل» …) with NO episode marker beside it
+    /// (SxxExx / E01 / "episode N" — see StreamParser).
+    /// The marker alone is not the verdict: whether it
+    /// counts is `isSeasonPack(episodeRuntimeMinutes:)`,
+    /// because a movie is never a season pack.
+    var hasSeasonPackMarker: Bool = false
+
+    var hasArabicSubtitles: Bool {
+        subtitleLanguageCodes.contains("ar")
+    }
+
+    /// Rakan's language tier inside ONE quality tier
+    /// (build 43). Quality always wins first (the score
+    /// bands / sorted()); this only orders same-quality
+    /// sources. Dialogue base, Arabic subtitles +1 on top
+    /// (except Arabic-original, below):
+    ///   4 = original dialogue: stated language matches
+    ///       the work's TMDB original_language, explicit
+    ///       original/subbed, or MULTI/dual (the original
+    ///       track rides along);
+    ///   2 = dialogue unstated — or, when the original
+    ///       language is UNKNOWN (no TMDB token), any
+    ///       stated language too: no token, no punishment
+    ///       and no English stand-in privilege;
+    ///   1 = stated OTHER language (original known, stated
+    ///       dialogue is not it): below unstated at the
+    ///       same subtitle status, so other+Arabic-subs
+    ///       (2) still ties unstated-without-subs and
+    ///       beats dubbed;
+    ///   0 = dubbed with no original track stated.
+    /// Arabic-original special case: stated Arabic audio
+    /// is the original and needs no Arabic-subtitle bonus
+    /// to top the tier (5 either way), and a bare stated
+    /// «Arabic» (parsed as an Arabic subtitle code, no
+    /// dialogue stated) counts as stated Arabic dialogue
+    /// for an Arabic work, not merely a subtitle track.
+    func languageTier(originalLanguage: String?) -> Int {
+        let original = StreamLanguage.normalize(originalLanguage)
+        let stated = audioLanguageCodes.compactMap {
+            StreamLanguage.normalize($0)
+        }
+        let hasOriginalTrack = hasOriginalLanguageHint
+            || isMultiAudio || isDualAudio
+        // Dubbed with no original track stated is last,
+        // whatever language the dub claims to be.
+        if isDubbed, !hasOriginalTrack {
+            return hasArabicSubtitles ? 1 : 0
+        }
+        if let original {
+            if stated.contains(original) {
+                // Arabic original: top with or without
+                // Arabic subtitles (they add nothing).
+                return original == "ar"
+                    ? 5
+                    : 4 + (hasArabicSubtitles ? 1 : 0)
+            }
+            if hasOriginalTrack {
+                return 4 + (original != "ar"
+                            && hasArabicSubtitles ? 1 : 0)
+            }
+            if original == "ar", stated.isEmpty,
+               hasArabicSubtitles {
+                return 5
+            }
+            if !stated.isEmpty {
+                return 1 + (hasArabicSubtitles ? 1 : 0)
+            }
+            return 2 + (hasArabicSubtitles ? 1 : 0)
+        }
+        if hasOriginalTrack {
+            return 4 + (hasArabicSubtitles ? 1 : 0)
+        }
+        return 2 + (hasArabicSubtitles ? 1 : 0)
+    }
+
+    /// Unknown-original tier (legacy callers/tests).
+    var languageTier: Int {
+        languageTier(originalLanguage: nil)
+    }
+
+    /// Build 44 source category — the FIRST ordering key,
+    /// ahead of quality (Rakan never watches dubbed, so a
+    /// dubbed source is last absolutely, whatever its
+    /// quality; this overrides quality-always for the
+    /// dubbed category only). Nothing is hidden: every
+    /// source stays in the list, only the order changes.
+    ///   0 = original-language dialogue with Arabic
+    ///       subtitles (stated original match, explicit
+    ///       original/subbed, or MULTI/dual carrying the
+    ///       original track; an Arabic-original work needs
+    ///       no Arabic-subtitle bonus to sit here);
+    ///   1 = add-on sources: non-dubbed, no embedded
+    ///       subtitles stated (subtitles come from the
+    ///       subtitle add-ons during playback);
+    ///   2 = embedded-subtitle sources, non-dubbed, that
+    ///       did not qualify for category 0;
+    ///   3 = dubbed, last regardless of quality. Explicit
+    ///       dubbing counts, and so does stated dialogue
+    ///       in another language WITHOUT a dubbing word —
+    ///       but only when confirmed against the work's
+    ///       real original_language: with the original
+    ///       unknown, a stated language is never punished
+    ///       as a dub. MULTI/dual/explicit-original with
+    ///       the original track is never dubbed-last, even
+    ///       beside a dubbing word.
+    /// Within a category: quality, then languageTier.
+    func sourceCategory(originalLanguage: String?) -> Int {
+        let original = StreamLanguage.normalize(originalLanguage)
+        let stated = audioLanguageCodes.compactMap {
+            StreamLanguage.normalize($0)
+        }
+        let hasOriginalTrack = hasOriginalLanguageHint
+            || isMultiAudio || isDualAudio
+        let statedOriginal = original != nil
+            && stated.contains(original!)
+        // Dubbed last, absolutely (see above). An explicit
+        // dubbing statement counts even when the dubbed
+        // language happens to match the original.
+        if isDubbed, !hasOriginalTrack { return 3 }
+        if !hasOriginalTrack, !statedOriginal,
+           original != nil, !stated.isEmpty {
+            // Stated dialogue confirmed not to be the
+            // original language: a dub in effect.
+            return 3
+        }
+        // Category 0: original dialogue + Arabic subtitles.
+        if statedOriginal || hasOriginalTrack {
+            if original == "ar" { return 0 }
+            if hasArabicSubtitles { return 0 }
+        }
+        if original == "ar", stated.isEmpty,
+           hasArabicSubtitles, !isDubbed {
+            // Bare stated «Arabic» on an Arabic work is
+            // stated Arabic dialogue (see languageTier).
+            return 0
+        }
+        // Embedded subtitles stated (a language list, a
+        // bare subs/hardsub hint, or multi-subs) put a
+        // non-dubbed source in category 2; no embedded
+        // statement is the add-on-subtitle category 1.
+        let embeddedStated = hasSubtitleHint
+            || !subtitleLanguageCodes.isEmpty
+            || isMultiSubtitles
+        return embeddedStated ? 2 : 1
+    }
+
+    /// Build 45: is this source a whole-season pack rather
+    /// than the requested episode? Rakan's rule: a pack
+    /// is marked 🎁 beside its size and demoted to the
+    /// very end (below even dubbed) — a real episode
+    /// always has priority; nothing is hidden.
+    ///
+    /// `episodeRuntimeMinutes` is the episode context:
+    /// nil means "not an episode" (a movie, or a caller
+    /// that does not know) and NEVER counts as a pack.
+    /// A non-nil value means an episode was requested
+    /// (0 = its runtime is unknown; the value itself no
+    /// longer decides anything).
+    ///
+    /// Build 50, item 6: the ONLY signal is an explicit
+    /// pack statement in the link/name
+    /// (`hasSeasonPackMarker`, parsed). Size NEVER
+    /// counts, at any size and for any source type: the
+    /// old implied-bitrate ceiling marked a genuine
+    /// 108 GB REMUX episode 🎁 and demoted it, which is
+    /// exactly the file Rakan wants first. An explicitly
+    /// stated pack still demotes below episode files
+    /// through the existing pack band / realFirst order.
+    func isSeasonPack(episodeRuntimeMinutes: Int?) -> Bool {
+        episodeRuntimeMinutes != nil && hasSeasonPackMarker
+    }
+
     var isCachedHint: Bool = false
     /// ⌛/⏳ stated by the add-on (not cached yet) — the card's
     /// server line shows ⌛ instead of ⚡.
@@ -82,6 +284,166 @@ struct StreamInfo: Hashable {
             result.append(String(format: "%.1f GB", sizeGB))
         }
         return result
+    }
+}
+
+/// Languages a stream name/description can state, with the
+/// whole tokens that state them (English name, release-tag
+/// code, Arabic name). Conservative on purpose: ambiguous
+/// short codes that are also words/names ("may", "ben",
+/// "pan", "mal", "per") are omitted, so an unstated
+/// language stays «غير معروف» instead of a false claim.
+enum StreamLanguage {
+    static let table:
+        [(code: String, english: String, arabic: String,
+          tokens: [String])] = [
+        ("ar", "Arabic", "العربية",
+         ["arabic", "ara", "عربي", "العربي", "عربية",
+          "العربية", "بالعربية"]),
+        ("en", "English", "الإنجليزية",
+         ["english", "eng", "إنجليزي", "انجليزي",
+          "الإنجليزية", "الانجليزية", "بالإنجليزية"]),
+        ("hi", "Hindi", "الهندية",
+         ["hindi", "hin", "الهندية", "هندي"]),
+        ("ur", "Urdu", "الأردية", ["urdu", "urd", "الأردية"]),
+        ("ta", "Tamil", "التاميلية", ["tamil", "tam"]),
+        ("te", "Telugu", "التيلوغوية", ["telugu"]),
+        ("ml", "Malayalam", "المالايالامية", ["malayalam"]),
+        ("kn", "Kannada", "الكانادية", ["kannada"]),
+        ("bn", "Bengali", "البنغالية", ["bengali", "bangla"]),
+        ("pa", "Punjabi", "البنجابية", ["punjabi"]),
+        ("ko", "Korean", "الكورية",
+         ["korean", "kor", "kr", "الكورية", "كوري"]),
+        ("ja", "Japanese", "اليابانية",
+         ["japanese", "jpn", "jp", "اليابانية", "ياباني"]),
+        ("zh", "Chinese", "الصينية",
+         ["chinese", "mandarin", "cantonese", "zho", "chi",
+          "cn", "chs", "cht", "zh-cn", "zh-tw", "zh-hans",
+          "zh-hant", "الصينية", "صيني"]),
+        ("es", "Spanish", "الإسبانية",
+         ["spanish", "espanol", "español", "castellano",
+          "spa", "الإسبانية", "إسباني"]),
+        ("fr", "French", "الفرنسية",
+         ["french", "francais", "français", "fra", "fre",
+          "الفرنسية", "فرنسي"]),
+        ("de", "German", "الألمانية",
+         ["german", "deutsch", "deu", "ger", "الألمانية"]),
+        ("it", "Italian", "الإيطالية",
+         ["italian", "italiano", "ita", "الإيطالية"]),
+        ("pt", "Portuguese", "البرتغالية",
+         ["portuguese", "portugues", "português", "por",
+          "pt-br", "البرتغالية"]),
+        ("ru", "Russian", "الروسية",
+         ["russian", "rus", "русский", "الروسية", "روسي"]),
+        ("tr", "Turkish", "التركية",
+         ["turkish", "turkce", "türkçe", "tur", "التركية",
+          "تركي"]),
+        ("fa", "Persian", "الفارسية",
+         ["persian", "farsi", "fas", "الفارسية"]),
+        ("nl", "Dutch", "الهولندية",
+         ["dutch", "nederlands", "nld", "dut", "الهولندية"]),
+        ("pl", "Polish", "البولندية", ["polish", "polski"]),
+        ("he", "Hebrew", "العبرية",
+         ["hebrew", "heb", "iw", "العبرية"]),
+        ("th", "Thai", "التايلاندية", ["thai", "tha"]),
+        ("vi", "Vietnamese", "الفيتنامية",
+         ["vietnamese", "vie"]),
+        ("uk", "Ukrainian", "الأوكرانية",
+         ["ukrainian", "ukr", "الأوكرانية"]),
+        ("el", "Greek", "اليونانية",
+         ["greek", "gre", "اليونانية"]),
+        ("id", "Indonesian", "الإندونيسية",
+         ["indonesian", "bahasa", "ind", "الإندونيسية"]),
+        ("sv", "Swedish", "السويدية", ["swedish", "swe"]),
+        ("da", "Danish", "الدنماركية", ["danish"]),
+        ("no", "Norwegian", "النرويجية", ["norwegian"]),
+        ("fi", "Finnish", "الفنلندية", ["finnish"]),
+        ("cs", "Czech", "التشيكية", ["czech", "ces", "cze"]),
+        ("hu", "Hungarian", "المجرية", ["hungarian", "hun"]),
+        ("ro", "Romanian", "الرومانية", ["romanian", "ron"]),
+        ("bg", "Bulgarian", "البلغارية", ["bulgarian", "bul"]),
+        ("hr", "Croatian", "الكرواتية", ["croatian", "hrv"]),
+        ("sr", "Serbian", "الصربية", ["serbian", "srp"]),
+    ]
+
+    static let codeByToken: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in table {
+            for token in entry.tokens where map[token] == nil {
+                map[token] = entry.code
+            }
+        }
+        return map
+    }()
+
+    /// Canonical ISO-639-1 code for any spelling a source
+    /// may state: TMDB original_language ("zh", "ko"),
+    /// ISO-639-2/3 ("zho", "eng", "ara"), legacy/region
+    /// variants ("cn"->zh, "jp"->ja, "kr"->ko, "iw"->he,
+    /// "in"->id, "nb"/"nn"->no, "pt-br"->pt, "zh-hans"->zh,
+    /// "es-419"->es, "en-us"->en), and full language names
+    /// in English or Arabic ("Chinese", "الصينية",
+    /// "Mandarin"). Nil for empty/unknown input — an
+    /// unknown original language must stay unknown, never
+    /// guessed, so stated languages are not punished.
+    static func normalize(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var value = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        // Full names (either language) and table tokens.
+        if let code = codeByToken[value] { return code }
+        for entry in table
+        where value == entry.english.lowercased()
+            || value == entry.arabic {
+            return entry.code
+        }
+        // Underscore/region/script suffixes: keep the
+        // primary subtag ("zh_hans_cn" -> "zh").
+        value = value.replacingOccurrences(of: "_", with: "-")
+        let primary = value.split(separator: "-")
+            .first.map(String.init) ?? value
+        let aliases: [String: String] = [
+            "cn": "zh", "chi": "zh", "zho": "zh",
+            "chs": "zh", "cht": "zh", "hk": "zh", "tw": "zh",
+            "jp": "ja", "jpn": "ja",
+            "kr": "ko", "kor": "ko",
+            "eng": "en", "ara": "ar", "hin": "hi",
+            "urd": "ur", "tam": "ta", "tel": "te",
+            "mal": "ml", "kan": "kn", "ben": "bn",
+            "pan": "pa", "spa": "es", "fra": "fr",
+            "fre": "fr", "deu": "de", "ger": "de",
+            "ita": "it", "por": "pt", "rus": "ru",
+            "tur": "tr", "fas": "fa", "per": "fa",
+            "nld": "nl", "dut": "nl", "pol": "pl",
+            "heb": "he", "iw": "he", "tha": "th",
+            "vie": "vi", "ukr": "uk", "ell": "el",
+            "gre": "el", "ind": "id", "in": "id",
+            "swe": "sv", "dan": "da", "nor": "no",
+            "nb": "no", "nn": "no", "fin": "fi",
+            "ces": "cs", "cze": "cs", "hun": "hu",
+            "ron": "ro", "rum": "ro", "bul": "bg",
+            "hrv": "hr", "srp": "sr",
+        ]
+        if let code = aliases[primary] { return code }
+        if table.contains(where: { $0.code == primary }) {
+            return primary
+        }
+        // A plausible bare 2-letter code TMDB may return
+        // for a language outside the table (e.g. "ms",
+        // "tl"): keep it, so a stated match/other is
+        // still judged against the real original.
+        if primary.count == 2,
+           primary.allSatisfy({ $0.isLetter }) {
+            return primary
+        }
+        return nil
+    }
+
+    static func name(code: String, arabic: Bool) -> String {
+        guard let entry = table.first(where: { $0.code == code })
+        else { return code.uppercased() }
+        return arabic ? entry.arabic : entry.english
     }
 }
 
@@ -325,18 +687,456 @@ enum StreamParser {
             // resolution beside it (initials/title words).
             || (has(["ts"]) && info.qualityRank == 0)
 
-        // Language hints (best-effort from title text)
+        // Dialogue/subtitle languages (context-aware: an
+        // "ENG" tag is audio, "Arabic Subs" is a subtitle
+        // track, "Subtitles: English, Arabic" is a list).
         // Bare "ar"/"en" are aspect-ratio / initials tokens
-        // in release names, not language evidence.
-        let languageWords: [(String, [String])] = [
-            ("ar", ["arabic", "عربي", "ara"]),
-            ("en", ["english", "eng"]),
-            ("multi", ["multi", "dual audio", "dual-audio"])
-        ]
-        for (code, words) in languageWords where has(words) {
-            info.languageHints.append(code)
+        // in release names, not language evidence; "ar"
+        // counts only beside a subtitle marker ("AR Subs").
+        let languages = parseLanguages(fields: [
+            stream.name, stream.title, stream.description
+        ].compactMap { $0 }.map { String($0.prefix(2000)) })
+        info.audioLanguageCodes = languages.audioCodes
+        info.subtitleLanguageCodes = languages.subtitleCodes
+        info.hasSubtitleHint = languages.hasSubtitleHint
+        info.subtitlesExplicitlyNone =
+            languages.subtitlesExplicitlyNone
+            && !languages.hasSubtitleHint
+            && languages.subtitleCodes.isEmpty
+        info.isMultiAudio = languages.isMultiAudio
+        info.isDualAudio = languages.isDualAudio
+        info.isMultiSubtitles = languages.isMultiSubtitles
+        info.hasOriginalLanguageHint =
+            languages.hasOriginalLanguageHint
+        info.isDubbed = languages.isDubbed
+        // Legacy hints (preferred-language scoring, the
+        // comparison table's «عربي مذكور» cell).
+        if languages.audioCodes.contains("ar")
+            || languages.subtitleCodes.contains("ar") {
+            info.languageHints.append("ar")
         }
+        if languages.audioCodes.contains("en")
+            || languages.subtitleCodes.contains("en") {
+            info.languageHints.append("en")
+        }
+        if languages.isMultiAudio || languages.isDualAudio {
+            info.languageHints.append("multi")
+        }
+
+        // Season-pack marker (build 45; build 50 item 6:
+        // this explicit statement is now the ONLY pack
+        // signal — size never counts): an explicit pack
+        // statement ("complete season" / "season pack" /
+        // "full season" / "entire season" / "S01 complete"
+        // / "S01 pack" / «الموسم كامل») with NO episode
+        // marker beside it (SxxExx, E01, "episode N", 1x05,
+        // «الحلقة»): a stream that names its episode is a
+        // real episode however it is packaged. Checked in
+        // the name/title/description AND in the link's
+        // filename (the last URL path component only, so
+        // an opaque debrid hash or a host/path word can
+        // never state a pack). Token checks, not
+        // substrings, so "Packard" or a title word never
+        // counts.
+        func isDigits(_ value: Substring) -> Bool {
+            !value.isEmpty && value.allSatisfy(\.isNumber)
+        }
+        // "s01" / "s1" season token (not "s01e05").
+        func isSeasonToken(_ token: String) -> Bool {
+            token.hasPrefix("s") && token.count <= 3
+                && isDigits(token.dropFirst())
+        }
+        func hasEpisodeMarker(_ token: String) -> Bool {
+            // SxxExx (incl. ranges: s01e01e02 / s01e01-02).
+            if token.hasPrefix("s"),
+               let eIndex = token.dropFirst()
+                   .firstIndex(of: "e") {
+                let season = token[token.index(
+                    after: token.startIndex)..<eIndex]
+                let rest = token[token.index(
+                    after: eIndex)...]
+                if isDigits(season), season.count <= 2,
+                   let first = rest.first, first.isNumber {
+                    return true
+                }
+            }
+            // 1x05 form.
+            if let xIndex = token.firstIndex(of: "x") {
+                let before = token[..<xIndex]
+                let after = token[token.index(
+                    after: xIndex)...]
+                if isDigits(before), before.count <= 2,
+                   isDigits(after), after.count <= 3 {
+                    return true
+                }
+            }
+            // Bare E01 / EP01 episode token.
+            if token.hasPrefix("ep"),
+               isDigits(token.dropFirst(2)),
+               token.count <= 5 {
+                return true
+            }
+            if token.hasPrefix("e"),
+               isDigits(token.dropFirst()),
+               token.count <= 4 {
+                return true
+            }
+            return false
+        }
+        func explicitPackMarker(
+            in tokens: [String]) -> Bool {
+            var episodeStated = tokens.contains {
+                hasEpisodeMarker($0) || $0 == "الحلقة"
+            }
+            if !episodeStated {
+                // "episode 5" / "ep 5" phrase form.
+                for (index, token) in tokens.enumerated()
+                where token == "episode" || token == "ep" {
+                    let next = index + 1 < tokens.count
+                        ? tokens[index + 1] : ""
+                    if isDigits(Substring(next)) {
+                        episodeStated = true
+                        break
+                    }
+                }
+            }
+            var packStated = [
+                "complete season", "season pack", "full season",
+                "entire season", "season complete",
+                "complete series", "full series",
+                "entire series", "seasonpack",
+                "الموسم كامل", "الموسم الكامل", "كامل الموسم",
+                "حزمة الموسم", "المسلسل كامل",
+            ].contains { phrase in
+                phrase.contains(" ")
+                    ? containsPhrase(
+                        tokens,
+                        phrase.split(separator: " ")
+                            .map(String.init))
+                    : tokens.contains(phrase)
+            }
+            if !packStated {
+                // "S01 complete" / "S01 pack" / "complete S01" /
+                // "season 1 complete" / "S01PACK" forms.
+                let packWords = ["complete", "pack", "full"]
+                for (index, token) in tokens.enumerated() {
+                    if token.hasPrefix("s"),
+                       token.hasSuffix("pack"),
+                       isDigits(token.dropFirst()
+                           .dropLast(4)) {
+                        packStated = true
+                        break
+                    }
+                    let next = index + 1 < tokens.count
+                        ? tokens[index + 1] : ""
+                    if isSeasonToken(token),
+                       packWords.contains(next) {
+                        packStated = true
+                        break
+                    }
+                    if packWords.contains(token),
+                       isSeasonToken(next) {
+                        packStated = true
+                        break
+                    }
+                    if token == "season",
+                       isDigits(Substring(next)) {
+                        let after = index + 2 < tokens.count
+                            ? tokens[index + 2] : ""
+                        if packWords.contains(after) {
+                            packStated = true
+                            break
+                        }
+                    }
+                }
+            }
+            return packStated && !episodeStated
+        }
+        // Link filename: last path component, query and
+        // fragment stripped, percent-decoding applied so
+        // "S01%20Complete%20Season.mkv" reads as stated.
+        // The whole URL is NOT parsed: hashes/hosts must
+        // not leak tokens into any other signal either.
+        var linkTokens: [String] = []
+        if let url = stream.url, !url.isEmpty {
+            let path = url.split(separator: "?",
+                                 maxSplits: 1).first
+                .map(String.init) ?? url
+            let filename = path.split(separator: "/")
+                .last.map(String.init) ?? ""
+            linkTokens = tokenize(
+                filename.removingPercentEncoding
+                    ?? filename)
+        }
+        info.hasSeasonPackMarker =
+            explicitPackMarker(in: tokens)
+            || explicitPackMarker(in: linkTokens)
         return info
+    }
+
+    private struct LanguageSignals {
+        var audioCodes: [String] = []
+        var subtitleCodes: [String] = []
+        var hasSubtitleHint = false
+        var subtitlesExplicitlyNone = false
+        var isMultiAudio = false
+        var isDualAudio = false
+        var isMultiSubtitles = false
+        var hasOriginalLanguageHint = false
+        var isDubbed = false
+    }
+
+    /// Which stated languages are dialogue and which are
+    /// subtitle tracks. Per clause (line / |-separated
+    /// segment) a small state machine: an audio/subtitle
+    /// marker colours the language list after it
+    /// ("Subtitles: English, Arabic"), a marker right
+    /// after a language colours that language ("Arabic
+    /// Subs", "Hindi Dubbed"), and a bare mention falls
+    /// back to release-name convention (a language tag is
+    /// dialogue; a bare Arabic mention is the Arabic
+    /// subtitle availability these add-ons state).
+    /// Negations ("no subs", «بدون ترجمة», "not dubbed")
+    /// never count as the thing they negate. Nothing
+    /// stated = empty codes = «غير معروف» on the card.
+    private static func parseLanguages(fields: [String])
+        -> LanguageSignals {
+        var signals = LanguageSignals()
+        var explicitOriginal = false
+        let audioMarkers: Set<String> = [
+            "audio", "dubbed", "dub", "dublado", "dublaj",
+            "صوت", "الصوت", "الحوار", "مدبلج", "مدبلجة",
+            "دبلجة", "دوبلاج",
+        ]
+        let subtitleMarkers: Set<String> = [
+            "sub", "subs", "subtitle", "subtitles",
+            "subtitled", "hardsub", "hardsubs", "softsub",
+            "softsubs", "hardcoded", "ترجمة", "الترجمة",
+        ]
+        let dubMarkers: Set<String> = [
+            "dubbed", "dub", "dublado", "dublaj", "مدبلج",
+            "مدبلجة", "دبلجة", "دوبلاج",
+        ]
+        let negations: Set<String> = [
+            "no", "not", "without", "بدون", "لا", "ليس", "غير",
+            "ليست",
+        ]
+        func addAudio(_ code: String) {
+            if !signals.audioCodes.contains(code) {
+                signals.audioCodes.append(code)
+            }
+        }
+        func addSubtitle(_ code: String) {
+            signals.hasSubtitleHint = true
+            if !signals.subtitleCodes.contains(code) {
+                signals.subtitleCodes.append(code)
+            }
+        }
+
+        for field in fields {
+            let clauses = field.split(whereSeparator: {
+                $0.isNewline || $0 == "|" || $0 == "•"
+                    || $0 == "·" || $0 == ";" || $0 == "—"
+            })
+            for clause in clauses {
+                // Hyphen/colon compounds state both halves
+                // ("arabic-subs", "dual-audio",
+                // "audio:english"); a compound that is
+                // itself a language token ("pt-br") stays
+                // whole.
+                let tokens = tokenize(String(clause))
+                    .flatMap { token -> [String] in
+                        if StreamLanguage.codeByToken[token]
+                            != nil {
+                            return [token]
+                        }
+                        return token.split(
+                            whereSeparator: {
+                                $0 == "-" || $0 == ":"
+                            }).map(String.init)
+                    }
+                // "audio" / "subtitle" list state, and how
+                // many tokens since its marker (a state
+                // never colours a whole description).
+                var state: String? = nil
+                var stateAge = 100
+                var lastLanguageNegated = false
+                for (index, token) in tokens.enumerated() {
+                    stateAge += 1
+                    if stateAge > 16 { state = nil }
+                    let previous = index > 0
+                        ? tokens[index - 1] : ""
+                    let beforePrevious = index > 1
+                        ? tokens[index - 2] : ""
+                    let next = index + 1 < tokens.count
+                        ? tokens[index + 1] : ""
+                    let negated = negations.contains(previous)
+                        || (negations.contains(beforePrevious)
+                            && ["توجد", "يوجد"].contains(previous))
+
+                    // مترجم alone is the Arabic subtitle
+                    // statement («فيلم مترجم»).
+                    if token == "مترجم" || token == "مترجمة" {
+                        if !negated { addSubtitle("ar") }
+                        state = "subtitle"; stateAge = 0
+                        continue
+                    }
+                    // Subbed / VOSTFR: original dialogue
+                    // with subtitles (French for VOSTFR).
+                    if token == "subbed" {
+                        if !negated {
+                            signals.hasSubtitleHint = true
+                            explicitOriginal = true
+                        }
+                        state = "subtitle"; stateAge = 0
+                        continue
+                    }
+                    if token == "vostfr" {
+                        addSubtitle("fr")
+                        explicitOriginal = true
+                        continue
+                    }
+                    // Latino / VF are dubbed-dialogue tags.
+                    if token == "latino" {
+                        addAudio("es")
+                        signals.isDubbed = true
+                        continue
+                    }
+                    if token == "vf" || token == "vff" {
+                        addAudio("fr")
+                        signals.isDubbed = true
+                        continue
+                    }
+                    if token == "undubbed" {
+                        explicitOriginal = true
+                        continue
+                    }
+                    if token == "multi" || token == "dual" {
+                        if subtitleMarkers.contains(next) {
+                            signals.isMultiSubtitles = true
+                            signals.hasSubtitleHint = true
+                        } else if token == "multi" {
+                            signals.isMultiAudio = true
+                        } else {
+                            signals.isDualAudio = true
+                        }
+                        continue
+                    }
+                    if token == "original",
+                       (["audio", "language", "version",
+                         "soundtrack"].contains(next)
+                        || ["audio", "language"]
+                            .contains(previous)) {
+                        explicitOriginal = true
+                        continue
+                    }
+                    if token == "الأصلية" || token == "الاصلية" {
+                        explicitOriginal = true
+                        continue
+                    }
+                    // A marker after its language
+                    // ("Arabic Subs ENG", "Hindi Dubbed")
+                    // has already named its track; only a
+                    // marker before a list ("Subtitles:
+                    // Arabic, English") colours what
+                    // follows, or the ENG after "Arabic
+                    // Subs" would read as a subtitle.
+                    let previousIsLanguage =
+                        StreamLanguage.codeByToken[previous]
+                            != nil || previous == "ar"
+                    if audioMarkers.contains(token) {
+                        if dubMarkers.contains(token), !negated {
+                            signals.isDubbed = true
+                        }
+                        state = previousIsLanguage
+                            ? nil : "audio"
+                        stateAge = 0
+                        continue
+                    }
+                    if subtitleMarkers.contains(token) {
+                        if negated {
+                            // "no subs" / «بدون ترجمة عربية»:
+                            // a stated absence, not a track;
+                            // the negated state also swallows
+                            // a language named right after it.
+                            signals.subtitlesExplicitlyNone = true
+                            state = "none"; stateAge = 0
+                        } else if lastLanguageNegated,
+                                  ["sub", "subs", "subtitle",
+                                   "subtitles"].contains(token) {
+                            // "no Arabic subs" negates the
+                            // Arabic track only; whether
+                            // other subtitles exist is
+                            // unstated, so claim nothing.
+                            state = nil
+                        } else {
+                            signals.hasSubtitleHint = true
+                            state = previousIsLanguage
+                                ? nil : "subtitle"
+                            stateAge = 0
+                        }
+                        lastLanguageNegated = false
+                        continue
+                    }
+                    // "AR Subs": bare "ar" counts only
+                    // directly beside a subtitle marker.
+                    if token == "ar",
+                       subtitleMarkers.contains(next)
+                        || subtitleMarkers.contains(previous) {
+                        if !negated, state != "none" {
+                            addSubtitle("ar")
+                        }
+                        lastLanguageNegated = negated
+                        continue
+                    }
+                    guard let code =
+                        StreamLanguage.codeByToken[token]
+                    else { continue }
+                    if negated {
+                        lastLanguageNegated = true
+                        continue
+                    }
+                    // Inside a negated subtitle statement
+                    // («بدون ترجمة عربية») a bare language
+                    // is part of the negation, unless its
+                    // own marker says otherwise.
+                    if state == "none",
+                       !subtitleMarkers.contains(next),
+                       !audioMarkers.contains(next) {
+                        continue
+                    }
+                    lastLanguageNegated = false
+                    if subtitleMarkers.contains(next)
+                        || next == "subbed"
+                        || next == "مترجم" || next == "مترجمة" {
+                        addSubtitle(code)
+                    } else if audioMarkers.contains(next) {
+                        addAudio(code)
+                    } else if state == "subtitle" {
+                        addSubtitle(code)
+                    } else if state == "audio" {
+                        addAudio(code)
+                    } else if code == "ar" {
+                        addSubtitle(code)
+                    } else {
+                        addAudio(code)
+                    }
+                }
+            }
+        }
+        // Arabic first on the card, mention order otherwise.
+        if let arabic = signals.subtitleCodes
+            .firstIndex(of: "ar"), arabic > 0 {
+            signals.subtitleCodes.remove(at: arabic)
+            signals.subtitleCodes.insert("ar", at: 0)
+        }
+        // Explicit statement only (build 43): MULTI/dual
+        // and a language matching the work's
+        // original_language are judged in languageTier,
+        // where the original is known; English audio is
+        // not assumed original any more.
+        signals.hasOriginalLanguageHint = explicitOriginal
+        return signals
     }
 
     /// Release-name tokens: lowercased, split on anything that
@@ -606,8 +1406,41 @@ enum StreamRanker {
     /// Scores a stream against the user's ranking preferences.
     /// Higher is better. Streams that can neither play nor be
     /// Debrid-resolved score -infinity.
+    ///
+    /// Rakan's ranking rule is lexicographic, encoded as
+    /// bands so no preference bonus can cross them:
+    /// source category first (build 44 — original+Arabic
+    /// subs, then add-on sources, then embedded-subtitle
+    /// sources, dubbed last absolutely regardless of
+    /// quality; see StreamInfo.sourceCategory), then
+    /// quality inside the category, then SIZE inside
+    /// that quality (build 50: same-quality files, e.g.
+    /// the 4K group, largest first), then the language
+    /// tier, then every preference below (remux/HDR/
+    /// audio/…) as the tiebreaker. Unknown size sits
+    /// below every stated size in its quality group.
+    /// Band widths: language step 2000 > the clamped
+    /// preference spread (±900); size step 200000/GB
+    /// (capped 1000 GB) > the whole language range
+    /// (0…5) plus that spread for any size gap over
+    /// ~0.06 GB; quality step 400M > the whole size
+    /// range plus language plus spread; category step
+    /// 2B > the whole quality range (0…4) plus size,
+    /// language and spread. Auto-select
+    /// (best/bestIgnoringFilters) reads this same score,
+    /// so it follows the same order; nothing is hidden.
+    /// Build 45: a season pack (see
+    /// StreamInfo.isSeasonPack) sits in its own band
+    /// BELOW dubbed-last (-20B, under every category
+    /// band), so auto-select never picks a pack while a
+    /// real episode exists; packs keep their relative
+    /// order among themselves. `episodeRuntimeMinutes`
+    /// nil (movie / unknown context) demotes nothing.
     static func score(info: StreamInfo, stream: AddonStream,
-                      settings: CustomizationSettings) -> Double {
+                      settings: CustomizationSettings,
+                      originalLanguage: String? = nil,
+                      episodeRuntimeMinutes: Int? = nil)
+        -> Double {
         guard stream.isPlayable
                 || (stream.isDebridResolvable
                     && settings.debridProvider != .none)
@@ -713,7 +1546,31 @@ enum StreamRanker {
         if info.codecLabel == "HEVC" || info.codecLabel == "AV1" {
             score += 2
         }
-        return score
+        // Lexicographic bands (see the doc comment above):
+        // category first (dubbed last absolutely), then
+        // quality, then size largest-first inside the
+        // quality, then language tier, then preferences.
+        // The clamp only binds on an absurd over-cap size
+        // penalty; ordinary preference scores sit far
+        // inside ±900, so their order is unchanged.
+        let preference = min(max(score, -900), 900)
+        // Season-pack band below dubbed-last (see above).
+        let packBand = info.isSeasonPack(
+            episodeRuntimeMinutes: episodeRuntimeMinutes)
+            ? -20_000_000_000.0 : 0.0
+        // Unknown size = -1 GB: below every stated size
+        // in the same quality group, never above one.
+        let sizeBand = min(info.sizeGB ?? -1, 1_000)
+            * 200_000
+        return packBand
+            - Double(info.sourceCategory(
+                    originalLanguage: originalLanguage))
+                * 2_000_000_000
+            + Double(info.qualityRank) * 400_000_000
+            + sizeBand
+            + Double(info.languageTier(
+                originalLanguage: originalLanguage)) * 2_000
+            + preference
     }
 
     /// Streams in exactly the order the add-ons returned them
@@ -725,7 +1582,9 @@ enum StreamRanker {
     /// a different entry and stays.
     static func rank(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
-        settings: CustomizationSettings
+        settings: CustomizationSettings,
+        originalLanguage: String? = nil,
+        episodeRuntimeMinutes: Int? = nil
     ) -> [RankedStream] {
         var ranked: [RankedStream] = []
         var seen: Set<String> = []
@@ -742,8 +1601,12 @@ enum StreamRanker {
                     addonName: group.addon.manifest.name,
                     stream: stream,
                     info: info,
-                    score: score(info: info, stream: stream,
-                                 settings: settings),
+                    score: score(
+                        info: info, stream: stream,
+                        settings: settings,
+                        originalLanguage: originalLanguage,
+                        episodeRuntimeMinutes:
+                            episodeRuntimeMinutes),
                     signature: signature(
                         addonName: group.addon.manifest.name,
                         info: info)))
@@ -752,27 +1615,85 @@ enum StreamRanker {
         return ranked
     }
 
-    /// Applies the chosen sort order. Only an explicitly chosen
-    /// order reorders anything: `.addonOrder` (the default)
-    /// returns the add-ons' order untouched, and quality/size
-    /// ties keep that order too (Swift's sort is stable) rather
-    /// than falling back to the smart score. `.smart` remains
-    /// available as an explicit choice.
+    /// Applies the chosen sort order to the sources list.
+    ///
+    /// Rakan's rule (build 44): source category first
+    /// (original+Arabic subs > add-on sources >
+    /// embedded-subtitle sources > dubbed last absolutely
+    /// regardless of quality — see
+    /// StreamInfo.sourceCategory(originalLanguage:)),
+    /// then quality inside the category, then size
+    /// largest-first inside that quality (build 50:
+    /// the 4K files together, biggest to smallest;
+    /// unknown size last in its quality group), then
+    /// the language tier. No release/binge continuity or
+    /// server memory outranks that order. Nothing is
+    /// hidden; every source stays, ties keep add-on
+    /// order (Swift's sort is stable). This is the
+    /// default list order: the persisted default sort is
+    /// `.addonOrder`, so that case applies the rule
+    /// instead of returning raw add-on order. `.smart`
+    /// reaches the same order through the banded score,
+    /// with preferences breaking ties inside a tier. An
+    /// explicitly chosen `.size` order is otherwise
+    /// EXEMPT (the user's choice wins): size first,
+    /// quality/language only break size ties. Build 45
+    /// exception to that exemption: a season pack stays
+    /// LAST in every order, size included — Rakan's
+    /// priority is a real episode, and a pack's huge
+    /// size is exactly what would otherwise float it to
+    /// the top of a size sort. Packs order among
+    /// themselves by the chosen order's own keys.
     static func sorted(_ ranked: [RankedStream],
-                       order: StreamSortOrder) -> [RankedStream] {
+                       order: StreamSortOrder,
+                       originalLanguage: String? = nil,
+                       episodeRuntimeMinutes: Int? = nil)
+        -> [RankedStream] {
+        // 1 = real episode (or movie), 0 = season pack.
+        func realFirst(_ ranked: RankedStream) -> Int {
+            ranked.info.isSeasonPack(
+                episodeRuntimeMinutes: episodeRuntimeMinutes)
+                ? 0 : 1
+        }
         switch order {
         case .smart:
-            return ranked.sorted { $0.score > $1.score }
-        case .quality:
+            // Score bands already encode category >
+            // quality > size > language > preferences;
+            // realFirst keeps packs below episode files.
             return ranked.sorted {
-                $0.info.qualityRank > $1.info.qualityRank
+                (realFirst($0), $0.score)
+                    > (realFirst($1), $1.score)
+            }
+        case .quality, .addonOrder:
+            return ranked.sorted {
+                (realFirst($0),
+                 -$0.info.sourceCategory(
+                    originalLanguage: originalLanguage),
+                 $0.info.qualityRank,
+                 $0.info.sizeGB ?? -1,
+                 $0.info.languageTier(
+                    originalLanguage: originalLanguage))
+                    > (realFirst($1),
+                       -$1.info.sourceCategory(
+                        originalLanguage: originalLanguage),
+                       $1.info.qualityRank,
+                       $1.info.sizeGB ?? -1,
+                       $1.info.languageTier(
+                        originalLanguage: originalLanguage))
             }
         case .size:
             return ranked.sorted {
-                ($0.info.sizeGB ?? -1) > ($1.info.sizeGB ?? -1)
+                (realFirst($0),
+                 ($0.info.sizeGB ?? -1),
+                 Double($0.info.qualityRank),
+                 Double($0.info.languageTier(
+                    originalLanguage: originalLanguage)))
+                    > (realFirst($1),
+                       ($1.info.sizeGB ?? -1),
+                       Double($1.info.qualityRank),
+                       Double($1.info.languageTier(
+                        originalLanguage: originalLanguage)))
             }
-        case .addonOrder:
-            return ranked
         }
     }
 
@@ -816,9 +1737,16 @@ enum StreamRanker {
     /// passes the auto-select quality filters, if any.
     static func best(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
-        settings: CustomizationSettings
+        settings: CustomizationSettings,
+        originalLanguage: String? = nil,
+        episodeRuntimeMinutes: Int? = nil
     ) -> RankedStream? {
-        rank(groups: groups, settings: settings)
+        // The pack band in score() keeps a season pack
+        // from ever being the pick while a real episode
+        // passes the same filters.
+        rank(groups: groups, settings: settings,
+             originalLanguage: originalLanguage,
+             episodeRuntimeMinutes: episodeRuntimeMinutes)
             .filter {
                 isAutoCandidate(stream: $0.stream,
                                 settings: settings)
@@ -834,9 +1762,13 @@ enum StreamRanker {
     /// "nothing matched your filters" while offering manual choice).
     static func bestIgnoringFilters(
         groups: [(addon: InstalledAddon, streams: [AddonStream])],
-        settings: CustomizationSettings
+        settings: CustomizationSettings,
+        originalLanguage: String? = nil,
+        episodeRuntimeMinutes: Int? = nil
     ) -> RankedStream? {
-        rank(groups: groups, settings: settings)
+        rank(groups: groups, settings: settings,
+             originalLanguage: originalLanguage,
+             episodeRuntimeMinutes: episodeRuntimeMinutes)
             .filter {
                 isAutoCandidate(stream: $0.stream,
                                 settings: settings)

@@ -451,6 +451,44 @@ extension View {
     }
 }
 
+/// Build 54 glass capsule (top bar + «شاهد الآن»):
+/// one shared style so both read as the same glass.
+/// Solid dark translucent fill + hairline gradient
+/// stroke instead of ultraThinMaterial: no backdrop
+/// blur is re-rendered over the moving banner/trailer
+/// on every focus move (smoothness requirement).
+struct WamdaGlassCapsule: ViewModifier {
+    var focused: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.black.opacity(
+                        focused ? 0.42 : 0.34)))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    focused ? 0.85 : 0.45),
+                                Color.white.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: focused ? 2 : 1.5))
+            .shadow(color: .black.opacity(0.35),
+                    radius: 16, y: 5)
+    }
+}
+
+extension View {
+    func wamdaGlassCapsule(focused: Bool = false)
+        -> some View {
+        modifier(WamdaGlassCapsule(focused: focused))
+    }
+}
+
 /// Width of the overlay sidebar when it floats over a full-bleed
 /// banner section (Home/Discover): banner artwork ignores it,
 /// row titles / poster rows / hero text inset by it so nothing
@@ -476,18 +514,25 @@ extension Notification.Name {
         Notification.Name("wamda.focusChrome")
 }
 
-/// Built-in profile avatar: one of Rakan's embedded images
-/// (`ProfileAvatarImages`), fill-cropped CIRCULAR everywhere it
-/// shows (picker, profile header, top bar) with a subtle border
-/// and glow. Falls back to a gradient + SF Symbol if the embedded
+/// Built-in profile avatar: an embedded instrument photo
+/// (`ProfileAvatarInstruments`, checked first) or one of
+/// Rakan's embedded images (`ProfileAvatarImages`),
+/// fill-cropped SQUARE with soft corners (~22% radius)
+/// everywhere it shows (accounts screen, picker, profile
+/// header, top-bar corner) with a subtle border and glow.
+/// Falls back to a gradient + SF Symbol if the embedded
 /// image ever fails to decode.
 struct ProfileAvatarView: View {
     let avatar: ProfileAvatar
     var size: CGFloat = 84
 
+    /// Soft-corner radius shared by the clip and border.
+    var cornerRadius: CGFloat { size * 0.22 }
+
     var body: some View {
         Group {
-            if let image = ProfileAvatarImages.image(for: avatar.id) {
+            if let image = ProfileAvatarInstruments.image(for: avatar.id)
+                ?? ProfileAvatarImages.image(for: avatar.id) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -504,9 +549,11 @@ struct ProfileAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(Circle())
+        .clipShape(RoundedRectangle(
+            cornerRadius: cornerRadius, style: .continuous))
         .overlay(
-            Circle()
+            RoundedRectangle(
+                cornerRadius: cornerRadius, style: .continuous)
                 .stroke(Color.white.opacity(0.28),
                         lineWidth: max(1.5, size * 0.022)))
         .shadow(color: (Color(hex: avatar.gradientEndHex) ?? .black)
@@ -541,35 +588,53 @@ struct WamdaPosterFocusButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .focusEffectDisabled()
-                .overlay(alignment: .top) {
+                // Build 45: NO fixed poster-size frame on
+                // the ring. The old ring was pinned to
+                // WamdaMetrics.posterWidth/Height, so when
+                // the trailer preview expanded the card
+                // wide the video grew but this border
+                // stayed base-size in the middle of it —
+                // three stuck-together rectangles. An
+                // unframed overlay shape is proposed the
+                // label's actual bounds, so the ring now
+                // follows the card at rest AND expanded,
+                // exactly like WamdaScaleFocusButtonStyle
+                // (Home rows) already did. Every call
+                // site's label is a bare PosterCard
+                // (poster only, no title below), so label
+                // bounds == poster rect.
+                .overlay {
                     RoundedRectangle(
                         cornerRadius: store.palette.cardCornerRadius,
                         style: .continuous)
-                        .stroke(
+                        .strokeBorder(
+                            // Dexter-poster edges: warm
+                            // white → gold, cursor only.
+                            // Build 43: inside the poster
+                            // bounds, never half outside.
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(
                                         isFocused ? 0.95 : 0),
-                                    Color.white.opacity(
-                                        isFocused ? 0.45 : 0)],
+                                    Color(red: 233 / 255,
+                                          green: 196 / 255,
+                                          blue: 106 / 255)
+                                        .opacity(
+                                            isFocused ? 0.90 : 0)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing),
                             lineWidth: isFocused ? 3 : 0)
-                        .frame(
-                            width: WamdaMetrics.posterWidth(
-                                store.settings),
-                            height: WamdaMetrics.posterHeight(
-                                store.settings))
                 }
-                .shadow(color: isFocused
-                        ? Color.white.opacity(0.35) : .clear,
-                        radius: 18, y: 6)
+                // Build 43: no coloured focus shadow.
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? 1.06 : 1))
                 .animation(.easeOut(duration: 0.16),
                            value: isFocused)
                 .animation(.easeOut(duration: 0.12),
                            value: configuration.isPressed)
+                // Build 48: focused/expanded card above
+                // neighbours (see RootView style note).
+                .zIndex(isFocused ? 10 : 0)
         }
     }
 }
@@ -608,18 +673,14 @@ struct WamdaFocusButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .focusEffectDisabled()
+                // Build 43: border inside the bounds only —
+                // no glass/wash layer behind the button and
+                // no coloured focus shadow; scale stays.
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: max(cornerRadius - ringInset, 0),
                         style: .continuous)
-                        .fill(Color.white.opacity(
-                            isFocused ? 0.08 : 0))
-                        .overlay(
-                            RoundedRectangle(
-                                cornerRadius: max(
-                                    cornerRadius - ringInset, 0),
-                                style: .continuous)
-                                .stroke(
+                        .strokeBorder(
                                     LinearGradient(
                                         colors: [
                                             Color.white.opacity(
@@ -630,11 +691,8 @@ struct WamdaFocusButtonStyle: ButtonStyle {
                                                     ? 0.45 : 0)],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing),
-                                    lineWidth: isFocused ? 3 : 0))
+                            lineWidth: isFocused ? 3 : 0)
                         .padding(ringInset))
-                .shadow(color: isFocused
-                        ? Color.white.opacity(0.35) : .clear,
-                        radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? focusedScale : 1))
                 .animation(.easeOut(
@@ -713,6 +771,86 @@ private enum ArtworkURLMemo {
     }
 }
 
+/// Clearlogo title artwork on the SHARED logo cache
+/// (build 44, item 2): LogoArtwork's one resolved URL
+/// (TMDB w780 / Metahub medium) + one decode size, the
+/// same key the detail warm and the player use, so a
+/// logo warmed on any surface renders everywhere with
+/// no second download. The body seeds synchronously
+/// from the memory cache — a warm logo shows on the
+/// first frame instead of flashing the fallback title
+/// text while an async load notices the hit (the old
+/// Home AsyncImage had its own unshared cache, and
+/// every surface started from nil). Fallback shows
+/// while loading, and permanently when there is no
+/// logo URL or the load fails.
+struct SharedClearLogoView<Fallback: View>: View {
+    let logoURLString: String?
+    let title: String
+    var maxWidth: CGFloat = 820
+    var maxHeight: CGFloat = 190
+    var alignment: Alignment = .leading
+    var shadowRadius: CGFloat = 14
+    var shadowY: CGFloat = 4
+    @ViewBuilder var fallback: () -> Fallback
+
+    @State private var image: UIImage?
+    @State private var loadedURL: String?
+    @State private var failedURL: String?
+
+    var body: some View {
+        let resolved = LogoArtwork.resolvedURL(logoURLString)
+        // Sync seed first, async result second: both are
+        // fenced to the CURRENT url, so a recycled view
+        // never shows the previous title's logo.
+        let shown = resolved.flatMap { url -> UIImage? in
+            if loadedURL == url, let image { return image }
+            return LogoArtwork.cachedImage(
+                logoURLString: url)
+        }
+        Group {
+            if let shown {
+                Image(uiImage: shown)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: maxWidth,
+                           maxHeight: maxHeight,
+                           alignment: alignment)
+                    .shadow(color: .black.opacity(0.55),
+                            radius: shadowRadius,
+                            y: shadowY)
+                    .accessibilityLabel(title)
+            } else {
+                fallback()
+            }
+        }
+        .task(id: resolved) {
+            guard let resolved, failedURL != resolved
+            else { return }
+            if LogoArtwork.cachedImage(
+                logoURLString: resolved) != nil {
+                return
+            }
+            let loaded = await LogoArtwork.image(
+                logoURLString: resolved,
+                priority: .visible)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                image = loaded
+                loadedURL = resolved
+            } else {
+                // Keep the fallback; do not retry this
+                // URL on every render (the cache
+                // negative-caches it anyway). A later
+                // player load bypasses that negative
+                // cache at .playerLogo priority.
+                failedURL = resolved
+                if loadedURL == resolved { image = nil }
+            }
+        }
+    }
+}
+
 struct PosterImage: View {
     @EnvironmentObject private var store: AppStore
     let urlString: String?
@@ -720,6 +858,13 @@ struct PosterImage: View {
     var kind: ArtworkKind = .poster
     /// Second-chance artwork when the primary is nil/broken.
     var fallbackURLString: String? = nil
+    /// Further candidates after the fallback, in order
+    /// (build 46 poster chain: add-on poster -> TMDB
+    /// poster -> backdrop -> TMDB backdrop). Candidates
+    /// may be inserted asynchronously (TMDB lookup);
+    /// artwork already on screen stays up while the
+    /// better candidate loads — no placeholder flash.
+    var additionalFallbackURLStrings: [String] = []
     /// Detail page forces max quality regardless of poster setting.
     var qualityOverride: PosterQuality? = nil
     /// Decode cap (longest side, px). Callers pass ~2x tile size;
@@ -735,8 +880,11 @@ struct PosterImage: View {
     /// its card is focused). Flipping back to false keeps any
     /// already-loaded image for the fade-out / next focus.
     var loadsArtwork: Bool = true
-    /// .fit shows the WHOLE image uncropped (poster cards,
-    /// item 3); .fill (default) covers full-bleed backdrops.
+    /// .fill (default) covers the frame, cropping
+    /// overflow — poster cards always fill (build 46:
+    /// .fit letterboxed a landscape image in a portrait
+    /// card with black bars). .fit remains only for
+    /// whole-artwork surfaces (detail backdrop, logos).
     var contentMode: ContentMode = .fill
     /// Focal anchor for .fill overflow (round 10 banner):
     /// .top keeps heads/faces in frame and crops the
@@ -744,11 +892,22 @@ struct PosterImage: View {
     /// matters when the artwork aspect differs from the
     /// frame; exact-aspect art is never cropped.
     var imageAlignment: Alignment = .center
+    /// Primary candidate failed its first load attempt
+    /// (build 46): PosterCard starts its TMDB artwork
+    /// lookup from here when the add-on poster URL is
+    /// present but broken. Fires once per candidate set.
+    var onPrimaryFailed: (() -> Void)? = nil
 
     @State private var image: UIImage?
     /// Task key the current `image` belongs to, so a recycled cell
     /// never shows the previous title's artwork.
     @State private var loadedKey: String?
+    /// Candidate URL the current `image` came from: when
+    /// a better candidate is inserted ahead of it (TMDB
+    /// poster arriving after the backdrop showed), the
+    /// image stays on screen instead of flashing the
+    /// placeholder while the new candidate loads.
+    @State private var loadedURL: String?
 
     private var quality: PosterQuality {
         qualityOverride ?? store.settings.posterQuality
@@ -761,7 +920,9 @@ struct PosterImage: View {
     /// left/right-arrow lag.
     private var candidates: [String] {
         var seen = Set<String>()
-        return [urlString, fallbackURLString]
+        let raw: [String?] = [urlString, fallbackURLString]
+            + additionalFallbackURLStrings.map { Optional($0) }
+        return raw
             .compactMap {
                 ArtworkURLMemo.upgraded($0, quality: quality,
                                         kind: kind)
@@ -778,16 +939,22 @@ struct PosterImage: View {
     }
 
     var body: some View {
-        ZStack(alignment: imageAlignment) {
-            // Placeholder only until artwork lands: with
-            // .fit posters it must not peek out around the
-            // uncropped image, and dropping it saves overdraw.
-            if showsPlaceholder,
-               image == nil || loadedKey != taskKey {
+        // Artwork on screen for the current candidate set,
+        // or for a candidate still in the set after a
+        // better one was inserted ahead of it (build 46).
+        let shownImage: UIImage? =
+            loadedKey == taskKey
+            || loadedURL.map({ candidates.contains($0) })
+                == true
+            ? image : nil
+        return ZStack(alignment: imageAlignment) {
+            // Placeholder only until artwork lands; dropping
+            // it once artwork shows saves overdraw.
+            if showsPlaceholder, shownImage == nil {
                 placeholder
             }
-            if let image, loadedKey == taskKey {
-                Image(uiImage: image)
+            if let shownImage {
+                Image(uiImage: shownImage)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
                     .transition(.opacity)
@@ -816,38 +983,45 @@ struct PosterImage: View {
             if taskKey == key {
                 image = nil
                 loadedKey = nil
+                loadedURL = nil
             }
+            onPrimaryFailed?()
             return
         }
         let cap = min(max(maxPixelSize, 200), 3840)
-        func publish(_ loaded: UIImage) -> Bool {
+        func publish(_ loaded: UIImage, url: String) -> Bool {
             guard !Task.isCancelled, taskKey == key
             else { return false }
             image = loaded
             loadedKey = key
+            loadedURL = url
             return true
         }
-        // Cached primary: done. A cached FALLBACK is only an
-        // interim picture — the old code returned it as final
-        // and never fetched the primary, so a poster that once
-        // fell back stayed on the wrong/low artwork for the
-        // whole mount.
-        if let cached = ArtworkImageCache.shared.cachedImage(
-            urlString: urls[0], maxPixelSize: cap) {
-            _ = publish(cached)
-            return
+        // Best cached candidate first: a cached FALLBACK
+        // is only an interim picture — the old code
+        // returned it as final and never fetched the
+        // primary, so a poster that once fell back stayed
+        // on the wrong/low artwork for the whole mount.
+        // Only candidates AHEAD of the one showing are
+        // still owed a fetch.
+        var showingIndex: Int?
+        for (index, url) in urls.enumerated() {
+            if let cached = ArtworkImageCache.shared
+                .cachedImage(urlString: url,
+                             maxPixelSize: cap) {
+                if publish(cached, url: url) {
+                    if index == 0 { return }
+                    showingIndex = index
+                }
+                break
+            }
         }
-        var showingFallback = false
-        if urls.count > 1,
-           let cached = ArtworkImageCache.shared.cachedImage(
-               urlString: urls[1], maxPixelSize: cap) {
-            showingFallback = publish(cached)
-        }
-        // Primary first, then fallback; then bounded retries
-        // of the primary (or of both when nothing showed) so
-        // a transient failure / negative-cache window does
-        // not pin the placeholder or the fallback forever
-        // while the cell stays on screen. Lazy cells cancel
+        // Candidates in order; then bounded retries of
+        // the ones ahead of whatever is showing (or of
+        // all when nothing showed) so a transient
+        // failure / negative-cache window does not pin
+        // the placeholder or a fallback forever while
+        // the cell stays on screen. Lazy cells cancel
         // this task when they scroll away.
         let retryDelays: [UInt64] = [
             0, 15_000_000_000, 45_000_000_000,
@@ -859,32 +1033,38 @@ struct PosterImage: View {
                 guard !Task.isCancelled, taskKey == key
                 else { return }
             }
-            // Nothing on screen: retry both candidates.
-            // Fallback showing: retry only the primary.
-            let order = showingFallback ? [urls[0]] : urls
-            for url in order {
+            let order = showingIndex.map {
+                Array(0..<$0)
+            } ?? Array(urls.indices)
+            for index in order {
+                let url = urls[index]
                 let loaded = await ArtworkImageCache.shared
                     .image(urlString: url, maxPixelSize: cap)
                 guard !Task.isCancelled, taskKey == key
                 else { return }
                 if let loaded {
-                    if url == urls[0] {
-                        _ = publish(loaded)
-                        return
+                    if publish(loaded, url: url) {
+                        if index == 0 { return }
+                        showingIndex = index
                     }
-                    showingFallback = publish(loaded)
+                    // First success this attempt is the
+                    // best available now; later (worse)
+                    // candidates must not overwrite it.
+                    break
+                }
+                if index == 0, attempt == 0 {
+                    // Add-on poster present but broken:
+                    // let the card start its TMDB lookup
+                    // while the backdrop covers meanwhile.
+                    onPrimaryFailed?()
                 }
             }
-            if showingFallback, attempt == 0 {
-                // Fallback is on screen; keep retrying only
-                // the primary on the schedule above.
-                continue
-            }
         }
-        if !showingFallback, taskKey == key,
+        if showingIndex == nil, taskKey == key,
            !Task.isCancelled {
             image = nil
             loadedKey = nil
+            loadedURL = nil
         }
     }
 
@@ -928,12 +1108,17 @@ struct PosterImage: View {
 /// call-site compatibility and are ignored. Year/duration
 /// badges still follow their settings (default off).
 ///
-/// Focused poster (item 3): NO morph to landscape, NO crop.
-/// The card keeps its exact portrait geometry and the whole
-/// poster stays visible (aspect-fit); focus only scales it
-/// (button style) and lights the snowy-glass border/glow
-/// (item 8). `morphsOnFocus` is kept for call-site
-/// compatibility and deliberately ignored.
+/// Focused poster: focus only scales it (button style)
+/// and lights the snowy-glass border/glow (item 8).
+/// Artwork ALWAYS fills the card frame, cropped
+/// (build 46, item 4: aspect-fit letterboxed a
+/// landscape image in a portrait card with black
+/// top/bottom bars). Build 42: while the
+/// focus preview plays, the card EXPANDS WIDE (animated
+/// width, height unchanged) and the trailer plays muted
+/// inside the expanded rect, like the reference clip;
+/// moving focus collapses it and stops playback.
+/// `morphsOnFocus` is kept for call-site compatibility.
 struct PosterCard: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.isFocused) private var isFocused
@@ -951,6 +1136,16 @@ struct PosterCard: View {
     /// portrait even when the global poster shape is
     /// landscape). Nil follows `settings.posterShape`.
     var shapeOverride: PosterShape? = nil
+    /// Card width override (build 46, item 7): search
+    /// results fit exactly three across beside the
+    /// keyboard, slightly under the row card width.
+    var widthOverride: CGFloat? = nil
+    /// Build 48: fired when the trailer preview expands
+    /// the card, so the owning row can scroll it fully
+    /// into view when it opens near a screen edge
+    /// instead of clipping (Rakan: no advancing two
+    /// titles to see the whole preview).
+    var onPreviewExpanded: (() -> Void)? = nil
 
     /// Height of the title block under the poster, so
     /// callers overlaying the card's bottom edge (Home
@@ -969,21 +1164,29 @@ struct PosterCard: View {
         }
         return height
     }
-    /// Muted trailer preview state (round 8). Root cause of
-    /// "enabled in Settings but never plays on a poster":
-    /// the dwell timer existed ONLY on the Home/Discover
-    /// hero banner — PosterCard itself had no focus timer,
-    /// no trailer lookup, and no player, so resting on any
-    /// poster in a row/grid did nothing. The card now owns
-    /// the same contract as the banner: focus rests for
-    /// `trailerPreviewDelay` (off/1/3/5 s), then a DIRECT
-    /// trailer (add-on meta trailerStreams) plays muted
-    /// inside the poster rect; moving focus cancels both
-    /// the timer and playback. YouTube-only trailers never
-    /// preview (no extraction) — most TMDB trailers are
-    /// YouTube keys, so those titles honestly stay posters.
+    /// Muted focus-preview state. Focus rests 0.6 s
+    /// before any fetch, then for `trailerPreviewDelay`,
+    /// then the trailer (add-on direct link, official
+    /// full trailer first, else iTunes 30-second preview
+    /// — see DiscoveryService.directTrailer; build 43
+    /// deleted YouTube extraction) plays muted inside
+    /// the expanded card. `focusPreviewMode` decides what
+    /// plays: shortClips (default) loops a ~20 s segment
+    /// from ~25% in, trailers plays it full from the
+    /// start, off never previews. Moving focus cancels
+    /// the timer, collapses the card and stops playback.
     @State private var previewTrailer: AddonStream?
     @State private var previewTask: Task<Void, Never>?
+    /// TMDB artwork fallback (build 46, item 6), fenced
+    /// to the title it was fetched for so a recycled
+    /// card never shows the previous title's poster.
+    /// `artworkFallbackKey` is set only when the lookup
+    /// SETTLES (hit or miss) for that title.
+    @State private var tmdbPosterURL: String?
+    @State private var tmdbBackdropURL: String?
+    @State private var artworkFallbackKey: String?
+    @State private var artworkLookupKey: String?
+    @State private var artworkTask: Task<Void, Never>?
 
     /// Round 10 (item 2): never a title under the poster,
     /// whatever the call site or the old setting says. The
@@ -995,6 +1198,7 @@ struct PosterCard: View {
         shapeOverride ?? store.settings.posterShape
     }
     private var baseWidth: CGFloat {
+        if let widthOverride { return widthOverride }
         let portrait = WamdaMetrics.portraitWidth(store.settings)
         return effectiveShape == .landscape
             ? portrait * 1.5 : portrait
@@ -1002,10 +1206,55 @@ struct PosterCard: View {
     private var height: CGFloat {
         baseWidth / effectiveShape.aspectRatio
     }
-    /// Fixed geometry, focused or not (item 3).
-    private var currentWidth: CGFloat { baseWidth }
+    /// Expanded while the preview plays: landscape width
+    /// (16:9 of the unchanged height), capped at 2.4x the
+    /// base width so a large portrait card cannot swallow
+    /// the row; already-landscape cards don't grow.
+    private var isExpanded: Bool {
+        isFocused && previewTrailer != nil
+            && store.settings.focusPreviewMode != .off
+    }
+    private var expandedWidth: CGFloat {
+        max(baseWidth, min(height * 16 / 9, baseWidth * 2.4))
+    }
+    private var currentWidth: CGFloat {
+        isExpanded ? expandedWidth : baseWidth
+    }
     private var artworkMaxPixelSize: CGFloat {
         max(baseWidth, height) * 2
+    }
+    private var hasAddonPoster: Bool {
+        !(meta.poster?.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+    /// Artwork candidate chain (build 46, item 6):
+    /// portrait — add-on poster -> TMDB poster ->
+    /// backdrop -> TMDB backdrop -> placeholder last.
+    /// Landscape/expanded — backdrop chain first for
+    /// the wide rect, posters after (fill-cropped).
+    /// TMDB entries count only once settled for THIS
+    /// title, so a recycled card cannot leak artwork.
+    private var artworkChain: [String?] {
+        let settled = artworkFallbackKey
+            == meta.typeScopedID
+        let tmdbPoster = settled ? tmdbPosterURL : nil
+        let tmdbBackdrop = settled ? tmdbBackdropURL : nil
+        if effectiveShape == .landscape || isExpanded {
+            return [meta.background, tmdbBackdrop,
+                    meta.poster, tmdbPoster]
+        }
+        return [meta.poster, tmdbPoster,
+                meta.background, tmdbBackdrop]
+    }
+    /// No icon+name placeholder flash while the TMDB
+    /// fallback for a poster-less title is still
+    /// loading (build 46): the plain dark card (or the
+    /// backdrop, when there is one) shows instead, and
+    /// the placeholder appears only once the whole
+    /// chain has settled with nothing.
+    private var artworkPlaceholderDeferred: Bool {
+        !hasAddonPoster
+            && artworkFallbackKey != meta.typeScopedID
     }
     /// Per-theme card treatment: Glass cards get a brighter
     /// glass edge and soft lift, OLED cards stay flat on true
@@ -1042,26 +1291,45 @@ struct PosterCard: View {
                 // artwork at every width and unfocusing never
                 // flashes a placeholder.
                 PosterImage(
-                    urlString: effectiveShape == .landscape
-                        ? (meta.background ?? meta.poster)
-                        : meta.poster,
+                    urlString: artworkChain.first ?? nil,
                     title: meta.name,
-                    fallbackURLString: effectiveShape
-                        == .landscape ? meta.poster : meta.background,
+                    fallbackURLString: artworkChain
+                        .dropFirst().first ?? nil,
+                    additionalFallbackURLStrings:
+                        artworkChain.dropFirst(2)
+                            .compactMap { $0 },
                     maxPixelSize: artworkMaxPixelSize,
-                    // Whole poster, never cropped (item 3).
-                    contentMode: .fit
+                    showsPlaceholder:
+                        !artworkPlaceholderDeferred,
+                    // ALWAYS fill the frame, cropped —
+                    // rest, expanded trailer state, rows
+                    // and grids (build 46, item 4). The
+                    // old rest-state .fit letterboxed a
+                    // landscape image in the portrait
+                    // card (black top/bottom bars).
+                    contentMode: .fill,
+                    onPrimaryFailed: {
+                        scheduleArtworkFallback()
+                    }
                 )
                 .frame(width: currentWidth, height: height)
                 // Trailer preview fills the same poster rect
                 // (geometry/focus ring unchanged); the outer
                 // clipShape rounds its corners with the card.
                 if isFocused, let trailer = previewTrailer,
+                   store.settings.focusPreviewMode != .off,
                    let url = trailer.url
                     .flatMap(URL.init(string:)) {
-                    TrailerPreviewView(
+                    FocusTrailerPreviewView(
                         url: url,
-                        headers: trailer.requestHeaders)
+                        headers: trailer.requestHeaders,
+                        mode: store.settings.focusPreviewMode,
+                        onFailure: {
+                            if previewTrailer?.url
+                                == trailer.url {
+                                stopTrailerPreview()
+                            }
+                        })
                         .frame(width: currentWidth,
                                height: height)
                         .allowsHitTesting(false)
@@ -1070,8 +1338,12 @@ struct PosterCard: View {
                         Spacer(minLength: 0)
                         HStack {
                             Label(
-                                store.tr("إعلان", "Trailer"),
-                                systemImage: "speaker.slash.fill")
+                                store.settings.focusPreviewMode
+                                    == .shortClips
+                                    ? store.tr("مقطع قصير",
+                                               "Short Clip")
+                                    : store.tr("إعلان", "Trailer"),
+                                systemImage: "speaker.wave.2.fill")
                                 .font(WamdaTypography.font(
                                     store.settings,
                                     size: WamdaMetrics.captionSize,
@@ -1092,8 +1364,9 @@ struct PosterCard: View {
                     .allowsHitTesting(false)
                 }
             }
-            // Black behind the aspect-fit poster so any
-            // letterbox sliver reads as part of the card.
+            // Black behind the fill-cropped artwork while
+            // it loads (and while the TMDB fallback for a
+            // poster-less title is pending).
             .background(Color.black)
             .frame(width: currentWidth, height: height)
             .clipShape(RoundedRectangle(
@@ -1108,19 +1381,28 @@ struct PosterCard: View {
                                      cornerRadius: store.palette.cardCornerRadius)
                 }
             }
-            // Unfocused edge only. The focused cursor (ring +
-            // scale + glow) is drawn by the ONE poster button
-            // style (WamdaPosterFocusButtonStyle) exactly on
-            // this card's bounds — the card drawing its own
-            // focused border/shadow on a different animation
-            // curve made the ring lag/detach from the card
-            // (cursor not tracking) and double up in grids.
+            // Unfocused edge only, and it now also hides
+            // while focused (build 45): the focused cursor
+            // (ring + scale) is drawn by the ONE button
+            // style on this card's actual bounds — poster
+            // style and Home's scale style both ring the
+            // label rect, which IS the expanded rect while
+            // the preview plays. The card used to draw a
+            // second expanded ring of its own on top of
+            // the button ring (plus this edge underneath),
+            // which read as stacked/stuck borders around
+            // the widened video. One border, on the wide
+            // rect, from the button style alone. Clip,
+            // shine and badges above are all framed by
+            // currentWidth, so they expand with it.
             .overlay(
                 RoundedRectangle(
                     cornerRadius: store.palette.cardCornerRadius,
                     style: .continuous)
-                    .stroke(Color.white.opacity(cardBorderOpacity),
-                            lineWidth: 1))
+                    .strokeBorder(
+                        Color.white.opacity(
+                            isFocused ? 0 : cardBorderOpacity),
+                        lineWidth: 1))
             .overlay(alignment: .topLeading) {
                 badges
                     .padding(10)
@@ -1162,9 +1444,33 @@ struct PosterCard: View {
                 }
             }
         }
+        // Build 45: the card's LAYOUT size is explicitly
+        // the current (possibly expanded) rect, so in a
+        // horizontal row the widened card pushes its
+        // neighbours aside with the row's own spacing
+        // instead of painting over them, and the button
+        // style's ring (label bounds) lands exactly on
+        // the expanded border. In fixed-column grids the
+        // column cannot grow, so there the expanded card
+        // still overlaps its neighbours briefly — zIndex
+        // keeps it (and its ring) on top, and collapsing
+        // on focus-move restores the grid untouched.
+        .frame(width: currentWidth, height: height,
+               alignment: .topLeading)
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
+        // Expansion animates the frame width in place;
+        // focus geometry follows the animated frame.
+        // Build 45: ONE duration (0.4) for the card, the
+        // preview appearing and the neighbours being
+        // pushed — mismatched curves (0.45 card / 0.35
+        // neighbours / 0.2 collapse) made borders and
+        // neighbours drift apart mid-expansion.
+        .zIndex(isExpanded ? 2 : 0)
+        .animation(reduceMotion ? nil
+                   : .easeInOut(duration: 0.4),
+                   value: isExpanded)
         // Report this poster's global frame so the قائمتي
         // add/remove animation can start from the actual card.
         // ONLY while focused: a GeometryReader on every poster
@@ -1226,14 +1532,71 @@ struct PosterCard: View {
         }
         .onChange(of: meta.typeScopedID) { _, _ in
             stopTrailerPreview()
+            artworkTask?.cancel()
+            artworkTask = nil
+            artworkLookupKey = nil
             if isFocused { scheduleTrailerPreview() }
+        }
+        // Poster-less title: start the TMDB artwork
+        // lookup on appear (build 46, item 6) instead of
+        // settling on the placeholder. Present-but-broken
+        // posters start it from onPrimaryFailed. The
+        // service caches hits 24 h / misses 5 min, and
+        // the settled key stops repeat lookups per card.
+        .task(id: meta.typeScopedID) {
+            if !hasAddonPoster {
+                await lookupArtworkFallback()
+            }
         }
         .onChange(of: store.settings.trailerPreviewDelay) {
             _, _ in
             stopTrailerPreview()
             if isFocused { scheduleTrailerPreview() }
         }
-        .onDisappear { stopTrailerPreview() }
+        .onChange(of: store.settings.focusPreviewMode) {
+            _, _ in
+            stopTrailerPreview()
+            if isFocused { scheduleTrailerPreview() }
+        }
+        .onDisappear {
+            stopTrailerPreview()
+            artworkTask?.cancel()
+            artworkTask = nil
+        }
+    }
+
+    /// TMDB artwork lookup for this exact title, once
+    /// per mount (service-side cache across mounts).
+    @MainActor
+    private func lookupArtworkFallback() async {
+        let key = meta.typeScopedID
+        guard artworkFallbackKey != key,
+              artworkLookupKey != key else { return }
+        artworkLookupKey = key
+        let found = await DiscoveryService
+            .tmdbArtworkFallback(for: meta)
+        guard !Task.isCancelled,
+              meta.typeScopedID == key else {
+            if artworkLookupKey == key {
+                artworkLookupKey = nil
+            }
+            return
+        }
+        tmdbPosterURL = found.poster
+        tmdbBackdropURL = found.backdrop
+        artworkFallbackKey = key
+        artworkLookupKey = nil
+    }
+
+    private func scheduleArtworkFallback() {
+        let key = meta.typeScopedID
+        guard artworkFallbackKey != key,
+              artworkLookupKey != key else { return }
+        artworkTask?.cancel()
+        artworkTask = Task { @MainActor in
+            guard meta.typeScopedID == key else { return }
+            await lookupArtworkFallback()
+        }
     }
 
     /// Wait the configured delay with focus resting on this
@@ -1245,8 +1608,13 @@ struct PosterCard: View {
     private func scheduleTrailerPreview() {
         previewTask?.cancel()
         previewTrailer = nil
-        guard let delay = store.settings
-            .trailerPreviewDelay.seconds else { return }
+        // Build 48: preview starts after 3 seconds of
+        // resting on the title (Rakan fixed it at 3),
+        // whatever the legacy delay setting holds; the
+        // mode setting still turns previews off.
+        guard store.settings.focusPreviewMode != .off
+        else { return }
+        let delay: TimeInterval = 3
         let target = meta
         previewTask = Task { @MainActor in
             let rest = min(0.6, delay)
@@ -1269,9 +1637,12 @@ struct PosterCard: View {
             guard !Task.isCancelled, isFocused,
                   meta.typeScopedID == target.typeScopedID
             else { return }
-            withAnimation(.easeInOut(duration: 0.35)) {
+            withAnimation(.easeInOut(duration: 0.4)) {
                 previewTrailer = trailer
             }
+            // Row auto-scrolls the expanded card fully
+            // into view (edge clipping fix).
+            onPreviewExpanded?()
         }
     }
 
@@ -1279,7 +1650,7 @@ struct PosterCard: View {
         previewTask?.cancel()
         previewTask = nil
         if previewTrailer != nil {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.easeInOut(duration: 0.4)) {
                 previewTrailer = nil
             }
         }
@@ -1460,6 +1831,7 @@ struct PosterRow: View {
                 // next, Left = previous, like every tvOS row);
                 // the row title above and the text inside each
                 // PosterCard stay in the UI language direction.
+                ScrollViewReader { rowProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: WamdaMetrics.itemSpacing) {
                         ForEach(items,
@@ -1469,20 +1841,32 @@ struct PosterRow: View {
                                let firstItemFocus {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta,
-                                           showsTitleBelow: false)
+                                           showsTitleBelow: false,
+                                           onPreviewExpanded: {
+                                               withAnimation(.easeInOut(duration: 0.4)) {
+                                                   rowProxy.scrollTo(meta.typeScopedID, anchor: .center)
+                                               }
+                                           })
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
                                 .focused(firstItemFocus)
+                                .id(meta.typeScopedID)
                             } else {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta,
-                                           showsTitleBelow: false)
+                                           showsTitleBelow: false,
+                                           onPreviewExpanded: {
+                                               withAnimation(.easeInOut(duration: 0.4)) {
+                                                   rowProxy.scrollTo(meta.typeScopedID, anchor: .center)
+                                               }
+                                           })
                                 }
                                 .buttonStyle(
                                     WamdaPosterFocusButtonStyle())
                                 .focused($focusedID,
                                          equals: meta.typeScopedID)
+                                .id(meta.typeScopedID)
                             }
                         }
                     }
@@ -1493,14 +1877,15 @@ struct PosterRow: View {
                     // row's trailing end in RTL and leading end
                     // in LTR.
                     .padding(.leading, WamdaMetrics.sideMargin
-                             + (isRTL ? 0 : leadingChromeInset))
-                    .padding(.trailing, WamdaMetrics.sideMargin
-                             + (isRTL ? leadingChromeInset : 0))
+                             + leadingChromeInset)
+                    .padding(.trailing,
+                             WamdaMetrics.sideMargin)
                     // Room for the glass glow + subtle scale so the
                     // focused poster is never clipped by the row.
                     .padding(.vertical, 16)
                 }
-                .environment(\.layoutDirection, .leftToRight)
+                }
+                .defaultScrollAnchor(.leading)
                 .frame(maxWidth: .infinity)
                 .focusSection()
             }
@@ -1664,29 +2049,44 @@ struct EmptyStateView: View {
 
 struct ClockCapsuleView: View {
     @EnvironmentObject private var store: AppStore
+    /// Build 45: size multiplier for the small clock
+    /// under the top-bar profile picture. Default 1 is
+    /// byte-for-byte the old capsule (screensaver and
+    /// the sidebar/minimal placements are unchanged);
+    /// only font/padding/height scale — the glass fill
+    /// and gold→white border are identical at any size.
+    var sizeScale: CGFloat = 1
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             Text(context.date, format: .dateTime.hour().minute())
                 .font(WamdaTypography.displayFont(
-                    store.settings, size: 30, weight: .semibold))
+                    store.settings, size: 30 * sizeScale,
+                    weight: .semibold))
                 .monospacedDigit()
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 28)
-                .frame(minHeight: WamdaMetrics.chipMinHeight)
+                .padding(.horizontal, 28 * sizeScale)
+                .frame(minHeight: WamdaMetrics.chipMinHeight
+                       * sizeScale)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial))
+                        .fill(.ultraThinMaterial.opacity(0.72)))
                 .overlay(
                     Capsule(style: .continuous)
                         .stroke(
+                            // «شاهد الآن» border: warm
+                            // gold → white gradient.
                             LinearGradient(
-                                colors: [Color.white.opacity(0.55),
-                                         Color.white.opacity(0.18)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
+                                colors: [
+                                    Color(red: 233 / 255,
+                                          green: 196 / 255,
+                                          blue: 106 / 255)
+                                        .opacity(0.85),
+                                    Color.white.opacity(0.75)],
+                                startPoint: .leading,
+                                endPoint: .trailing),
                             lineWidth: 1.5))
                 .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
         }
@@ -1715,9 +2115,74 @@ struct RatingsChipsRow: View {
         }
     }
 
+    /// TMDB + Trakt render as ONE split capsule (Rakan,
+    /// 2026-12-26, option 10) in place of their coloured
+    /// dots, at the exact spot the first of the two sat in
+    /// the row — position unchanged. Single rating = single
+    /// fully-rounded half; none = nothing.
+    private var tmdbRating: TitleRating? {
+        ratings.first { $0.source == .tmdb }
+    }
+    private var traktRating: TitleRating? {
+        ratings.first { $0.source == .trakt }
+    }
+    private var firstSplitSource: TitleRating.Source? {
+        ratings.first {
+            $0.source == .tmdb || $0.source == .trakt
+        }?.source
+    }
+
+    @ViewBuilder
+    private var splitCapsule: some View {
+        if tmdbRating != nil || traktRating != nil {
+            HStack(spacing: 0) {
+                if let tmdbRating {
+                    Text("TMDB \(tmdbRating.display)")
+                        .foregroundColor(Color(
+                            red: 3 / 255, green: 37 / 255,
+                            blue: 65 / 255))
+                        .padding(.horizontal, 22)
+                        .frame(minHeight: 72)
+                        .background(LinearGradient(
+                            colors: [
+                                Color(red: 1 / 255,
+                                      green: 180 / 255,
+                                      blue: 228 / 255),
+                                Color(red: 144 / 255,
+                                      green: 206 / 255,
+                                      blue: 161 / 255)],
+                            startPoint: .leading,
+                            endPoint: .trailing))
+                }
+                if let traktRating {
+                    Text("Trakt \(traktRating.display)")
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 22)
+                        .frame(minHeight: 72)
+                        .background(Color(
+                            red: 237 / 255, green: 28 / 255,
+                            blue: 36 / 255))
+                }
+            }
+            .font(WamdaTypography.displayFont(
+                store.settings, size: 28, weight: .bold))
+            .lineLimit(1)
+            .fixedSize()
+            .clipShape(Capsule(style: .continuous))
+            .environment(\.layoutDirection, .leftToRight)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 16) {
             ForEach(ratings) { rating in
+              if rating.source == .tmdb
+                    || rating.source == .trakt {
+                if rating.source == firstSplitSource {
+                    splitCapsule
+                }
+              } else {
                 HStack(spacing: 10) {
                     if rating.source == .imdb {
                         Image(systemName: "star.fill")
@@ -1777,6 +2242,7 @@ struct RatingsChipsRow: View {
                                      style: .continuous)
                         .stroke(Color.white.opacity(0.16),
                                 lineWidth: 1))
+              }
             }
             Spacer(minLength: 0)
         }
@@ -2207,7 +2673,7 @@ private struct MyListFlightThumbnail: View {
     var body: some View {
         PosterImage(urlString: event.poster, title: event.title,
                     maxPixelSize: 300,
-                    contentMode: .fit)
+                    contentMode: .fill)
             .frame(width: thumbSize.width,
                    height: thumbSize.height)
             .clipShape(RoundedRectangle(cornerRadius: 12,

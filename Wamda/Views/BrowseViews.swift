@@ -1,4 +1,7 @@
 import SwiftUI
+import Network
+import Darwin
+import CoreImage.CIFilterBuiltins
 
 // MARK: - Discover
 //
@@ -23,6 +26,43 @@ import SwiftUI
 /// person works: adaptive repeats the row card width
 /// across the available width (same geometry as
 /// WamdaMetrics.posterGridColumns since round 10).
+/// Build 50: vertical hold step inside a poster grid:
+/// move focus one grid row (same column) via the
+/// screen's FocusState, instantiating lazy cells.
+/// Returns true when handled.
+@MainActor
+private func holdGridStep(
+    _ box: HoldVerticalStepBox,
+    items: [MetaPreview],
+    columns: Int,
+    focusedID: String?,
+    assign: (String) -> Void) -> Bool {
+    guard !box.handled, let focusedID,
+          let index = items.firstIndex(where: {
+              $0.typeScopedID == focusedID
+          }) else { return false }
+    let target = index + box.direction * max(columns, 1)
+    guard items.indices.contains(target) else {
+        return false
+    }
+    assign(items[target].typeScopedID)
+    box.handled = true
+    return true
+}
+
+/// Estimated adaptive-grid column count for the
+/// side-by-side poster grids (same math as
+/// WamdaMetrics columns helper).
+@MainActor
+private func posterGridColumns(
+    _ store: AppStore) -> Int {
+    let width = WamdaMetrics.posterWidth(store.settings)
+    let usable: CGFloat = 1920
+        - WamdaMetrics.sideMargin * 2
+    return max(2, Int((usable + WamdaMetrics.itemSpacing)
+        / (width + WamdaMetrics.itemSpacing)))
+}
+
 @MainActor
 private func sideBySidePosterColumns(
     _ store: AppStore) -> [GridItem] {
@@ -376,8 +416,16 @@ struct DiscoverView: View {
                 if bannerFocused,
                    let trailer = bannerTrailer,
                    let url = trailer.url.flatMap(URL.init(string:)) {
-                    TrailerPreviewView(url: url,
-                                       headers: trailer.requestHeaders)
+                    FocusTrailerPreviewView(
+                        url: url,
+                        headers: trailer.requestHeaders,
+                        mode: store.settings.focusPreviewMode,
+                        onFailure: {
+                            if bannerTrailer?.url
+                                == trailer.url {
+                                stopBannerPreview()
+                            }
+                        })
                         .frame(maxWidth: .infinity)
                         .frame(height: 1080)
                         .transition(.opacity)
@@ -561,25 +609,47 @@ struct DiscoverView: View {
         }
     }
 
-    /// Banner-focus preview: same delay/direct-only rules as Home.
+    /// Banner-focus preview: same delay/mode rules as Home
+    /// (add-on direct, else iTunes preview; short-clip
+    /// segment by default; 0.6 s focus rest before fetch).
     private func scheduleBannerPreview(for item: MetaPreview) {
         bannerPreviewTask?.cancel()
-        guard let delay = store.settings.trailerPreviewDelay.seconds
+        guard store.settings.focusPreviewMode != .off,
+              let delay = store.settings.trailerPreviewDelay.seconds
         else {
             bannerTrailer = nil
             return
         }
         bannerTrailer = nil
         bannerPreviewTask = Task { @MainActor in
-            async let fetchedTrailer = DiscoveryService.directTrailer(
-                for: item, store: store)
+            // 0.6 s focus-rest gate before fetching.
+            let rest = min(0.6, delay)
             try? await Task.sleep(
-                nanoseconds: UInt64(delay * 1_000_000_000))
+                nanoseconds: UInt64(rest * 1_000_000_000))
+            guard !Task.isCancelled, bannerFocused,
+                  bannerHero?.typeScopedID
+                    == item.typeScopedID else { return }
+            // Banner surface (build 46): this full-screen
+            // Discover banner previously had NO quality
+            // gate, so an iTunes/low-res clip could be
+            // stretched across it. Official/high-quality
+            // add-on trailer only; iTunes stays inside
+            // the contained expanded poster card.
+            async let fetchedTrailer = DiscoveryService.directTrailer(
+                for: item, store: store, surface: .banner)
+            if delay > rest {
+                try? await Task.sleep(nanoseconds: UInt64(
+                    (delay - rest) * 1_000_000_000))
+            }
             guard !Task.isCancelled, bannerFocused,
                   bannerHero?.typeScopedID
                     == item.typeScopedID,
                   let trailer = await fetchedTrailer else { return }
-            guard !Task.isCancelled, bannerFocused else { return }
+            guard !Task.isCancelled, bannerFocused,
+                  DiscoveryService.isDirectTrailer(trailer),
+                  DiscoveryService
+                    .isBannerQualityPreview(trailer)
+            else { return }
             withAnimation { bannerTrailer = trailer }
         }
     }
@@ -691,6 +761,10 @@ struct DiscoverView: View {
         publish(loadedByOrder, generation: generation)
         // Share loaded catalog posters with the screensaver.
         store.publishHomeCatalogItems(
+            sections.flatMap { $0.items })
+        // Tonight's own wider pool (build 43) merges these
+        // in; sections are already kids-filtered above.
+        store.publishTonightCatalogItems(
             sections.flatMap { $0.items })
     }
 
@@ -968,6 +1042,9 @@ struct LibraryView: View {
 /// microphone (that only exists inside the full-screen system
 /// keyboard this replaces).
 struct SearchView: View {
+    /// Build 56: opened by resting on بحث — do not
+    /// claim the keyboard until the user presses down.
+    var suppressInitialFocus = false
     @EnvironmentObject private var store: AppStore
     @State private var query = ""
     @State private var results: [MetaPreview] = []
@@ -989,6 +1066,14 @@ struct SearchView: View {
     /// follows the UI language until the user toggles it.
     @State private var keyboardArabicOverride: Bool?
     @State private var showingNumbers = false
+    /// Voice search sheet (system dictation via the
+    /// Siri Remote mic — tvOS gives apps no direct
+    /// microphone access, so dictation is the real
+    /// in-app voice route).
+    @State private var showVoiceSearch = false
+    @State private var showPhoneSearch = false
+    @StateObject private var phoneSearch = PhoneSearchServer()
+    @State private var voiceQuery = ""
     /// Result filters: type (all/movies/series) + genre.
     /// Client-side over the live results, so they apply
     /// instantly per letter and work whatever extras each
@@ -1238,7 +1323,8 @@ struct SearchView: View {
     /// script/numbers never drops focus off the pressed key.
     private var utilityKeyIDs: [String] {
         ["key-lang", "key-numbers", "key-space",
-         "key-delete", "key-clear", "key-results"]
+         "key-delete", "key-clear", "key-results",
+         "key-voice", "key-phone"]
     }
 
     private var currentKeyIDs: Set<String> {
@@ -1262,7 +1348,8 @@ struct SearchView: View {
             HStack(alignment: .top, spacing: 36) {
                 keyboardPanel(
                     width: max(geo.size.width * 0.40, 540))
-                resultsColumn
+                resultsColumn(width: geo.size.width - 120 - 36
+                    - max(geo.size.width * 0.40, 540))
             }
             .padding(.horizontal, 60)
             .padding(.top, 24)
@@ -1297,7 +1384,9 @@ struct SearchView: View {
             // Deferred: claiming focus synchronously in
             // onAppear fought the chrome's own claim before.
             Task { @MainActor in
-                if let lastFocusedResultID,
+                if suppressInitialFocus {
+                    // Cursor stays on the top bar.
+                } else if let lastFocusedResultID,
                    cachedFiltered.contains(where: {
                        $0.typeScopedID == lastFocusedResultID
                    }) {
@@ -1337,6 +1426,16 @@ struct SearchView: View {
         .onChange(of: store.activeProfile.isKidsProfile) { _, _ in
             results = store.kidsFiltered(results)
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            _ = holdGridStep(
+                box, items: cachedFiltered, columns: 3,
+                focusedID: focusedResultID) {
+                focusedResultID = $0
+            }
+        }
         .onChange(of: query) { _, newValue in
             // Live results per typed letter (debounced 300ms so
             // add-ons are not hit on every keystroke; cancelling
@@ -1371,6 +1470,11 @@ struct SearchView: View {
     private func keyboardPanel(width: CGFloat) -> some View {
         VStack(spacing: 16) {
             queryField
+            HStack(spacing: 12) {
+                voiceSearchButton
+                phoneSearchButton
+            }
+            .frame(height: 68)
             // LTR geometry inside the panel: key order and
             // left/right focus movement match what is drawn,
             // in both UI languages.
@@ -1405,6 +1509,158 @@ struct SearchView: View {
         .frame(maxHeight: .infinity)
         .frostedGlass(cornerRadius: 32)
         .focusSection()
+    }
+
+    /// «بحث صوتي» — opens a dictation field; speak with
+    /// the Siri Remote mic and the recognised text
+    /// becomes the search query live.
+    private var voiceSearchButton: some View {
+        Button {
+            voiceQuery = query
+            showVoiceSearch = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 27, weight: .semibold))
+                Text(store.tr("بحث صوتي", "Voice Search"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28,
+                        weight: .bold))
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 20))
+        .focused($focusedKeyID, equals: "key-voice")
+        .sheet(isPresented: $showVoiceSearch) {
+            VStack(spacing: 36) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 72, weight: .semibold))
+                    .foregroundColor(Color(
+                        red: 233 / 255, green: 196 / 255,
+                        blue: 106 / 255))
+                Text(store.tr(
+                    "اضغط على الحقل وتكلّم بزر المايك في الريموت",
+                    "Select the field and speak with the remote mic button"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30,
+                        weight: .semibold))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                TextField(store.tr("ابحث عن فيلم أو مسلسل…",
+                                   "Search movies & shows…"),
+                          text: $voiceQuery)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 34,
+                        weight: .semibold))
+                    .frame(maxWidth: 900)
+                HStack(spacing: 24) {
+                    Button(store.tr("بحث", "Search")) {
+                        query = voiceQuery
+                        showVoiceSearch = false
+                    }
+                    Button(store.tr("إلغاء", "Cancel"),
+                           role: .cancel) {
+                        showVoiceSearch = false
+                    }
+                }
+            }
+            .padding(80)
+            .frame(maxWidth: .infinity,
+                   maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
+            .onChange(of: voiceQuery) { _, newValue in
+                // Live: dictated text searches as it lands.
+                query = newValue
+            }
+        }
+    }
+
+    /// «اكتب من الجوال» — QR code; scanning opens a
+    /// page served by the app on the local network,
+    /// typing there updates the search live.
+    private var phoneSearchButton: some View {
+        Button {
+            showPhoneSearch = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "qrcode")
+                    .font(.system(size: 27, weight: .semibold))
+                Text(store.tr("اكتب من الجوال",
+                              "Type from Phone"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28,
+                        weight: .bold))
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(SearchGlassKeyStyle(cornerRadius: 20))
+        .focused($focusedKeyID, equals: "key-phone")
+        .sheet(isPresented: $showPhoneSearch) {
+            VStack(spacing: 32) {
+                Text(store.tr(
+                    "امسح الرمز بجوالك واكتب منه",
+                    "Scan the code with your phone and type there"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 34,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                if let url = phoneSearch.url {
+                    if let qr = PhoneSearchServer
+                        .qrImage(for: url) {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 420, height: 420)
+                            .background(Color.white)
+                            .cornerRadius(24)
+                    }
+                    Text(url)
+                        .font(.system(size: 28,
+                                      design: .monospaced))
+                        .foregroundColor(.white.opacity(0.75))
+                    Text(store.tr(
+                        "لازم الجوال والتلفزيون على نفس الشبكة. النص يوصل هنا مباشرة وانت تكتب.",
+                        "Phone and TV must be on the same network. Text arrives here live as you type."))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 27))
+                        .foregroundColor(.white.opacity(0.65))
+                        .multilineTextAlignment(.center)
+                } else {
+                    ProgressView().tint(.white)
+                    Text(store.tr(
+                        "جارٍ تجهيز الرابط… إذا ما ظهر، تأكد من سماح الشبكة المحلية للتطبيق.",
+                        "Preparing the link… If it never appears, allow Local Network access for the app."))
+                        .font(WamdaTypography.font(
+                            store.settings, size: 27))
+                        .foregroundColor(.white.opacity(0.65))
+                        .multilineTextAlignment(.center)
+                }
+                if !query.isEmpty {
+                    Text(query)
+                        .font(WamdaTypography.font(
+                            store.settings, size: 36,
+                            weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                }
+                Button(store.tr("إغلاق", "Close"),
+                       role: .cancel) {
+                    showPhoneSearch = false
+                }
+            }
+            .padding(80)
+            .frame(maxWidth: .infinity,
+                   maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
+            .onAppear {
+                phoneSearch.onText = { text in
+                    query = String(text.prefix(80))
+                }
+                phoneSearch.start()
+            }
+            .onDisappear { phoneSearch.stop() }
+        }
     }
 
     /// Read-only query display (NOT a TextField: selecting one
@@ -1580,7 +1836,20 @@ struct SearchView: View {
 
     // MARK: Results column
 
-    private var resultsColumn: some View {
+    /// Search results: exactly THREE posters side by
+    /// side per row beside the keyboard (build 46,
+    /// item 7 — restored as before; at the row card
+    /// width only two fit the results column).
+    private func searchCardWidth(
+        _ available: CGFloat) -> CGFloat {
+        let fit = (available - 28
+            - 2 * WamdaMetrics.itemSpacing) / 3
+        return min(WamdaMetrics.posterWidth(store.settings),
+                   floor(fit))
+    }
+
+    private func resultsColumn(
+        width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 18) {
                 Text(store.tr("النتائج", "Results"))
@@ -1676,14 +1945,20 @@ struct SearchView: View {
             } else {
                 ScrollView {
                     LazyVGrid(
-                        columns: sideBySidePosterColumns(store),
+                        columns: Array(repeating: GridItem(
+                            .fixed(searchCardWidth(width)),
+                            spacing: WamdaMetrics.itemSpacing),
+                            count: 3),
                         spacing: WamdaMetrics.rowSpacing
                     ) {
                         ForEach(cachedFiltered,
                                 id: \.typeScopedID) { meta in
                             NavigationLink(value: meta) {
-                                PosterCard(meta: meta,
-                                           showsTitleBelow: false)
+                                PosterCard(
+                                    meta: meta,
+                                    showsTitleBelow: false,
+                                    widthOverride:
+                                        searchCardWidth(width))
                             }
                             .buttonStyle(
                                 WamdaPosterFocusButtonStyle())
@@ -1698,7 +1973,6 @@ struct SearchView: View {
                     .padding(.bottom, 40)
                     // LTR grid geometry (RTL focus fix, see
                     // PosterRow); card text stays RTL-aware.
-                    .environment(\.layoutDirection, .leftToRight)
                 }
                 .focusSection()
             }
@@ -1989,8 +2263,21 @@ private struct SearchGlassKeyStyle: ButtonStyle {
                             showsShadow: false)
                     }
                 }
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: cornerRadius,
+                        style: .continuous)
+                        .stroke(isFocused
+                                ? Color(red: 233 / 255,
+                                        green: 196 / 255,
+                                        blue: 106 / 255)
+                                : Color.clear,
+                                lineWidth: 3))
                 .shadow(color: isFocused
-                        ? .white.opacity(0.30) : .clear,
+                        ? Color(red: 233 / 255,
+                                green: 196 / 255,
+                                blue: 106 / 255)
+                            .opacity(0.35) : .clear,
                         radius: 16, y: 4)
                 .focusEffectDisabled()
                 .scaleEffect(configuration.isPressed
@@ -2031,9 +2318,6 @@ private struct SearchFilterChipStyle: ButtonStyle {
                                            showsShadow: false)
                     }
                 }
-                .shadow(color: isFocused
-                        ? .white.opacity(0.30) : .clear,
-                        radius: 14, y: 4)
                 .focusEffectDisabled()
                 .scaleEffect(configuration.isPressed
                              ? 0.96
@@ -2047,6 +2331,10 @@ private struct SearchFilterChipStyle: ButtonStyle {
 // MARK: - قائمتي (My List: local list unified with Trakt watchlist)
 
 struct MyListView: View {
+    /// Build 56: opened by resting on قائمتي — do not
+    /// claim the first title until the user presses
+    /// down himself.
+    var suppressInitialFocus = false
     @EnvironmentObject private var store: AppStore
     /// Default focus: first poster; restored after detail.
     @FocusState private var focusedItemID: String?
@@ -2131,7 +2419,6 @@ struct MyListView: View {
                                          equals: meta.typeScopedID)
                             }
                         }
-                        .environment(\.layoutDirection, .leftToRight)
                     }
                     .padding(.horizontal, WamdaMetrics.sideMargin)
                     .padding(.top, WamdaMetrics.verticalMargin)
@@ -2148,7 +2435,9 @@ struct MyListView: View {
                     // Restore the last poster after detail;
                     // first entry lands on the first poster.
                     Task { @MainActor in
-                        if let lastFocusedItemID,
+                        if suppressInitialFocus {
+                            // Cursor stays on the top bar.
+                        } else if let lastFocusedItemID,
                            items.contains(where: {
                                $0.typeScopedID
                                    == lastFocusedItemID
@@ -2163,6 +2452,17 @@ struct MyListView: View {
             }
         }
         .onAppear { refreshItems() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            _ = holdGridStep(
+                box, items: items,
+                columns: posterGridColumns(store),
+                focusedID: focusedItemID) {
+                focusedItemID = $0
+            }
+        }
         .onChange(of: store.activeProfileID) { _, _ in
             lastFocusedItemID = nil
             focusedItemID = nil
@@ -2307,7 +2607,6 @@ struct PersonWorksView: View {
                                      equals: meta.typeScopedID)
                         }
                     }
-                    .environment(\.layoutDirection, .leftToRight)
                 }
             }
             .padding(.horizontal, WamdaMetrics.sideMargin)
@@ -2317,6 +2616,17 @@ struct PersonWorksView: View {
         .focusSection()
         .onChange(of: focusedWorkID) { _, newValue in
             if let newValue { lastFocusedWorkID = newValue }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .wamdaHoldVerticalStep)) { note in
+            guard let box = note.object
+                    as? HoldVerticalStepBox else { return }
+            _ = holdGridStep(
+                box, items: works,
+                columns: posterGridColumns(store),
+                focusedID: focusedWorkID) {
+                focusedWorkID = $0
+            }
         }
         .onAppear {
             if let lastFocusedWorkID,
@@ -2531,229 +2841,989 @@ struct ServerComparisonView: View {
 
 // MARK: - وش أشوف الليلة؟
 
+/// Wrapping chip layout (build 43): chips keep their full
+/// natural width — text is never truncated — and wrap to
+/// a second row when a row runs out of width (large text
+/// / English labels), instead of squeezing or clipping.
+private struct TonightChipFlowLayout: Layout {
+    var spacing: CGFloat = 18
+    var rowSpacing: CGFloat = 16
+    /// Custom Layout placement is physical, not mirrored:
+    /// RTL rows must start from the right edge so chip
+    /// order matches reading order (and the label column).
+    var isRTL: Bool = false
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? 1_600
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widest: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(
+                ProposedViewSize(width: nil, height: nil))
+            if x > 0, x + size.width > maxWidth {
+                widest = max(widest, x - spacing)
+                x = 0
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        widest = max(widest, x > 0 ? x - spacing : 0)
+        return CGSize(
+            width: min(widest, maxWidth),
+            height: y + rowHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(
+                ProposedViewSize(width: nil, height: nil))
+            if x > bounds.minX,
+               x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            // x tracks the LTR cursor; RTL mirrors each
+            // chip's origin within the same row geometry.
+            let originX = isRTL
+                ? bounds.maxX - (x - bounds.minX) - size.width
+                : x
+            subview.place(
+                at: CGPoint(x: originX, y: y),
+                proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// «وش أشوف الليلة» (build 43 complete fix): presented
+/// by Home as a fullScreenCover, with its OWN
+/// NavigationStack and explicit path — the work page
+/// (and actor pages from it) push inside tonight, Back
+/// pops one step at a time, and only Back at tonight's
+/// root closes the cover. RootView stays silent while
+/// `store.isTonightOpen` (raised by Home), so section
+/// history / double-back / screensaver never interfere.
 struct TonightView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var minutes = 120
+    /// Explicit close (sets Home's showTonight false) —
+    /// never the ambiguous dismiss().
+    var onClose: () -> Void = {}
     @State private var mood: TonightMood = .any
-    @State private var pick: MetaPreview?
+    @State private var time: TonightTime = .oneToTwoHours
+    @State private var type: TonightType = .any
+    @State private var conditions: Set<TonightCondition> = []
+    /// Ranked queue for the current filters; «اقتراح ثاني»
+    /// walks it without repeats until exhausted, then
+    /// reshuffles (never repeating the current pick first).
+    @State private var queue: [TonightCandidate] = []
+    @State private var queueIndex = 0
+    @State private var pick: TonightCandidate?
     @State private var tried = false
-    /// Default focus: the Suggest button (pickers are one
-    /// move left from it; the pick card is one move down).
-    @FocusState private var suggestFocused: Bool
-    @FocusState private var pickFocused: Bool
-    @State private var lastFocusWasPick = false
+    @State private var loading = false
+    @State private var reshuffled = false
+    @State private var emptyReason: TonightEmptyReason?
+    @State private var suggestTask: Task<Void, Never>?
+    /// Monotonic suggest generation: a superseded load
+    /// (filter change / re-press / close) never publishes.
+    @State private var suggestGeneration = 0
+    /// Tonight's own navigation path: depth is known, so
+    /// Back is an explicit one-step pop, and the root
+    /// close handler can guard on path-empty.
+    @State private var navPath = NavigationPath()
+    /// Focus stop that opened the work page, restored
+    /// when the path empties back to tonight's root.
+    @State private var focusBeforePush: String?
+    @State private var didClaimInitialFocus = false
+    @FocusState private var focus: String?
 
     private func moodLabel(_ mood: TonightMood) -> String {
         switch mood {
-        case .any: return store.tr("أي شي", "Anything")
-        case .action: return store.tr("أكشن", "Action")
-        case .comedy: return store.tr("كوميديا", "Comedy")
+        case .any: return store.tr("أي مزاج", "Any Mood")
+        case .thriller: return store.tr("تشويق", "Thrilling")
+        case .comedy: return store.tr("ضحك", "Comedy")
         case .drama: return store.tr("دراما", "Drama")
-        case .thriller: return store.tr("إثارة", "Thriller")
-        case .family: return store.tr("عائلي", "Family")
         case .horror: return store.tr("رعب", "Horror")
+        case .light: return store.tr("خفيف", "Light")
+        case .action: return store.tr("أكشن", "Action")
+        case .family: return store.tr("عائلي", "Family")
+        }
+    }
+
+    private var moodOptions: [TonightMood] {
+        // Kids profile: no horror chip at all (build 43),
+        // and the engine also drops horror-genre titles.
+        if store.activeProfile.isKidsProfile {
+            return [.any, .thriller, .comedy, .drama, .light]
+        }
+        return [.any, .thriller, .comedy, .drama, .horror,
+                .light]
+    }
+
+    private func timeLabel(_ time: TonightTime) -> String {
+        switch time {
+        case .underHour:
+            return store.tr("أقل من ساعة", "Under an Hour")
+        case .oneToTwoHours:
+            return store.tr("ساعة – ساعتين", "1–2 Hours")
+        case .longNight:
+            return store.tr("سهرة طويلة", "Long Night")
+        }
+    }
+
+    private func typeLabel(_ type: TonightType) -> String {
+        switch type {
+        case .any: return store.tr("ما يفرق", "Either")
+        case .movie: return store.tr("فيلم", "Movie")
+        case .series: return store.tr("مسلسل", "Series")
+        }
+    }
+
+    private func conditionLabel(
+        _ condition: TonightCondition) -> String {
+        switch condition {
+        case .arabicSubtitles:
+            return store.tr("ترجمة عربية", "Arabic Subtitles")
+        case .highRating:
+            return store.tr("تقييم 7.5+", "Rated 7.5+")
+        case .newRelease:
+            return store.tr("جديد", "New")
+        case .notInMyList:
+            return store.tr("مو من قائمتي", "Not in My List")
         }
     }
 
     var body: some View {
-        NavigationStack {
-        ScrollView {
-            VStack(alignment: .leading, spacing: WamdaMetrics.rowSpacing) {
-                HStack(spacing: 28) {
-                    Text(store.tr("وش أشوف الليلة؟",
-                                  "What Should I Watch Tonight?"))
-                        .font(WamdaTypography.displayFont(
-                            store.settings, size: 52, weight: .bold))
-                        .foregroundColor(store.palette.primaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                    Spacer()
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text(store.tr("إغلاق", "Close"))
+        NavigationStack(path: $navPath) {
+            tonightRoot
+                .navigationDestination(
+                    for: MetaPreview.self) { meta in
+                    // Explicit one-step pop from the work
+                    // page. (DetailView's own exit handler
+                    // closes its panels first and otherwise
+                    // pops this same single step; this
+                    // wrapper is the explicit contract, not
+                    // an ambiguous dismiss() of the cover.)
+                    DetailView(preview: meta)
+                        .onExitCommand { popOneStep() }
+                }
+                .navigationDestination(
+                    for: PersonRef.self) { person in
+                    // Actor destination registered INSIDE
+                    // tonight's stack (build 43): cast taps
+                    // from the work page stay in tonight
+                    // instead of resolving on Root's stack.
+                    PersonWorksView(person: person)
+                        .onExitCommand { popOneStep() }
+                }
+        }
+        .onChange(of: navPath.count) { oldCount, newCount in
+            // Path emptied back to tonight's root: restore
+            // focus to the stop that opened the work page.
+            if newCount == 0, oldCount > 0 {
+                let target = focusBeforePush ?? "suggest"
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.25) {
+                    if navPath.isEmpty {
+                        focus = target
+                    }
+                }
+            }
+        }
+    }
+
+    private var tonightRoot: some View {
+        // Vertical ScrollView safety: large text / wrapped
+        // chip rows scroll instead of overflowing the
+        // 1080 screen or pushing actions off-screen.
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 24) {
+                header
+                chipRow(label: store.tr("المزاج", "Mood")) {
+                    ForEach(moodOptions) { option in
+                        chip(moodLabel(option),
+                             selected: mood == option,
+                             focusID: "mood.\(option.rawValue)") {
+                            mood = option
+                            filtersChanged()
+                        }
+                    }
+                }
+                chipRow(label: store.tr("الوقت", "Time")) {
+                    ForEach(TonightTime.allCases) { option in
+                        chip(timeLabel(option),
+                             selected: time == option,
+                             focusID: "time.\(option.rawValue)") {
+                            time = option
+                            filtersChanged()
+                        }
+                    }
+                }
+                chipRow(label: store.tr("النوع", "Type")) {
+                    ForEach(TonightType.allCases) { option in
+                        chip(typeLabel(option),
+                             selected: type == option,
+                             focusID: "type.\(option.rawValue)") {
+                            type = option
+                            filtersChanged()
+                        }
+                    }
+                }
+                chipRow(label: store.tr("شروط", "Conditions")) {
+                    ForEach(TonightCondition.allCases) { option in
+                        chip(conditionLabel(option),
+                             selected:
+                                conditions.contains(option),
+                             focusID:
+                                "cond.\(option.rawValue)") {
+                            if conditions.contains(option) {
+                                conditions.remove(option)
+                            } else {
+                                conditions.insert(option)
+                            }
+                            filtersChanged()
+                        }
+                    }
+                }
+                suggestionCard
+                actionRow
+            }
+            .padding(.horizontal, WamdaMetrics.sideMargin)
+            .padding(.top, 44)
+            .padding(.bottom, 40)
+            .frame(maxWidth: .infinity,
+                   alignment: .topLeading)
+        }
+        .background(store.palette.background
+            .ignoresSafeArea())
+        .focusSection()
+        .defaultFocus($focus, "suggest")
+        .onAppear { claimInitialFocusDeferred() }
+        .onDisappear {
+            // Root content disappears under a push too:
+            // only a truly empty path means tonight itself
+            // is going away, so only then cancel loading.
+            if navPath.isEmpty {
+                suggestTask?.cancel()
+            }
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            resetForProfile()
+        }
+        .onChange(of: store.activeProfile.isKidsProfile) {
+            _, isKids in
+            if isKids, mood == .horror { mood = .any }
+            resetForProfile()
+        }
+        // Two-stage Back, stage one: this handler lives on
+        // tonight's ROOT content (gone under a push) and
+        // additionally guards on path-empty, so it can
+        // only ever close the cover from the root — never
+        // pop-and-close in one press.
+        .onExitCommand {
+            guard navPath.isEmpty else { return }
+            closeTonight()
+        }
+    }
+
+    /// Initial focus on «اقترح لي», deferred like other
+    /// screens (assigning during the cover transition
+    /// drops the assignment).
+    private func claimInitialFocusDeferred() {
+        guard !didClaimInitialFocus else { return }
+        didClaimInitialFocus = true
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.2) {
+            if focus == nil, navPath.isEmpty {
+                focus = "suggest"
+            }
+        }
+    }
+
+    private func popOneStep() {
+        guard !navPath.isEmpty else { return }
+        navPath.removeLast()
+    }
+
+    private func closeTonight() {
+        suggestGeneration += 1
+        suggestTask?.cancel()
+        loading = false
+        onClose()
+    }
+
+    private func openPick(from focusID: String) {
+        guard let pick else { return }
+        focusBeforePush = focusID
+        navPath.append(pick.preview)
+    }
+
+    private var header: some View {
+        HStack(spacing: 28) {
+            Text(store.tr("وش أشوف الليلة؟",
+                          "What Should I Watch Tonight?"))
+                .font(WamdaTypography.displayFont(
+                    store.settings, size: 50, weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Spacer()
+            Button {
+                closeTonight()
+            } label: {
+                Text(store.tr("إغلاق", "Close"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 27,
+                        weight: .semibold))
+                    .foregroundColor(store.palette.primaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true,
+                               vertical: false)
+                    .padding(.horizontal, 34)
+                    .frame(minHeight: WamdaMetrics.chipMinHeight)
+                    .frostedGlass(cornerRadius: 14)
+            }
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 14, scale: 1.06))
+            .focused($focus, equals: "close")
+        }
+    }
+
+    private func chipRow<Content: View>(
+        label: String,
+        @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: 18) {
+            // Wider label column, never truncated.
+            Text(label)
+                .font(WamdaTypography.font(
+                    store.settings, size: 27, weight: .bold))
+                .foregroundColor(store.palette.secondaryText)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 190, alignment: .leading)
+            TonightChipFlowLayout(
+                spacing: 18, rowSpacing: 16,
+                isRTL: store.settings.language
+                    .layoutDirection == .rightToLeft) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .focusSection()
+    }
+
+    private func chip(_ title: String, selected: Bool,
+                      focusID: String,
+                      action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                // Checkmark space is ALWAYS reserved, so
+                // selecting a chip never shifts the row.
+                Image(systemName: "checkmark")
+                    .font(.system(size: 22, weight: .bold))
+                    .frame(width: 26)
+                    .opacity(selected ? 1 : 0)
+                Text(title)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 27,
+                        weight: .semibold))
+                    .lineLimit(1)
+                    // Full text, never truncated: the chip
+                    // grows (and the row wraps) instead.
+                    .fixedSize(horizontal: true,
+                               vertical: false)
+            }
+            .foregroundColor(selected ? .black
+                             : store.palette.primaryText)
+            .padding(.horizontal, 26)
+            .frame(minHeight: 60)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(selected ? store.palette.accent
+                          : Color.white.opacity(0.10)))
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(Color.white.opacity(
+                        selected ? 0 : 0.22), lineWidth: 1.5))
+        }
+        .buttonStyle(WamdaFocusButtonStyle(
+            cornerRadius: 30, scale: 1.07))
+        .focused($focus, equals: focusID)
+    }
+
+    @ViewBuilder
+    private var suggestionCard: some View {
+        if loading {
+            // Loading/empty card ~240 tall; 400 is only
+            // for an actual suggestion.
+            HStack(spacing: 24) {
+                ProgressView()
+                Text(store.tr(
+                    "أدوّر لك شيئًا يناسب مزاجك ووقتك…",
+                    "Finding something for your mood and time…"))
+                    .font(WamdaTypography.font(
+                        store.settings, size: 28))
+                    .foregroundColor(
+                        store.palette.secondaryText)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+            .padding(.horizontal, 60)
+            .frame(maxWidth: .infinity, minHeight: 240,
+                   alignment: .center)
+            .frostedGlass(cornerRadius: 24)
+        } else if let pick {
+            // The card itself is pressable and opens the
+            // work (build 43); «افتح العمل» stays too.
+            Button {
+                openPick(from: "card")
+            } label: {
+                HStack(alignment: .top, spacing: 36) {
+                    PosterImage(
+                        urlString: pick.preview.poster,
+                        title: pick.preview.name,
+                        fallbackURLString:
+                            pick.preview.background,
+                        maxPixelSize: 720)
+                        .frame(width: 240, height: 360)
+                        .cornerRadius(18)
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(pick.preview.name)
+                            .font(WamdaTypography.displayFont(
+                                store.settings, size: 46,
+                                weight: .bold))
+                            .foregroundColor(
+                                store.palette.primaryText)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        Text(metaLine(pick))
                             .font(WamdaTypography.font(
                                 store.settings, size: 27,
                                 weight: .semibold))
                             .foregroundColor(
-                                store.palette.primaryText)
+                                store.palette.secondaryText)
                             .lineLimit(1)
-                            .padding(.horizontal, 32)
-                            .frame(minHeight:
-                                WamdaMetrics.chipMinHeight)
-                            .frostedGlass(cornerRadius: 14)
-                    }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 14, scale: 1.06))
-                }
-                HStack(spacing: 28) {
-                    Picker(store.tr("الوقت المتاح", "Time Available"),
-                           selection: $minutes) {
-                        Text(store.tr("٤٥ دقيقة", "45 min")).tag(45)
-                        Text(store.tr("ساعة ونص", "1.5 h")).tag(90)
-                        Text(store.tr("ساعتين", "2 h")).tag(120)
-                        Text(store.tr("٣ ساعات+", "3 h+")).tag(200)
-                    }
-                    .frame(width: 560)
-                    Picker(store.tr("المزاج", "Mood"),
-                           selection: $mood) {
-                        ForEach(TonightMood.allCases) { option in
-                            Text(moodLabel(option)).tag(option)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        if let genres = pick.preview.genres,
+                           !genres.isEmpty {
+                            Text(genres.prefix(4)
+                                .joined(separator: "، "))
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 26))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
                         }
-                    }
-                    .frame(width: 560)
-                    Button {
-                        tried = true
-                        pick = DiscoveryService.tonightPick(
-                            store: store, minutes: minutes,
-                            mood: mood, excluding: pick?.id)
-                    } label: {
-                        Label(pick == nil
-                              ? store.tr("اقترح لي", "Suggest")
-                              : store.tr("غيّره", "Reshuffle"),
-                              systemImage: "shuffle")
+                        Text(whyLine(pick))
                             .font(WamdaTypography.font(
-                                store.settings, size: 30,
-                                weight: .bold))
+                                store.settings, size: 28,
+                                weight: .semibold))
                             .foregroundColor(
-                                store.palette.primaryText)
-                            .lineLimit(1)
-                            .padding(.horizontal, 36)
-                            .frame(minHeight: WamdaMetrics.chipMinHeight)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(.ultraThinMaterial
-                                        .opacity(0.72)))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(Color.white.opacity(0.28),
-                                            lineWidth: 1.5))
-                    }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 40, scale: 1.07))
-                    .focused($suggestFocused)
-                    Spacer()
-                }
-                if let pick {
-                    NavigationLink(value: pick) {
-                        HStack(spacing: WamdaMetrics.rowSpacing) {
-                            PosterImage(urlString: pick.poster,
-                                        title: pick.name,
-                                        fallbackURLString: pick.background,
-                                        maxPixelSize: 1020)
-                                .frame(width: WamdaMetrics.posterWidth(store.settings),
-                               height: WamdaMetrics.posterHeight(store.settings))
-                                .cornerRadius(22)
-                            VStack(alignment: .leading, spacing: 18) {
-                                Text(pick.name)
-                                    .font(WamdaTypography.displayFont(
-                                        store.settings, size: 46,
-                                        weight: .bold))
-                                    .foregroundColor(
-                                        store.palette.primaryText)
-                                if let rating = pick.imdbRating?.value {
-                                    IMDbStarRating(
-                                        text: String(
-                                            format: "%.1f", rating),
-                                        size: 30)
-                                        .foregroundColor(
-                                            store.palette.primaryText)
-                                        .font(WamdaTypography.font(
-                                            store.settings, size: 30,
-                                            weight: .bold))
-                                }
-                                if let genres = pick.genres,
-                                   !genres.isEmpty {
-                                    Text(genres.joined(separator: "، "))
-                                        .font(WamdaTypography.font(
-                                            store.settings, size: 27))
-                                        .foregroundColor(
-                                            store.palette.secondaryText)
-                                }
-                                if let description = pick.description {
-                                    Text(description)
-                                        .font(WamdaTypography.font(
-                                            store.settings, size: 27))
-                                        .foregroundColor(
-                                            store.palette.secondaryText)
-                                        .lineLimit(5)
-                                        .frame(maxWidth: 1000,
-                                               alignment: .leading)
-                                }
-                                Text(store.tr(
-                                    "اضغط لفتح صفحة العمل والتشغيل",
-                                    "Select to open and play"))
-                                    .font(WamdaTypography.font(
-                                        store.settings, size: WamdaMetrics.bodySize,
-                                        weight: .semibold))
-                                    .foregroundColor(
-                                        store.palette.primaryText)
-                            }
-                            Spacer()
+                                store.palette.accent)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        if let description =
+                            pick.preview.description,
+                           !description.isEmpty {
+                            Text(description)
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 26))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
                         }
-                        .padding(36)
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
-                        .frostedGlass(cornerRadius: 24)
+                        if reshuffled {
+                            Text(store.tr(
+                                "خلّصت الاقتراحات المناسبة، بدينا من جديد بترتيب مختلف.",
+                                "That was every match — reshuffled."))
+                                .font(WamdaTypography.font(
+                                    store.settings, size: 24))
+                                .foregroundColor(
+                                    store.palette
+                                        .secondaryText)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                        }
                     }
-                    .buttonStyle(WamdaFocusButtonStyle(
-                        cornerRadius: 24, scale: 1.02))
-                    .focused($pickFocused)
-                } else if tried {
-                    Text(store.tr(
-                        "قائمتك فارغة أو كلها مشاهَدة. أضف عناوين لقائمتك أولًا وبرجع أقترح منها.",
-                        "Your list is empty or all watched. Add titles to your list first."))
-                        .font(WamdaTypography.font(
-                            store.settings, size: 27))
-                        .foregroundColor(store.palette.secondaryText)
-                } else {
-                    Text(store.tr(
-                        "اختر وقتك ومزاجك، وبقترح عليك من قائمتك حسب المدة والتصنيف والتقييم.",
-                        "Pick your time and mood; I'll suggest from your list by runtime, genre, and rating."))
-                        .font(WamdaTypography.font(
-                            store.settings, size: 27))
-                        .foregroundColor(store.palette.secondaryText)
+                    Spacer(minLength: 0)
                 }
+                .padding(30)
+                .frame(maxWidth: .infinity, minHeight: 400,
+                       alignment: .leading)
+                .frostedGlass(cornerRadius: 24)
+                .contentShape(RoundedRectangle(
+                    cornerRadius: 24, style: .continuous))
             }
-            .padding(.horizontal, WamdaMetrics.sideMargin)
-            .padding(.top, WamdaMetrics.verticalMargin)
-            .padding(.bottom, WamdaMetrics.verticalMargin)
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 24, scale: 1.015))
+            .focused($focus, equals: "card")
+        } else {
+            // Padding INSIDE the frame (build 43): padding
+            // outside the frame pushed the glass past the
+            // card bounds and overflowed the row.
+            Text(emptyMessage)
+                .font(WamdaTypography.font(
+                    store.settings, size: 28))
+                .foregroundColor(store.palette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 60)
+                .frame(maxWidth: .infinity, minHeight: 240,
+                       alignment: .center)
+                .frostedGlass(cornerRadius: 24)
+        }
+    }
+
+    /// Empty state naming the actual cause (build 43).
+    private var emptyMessage: String {
+        guard tried else {
+            return store.tr(
+                "اختر مزاجك ووقتك، وبقترح عليك عملًا واحدًا من كتالوجاتك وقائمتك.",
+                "Pick your mood and time; I'll suggest one title from your catalogs and list.")
+        }
+        switch emptyReason {
+        case .poolNotLoaded:
+            return store.tr(
+                "الكتالوجات ما تحمّلت بعد. انتظر لحظة وجرّب «اقترح لي» مرة ثانية.",
+                "Catalogs haven't loaded yet. Wait a moment and try Suggest again.")
+        case .noAddons:
+            return store.tr(
+                "ما فيه إضافات مفعّلة ولا أعمال بقائمتك أقترح منها. فعّل إضافة أو أضف عملًا لقائمتك أولًا.",
+                "No enabled add-ons and nothing in your list to suggest from. Enable an add-on or add a title first.")
+        case .allWatchedOrInProgress:
+            return store.tr(
+                "كل اللي بالكتالوجات وقائمتك شفته أو بدأت فيه. ما بقى شي جديد أقترحه الليلة.",
+                "Everything in your catalogs and list is watched or already in progress. Nothing new to suggest tonight.")
+        case .subtitlesUnverified:
+            return store.tr(
+                "لقينا أعمالًا تناسبك، بس ما قدرنا نتحقق من الترجمة العربية لأي منها. جرّب مرة ثانية أو شيل شرط الترجمة.",
+                "Titles matched, but Arabic subtitles couldn't be verified for any of them. Try again or drop the subtitle condition.")
+        case .noMatch, .none:
+            return store.tr(
+                "ما لقينا شيئًا يطابق اختياراتك. جرّب تخفف الشروط أو تغيّر الوقت والمزاج.",
+                "Nothing matches those choices. Try fewer conditions or a different time/mood.")
+        }
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 24) {
+            // Never disabled (build 43): pressing while a
+            // load runs restarts it instead of leaving a
+            // stuck button.
+            Button {
+                suggest()
+            } label: {
+                Label(pick == nil
+                      ? store.tr("اقترح لي", "Suggest")
+                      : store.tr("اقتراح ثاني",
+                                 "Another Suggestion"),
+                      systemImage: "shuffle")
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30, weight: .bold))
+                    .foregroundColor(.black)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true,
+                               vertical: false)
+                    .padding(.horizontal, 42)
+                    .frame(minHeight: 68)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(store.palette.accent))
+            }
+            .buttonStyle(WamdaFocusButtonStyle(
+                cornerRadius: 34, scale: 1.06))
+            .focused($focus, equals: "suggest")
+            if pick != nil {
+                Button {
+                    openPick(from: "open")
+                } label: {
+                    Label(store.tr("افتح العمل", "Open Title"),
+                          systemImage: "play.fill")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 30,
+                            weight: .bold))
+                        .foregroundColor(
+                            store.palette.primaryText)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true,
+                                   vertical: false)
+                        .padding(.horizontal, 42)
+                        .frame(minHeight: 68)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(.ultraThinMaterial
+                                    .opacity(0.8)))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Color.white.opacity(0.35),
+                                        lineWidth: 1.5))
+                }
+                .buttonStyle(WamdaFocusButtonStyle(
+                    cornerRadius: 34, scale: 1.06))
+                .focused($focus, equals: "open")
+            }
+            Spacer(minLength: 0)
         }
         .focusSection()
-        .defaultFocus($suggestFocused, true)
-        .onChange(of: pickFocused) { _, focused in
-            if focused { lastFocusWasPick = true }
+    }
+
+    private func metaLine(_ candidate: TonightCandidate)
+        -> String {
+        var parts: [String] = []
+        parts.append(TonightType.series.accepts(
+            type: candidate.preview.type)
+            ? store.tr("مسلسل", "Series")
+            : store.tr("فيلم", "Movie"))
+        if let year = candidate.preview.displayYear {
+            parts.append(year)
         }
-        .onChange(of: suggestFocused) { _, focused in
-            if focused { lastFocusWasPick = false }
+        if let rating = candidate.preview.imdbRating?.value {
+            parts.append("★ " + String(format: "%.1f", rating))
         }
-        .onAppear {
+        if let runtime = candidate.runtimeMinutes {
+            parts.append(store.tr("\(runtime) دقيقة",
+                                  "\(runtime) min"))
+        } else {
+            // Honest unknown duration (build 43).
+            parts.append(store.tr("المدة غير معروفة",
+                                  "runtime unknown"))
+        }
+        return parts.joined(separator: "  •  ")
+    }
+
+    /// Why this pick fits, from facts only: matched mood
+    /// genre (when genres are known), KNOWN runtime vs the
+    /// time chip (unknown runtime is stated as unknown —
+    /// never dressed up as "short episodes"), rating, and
+    /// Arabic subtitles only when verified.
+    private func whyLine(_ candidate: TonightCandidate)
+        -> String {
+        var reasons: [String] = []
+        let genres = (candidate.preview.genres ?? [])
+            .map { $0.lowercased() }
+        if mood != .any, !genres.isEmpty,
+           mood.genreWords.contains(where: { word in
+               genres.contains { $0.contains(word) }
+           }) {
+            reasons.append(store.tr(
+                "يناسب مزاج «\(moodLabel(mood))»",
+                "fits your \(moodLabel(mood)) mood"))
+        }
+        if let runtime = candidate.runtimeMinutes {
+            reasons.append(store.tr(
+                "مدته \(runtime) دقيقة وتناسب وقتك",
+                "\(runtime) min fits your time"))
+        } else {
+            reasons.append(store.tr(
+                "مدته غير معروفة، جرّبه إذا وقتك مرن",
+                "runtime unknown — try it if your time is flexible"))
+        }
+        if let rating = candidate.preview.imdbRating?.value,
+           rating >= 7.5 {
+            reasons.append(store.tr(
+                "تقييمه \(String(format: "%.1f", rating))",
+                "rated \(String(format: "%.1f", rating))"))
+        }
+        if conditions.contains(.arabicSubtitles) {
+            reasons.append(store.tr("فيه ترجمة عربية",
+                                    "has Arabic subtitles"))
+        }
+        if candidate.isInMyList {
+            reasons.append(store.tr("من قائمتك",
+                                    "from your list"))
+        }
+        let joined = reasons.joined(
+            separator: store.tr("، ", ", "))
+        return store.tr("ليش هذا؟ \(joined).",
+                        "Why this? \(joined).")
+    }
+
+    /// Any filter change auto-suggests (build 43),
+    /// debounced so stepping across chips does not fire a
+    /// load per press.
+    private func filtersChanged() {
+        queue = []
+        queueIndex = 0
+        pick = nil
+        reshuffled = false
+        emptyReason = nil
+        loadSuggestions(debounce: true)
+    }
+
+    private func resetForProfile() {
+        queue = []
+        queueIndex = 0
+        pick = nil
+        reshuffled = false
+        emptyReason = nil
+        if store.activeProfile.isKidsProfile,
+           mood == .horror {
+            mood = .any
+        }
+        if tried {
+            loadSuggestions(debounce: true)
+        } else {
+            suggestGeneration += 1
+            suggestTask?.cancel()
+            loading = false
+        }
+    }
+
+    private func suggest() {
+        // Walk the queue without repeats until exhausted.
+        if !queue.isEmpty, !loading {
+            if queueIndex + 1 < queue.count {
+                queueIndex += 1
+                pick = queue[queueIndex]
+                reshuffled = false
+                return
+            }
+            // Exhausted: reshuffle, current pick not first.
+            let currentID = pick?.id
+            var again = queue.shuffled()
+            if again.count > 1, again.first?.id == currentID {
+                again.swapAt(0, 1)
+            }
+            queue = again
+            queueIndex = 0
+            pick = again.first
+            reshuffled = true
+            return
+        }
+        loadSuggestions(debounce: false)
+    }
+
+    private func loadSuggestions(debounce: Bool) {
+        suggestGeneration += 1
+        let generation = suggestGeneration
+        suggestTask?.cancel()
+        loading = true
+        tried = true
+        reshuffled = false
+        let mood = mood
+        let time = time
+        let type = type
+        let conditions = conditions
+        suggestTask = Task { @MainActor in
+            if debounce {
+                try? await Task.sleep(
+                    nanoseconds: 450_000_000)
+                guard !Task.isCancelled,
+                      generation == suggestGeneration
+                else { return }
+            }
+            let result =
+                await DiscoveryService.tonightCandidates(
+                    store: store, mood: mood, time: time,
+                    type: type, conditions: conditions)
+            guard !Task.isCancelled,
+                  generation == suggestGeneration
+            else { return }
+            loading = false
+            queue = result.candidates
+            queueIndex = 0
+            pick = result.candidates.first
+            emptyReason = result.emptyReason
+        }
+    }
+}
+
+
+// MARK: - Phone typing (QR) local server
+
+/// Tiny local-network HTTP server for QR phone typing:
+/// the phone opens the page, every keystroke POSTs the
+/// text back and it becomes the search query live.
+/// Runs only while the QR sheet is open. Needs
+/// NSLocalNetworkUsageDescription (Info.plist); tvOS
+/// asks the user for local-network permission once.
+@MainActor
+final class PhoneSearchServer: ObservableObject {
+    @Published var url: String?
+    var onText: ((String) -> Void)?
+    private var listener: NWListener?
+    private nonisolated let queue = DispatchQueue(
+        label: "wamda.phone-search")
+
+    func start() {
+        guard listener == nil else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let listener = try? NWListener(
+            using: params, on: .any) else { return }
+        self.listener = listener
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            guard case .ready = state,
+                  let port = listener.port else { return }
+            let ip = Self.localIPv4() ?? "apple-tv.local"
             Task { @MainActor in
-                if pick != nil, lastFocusWasPick {
-                    pickFocused = true
-                } else {
-                    suggestFocused = true
-                }
+                self?.url = "http://\(ip):\(port.rawValue)/"
             }
         }
-        .background(store.palette.background.ignoresSafeArea())
-        .onChange(of: store.activeProfileID) { _, _ in
-            // A pick from the previous profile's list must
-            // not stay on screen (or open) in this one.
-            pick = nil
-            tried = false
-            lastFocusWasPick = false
+        listener.start(queue: queue)
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        url = nil
+    }
+
+    private nonisolated func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1,
+                     maximumLength: 65536) {
+            [weak self] data, _, _, _ in
+            guard let self, let data,
+                  let request = String(
+                    data: data, encoding: .utf8) else {
+                conn.cancel(); return
+            }
+            if request.hasPrefix("POST /q") {
+                if let range = request.range(of: "\r\n\r\n") {
+                    let body = String(
+                        request[range.upperBound...])
+                    let text = body
+                        .removingPercentEncoding ?? body
+                    Task { @MainActor in
+                        self.onText?(text)
+                    }
+                }
+                self.respond(conn, body: "ok",
+                             type: "text/plain")
+            } else {
+                self.respond(conn, body: Self.page,
+                             type: "text/html; charset=utf-8")
+            }
         }
-        .onChange(of: store.activeProfile.isKidsProfile) {
-            _, _ in
-            pick = nil
-            tried = false
-            lastFocusWasPick = false
+    }
+
+    private nonisolated func respond(
+        _ conn: NWConnection, body: String, type: String) {
+        let bytes = Data(body.utf8)
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: \(type)\r\n"
+            + "Content-Length: \(bytes.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(bytes)
+        conn.send(content: payload,
+                  completion: .contentProcessed { _ in
+                      conn.cancel()
+                  })
+    }
+
+    private nonisolated static let page = """
+    <!doctype html><html lang="ar" dir="rtl"><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>ومضة — بحث</title>
+    <style>body{font-family:system-ui;background:#0b100e;color:#fff;
+    display:flex;flex-direction:column;gap:16px;padding:32px}
+    h1{font-size:28px}input{font-size:24px;padding:16px;border-radius:14px;
+    border:2px solid #e9c46a;background:#16201b;color:#fff;width:100%;
+    box-sizing:border-box}</style></head><body>
+    <h1>اكتب وبيوصل للتلفزيون مباشرة</h1>
+    <input id="q" autofocus placeholder="ابحث عن فيلم أو مسلسل…">
+    <script>let t;const q=document.getElementById('q');
+    q.addEventListener('input',()=>{clearTimeout(t);
+    t=setTimeout(()=>fetch('/q',{method:'POST',
+    body:encodeURIComponent(q.value)}),150)});</script>
+    </body></html>
+    """
+
+    /// Real LAN IPv4 of the TV: scan EVERY interface
+    /// (en0 Wi-Fi, en1/en2/ethernet…), prefer a private
+    /// address on a named LAN interface. The old en0-only
+    /// lookup failed on ethernet and fell back to
+    /// apple-tv.local, which phones could not open.
+    private nonisolated static func localIPv4() -> String? {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0,
+              let first = interfaces else { return nil }
+        defer { freeifaddrs(interfaces) }
+        var candidates: [(score: Int, address: String)] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            let iface = current.pointee
+            guard let addr = iface.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET),
+                  iface.ifa_flags & UInt32(IFF_UP) != 0,
+                  iface.ifa_flags & UInt32(IFF_LOOPBACK) == 0
+            else { continue }
+            var host = [CChar](
+                repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &host, socklen_t(host.count),
+                nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let address = String(cString: host)
+            // Skip link-local / unspecified.
+            guard !address.hasPrefix("169.254."),
+                  address != "0.0.0.0" else { continue }
+            let name = iface.ifa_name.map {
+                String(cString: $0)
+            } ?? ""
+            var score = 0
+            if address.hasPrefix("192.168.")
+                || address.hasPrefix("10.")
+                || address.hasPrefix("172.") {
+                score += 10
+            }
+            if ["en0", "en1", "en2", "eth0"]
+                .contains(name) { score += 5 }
+            candidates.append((score, address))
         }
-        .navigationDestination(for: MetaPreview.self) { meta in
-            DetailView(preview: meta)
+        return candidates
+            .sorted { $0.score > $1.score }
+            .first?.address
+    }
+
+    static func qrImage(for text: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else {
+            return nil
         }
-        }
+        let scaled = output.transformed(
+            by: CGAffineTransform(scaleX: 12, y: 12))
+        let context = CIContext()
+        guard let cg = context.createCGImage(
+            scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }

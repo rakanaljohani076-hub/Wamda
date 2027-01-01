@@ -80,5 +80,7 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>عشان تقدر تكتب البحث من جوالك عبر رمز QR على نفس الشبكة.</string>
 </dict>
 </plist>

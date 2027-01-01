@@ -509,7 +509,8 @@ enum ClockPosition: String, Codable, CaseIterable, Identifiable {
 
 /// Muted trailer preview delay: how long focus must rest on a
 /// poster / hero / trailer tile before the preview starts.
-/// Direct-URL trailers only (YouTube-only never previews).
+/// Add-on direct links, else the iTunes preview (build 43:
+/// YouTube extraction deleted; ytId-only never previews).
 /// Raw value is the delay in seconds; 0 = off.
 enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     case off = 0
@@ -543,6 +544,45 @@ enum TrailerPreviewDelay: Int, Codable, CaseIterable, Identifiable {
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(Int.self)
         self = TrailerPreviewDelay(rawValue: raw) ?? .threeSeconds
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// What plays inside a focused poster: nothing, short
+/// muted clips (default ON for every install/account;
+/// the user can switch it off or to full trailers in
+/// Settings and that choice is respected, never forced
+/// back), or full trailers. Raw values are stable
+/// storage keys — never renumber.
+enum FocusPreviewMode: Int, Codable, CaseIterable, Identifiable {
+    case off = 0
+    case shortClips = 1
+    case trailers = 2
+    var id: Int { rawValue }
+    var labelArabic: String {
+        switch self {
+        case .off: return "إيقاف"
+        case .shortClips: return "مقاطع قصيرة"
+        case .trailers: return "إعلانات"
+        }
+    }
+    var labelEnglish: String {
+        switch self {
+        case .off: return "Off"
+        case .shortClips: return "Short clips"
+        case .trailers: return "Trailers"
+        }
+    }
+
+    /// Tolerant: an unknown saved value falls back to the
+    /// default (short clips) instead of failing the whole
+    /// settings decode.
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(Int.self)
+        self = FocusPreviewMode(rawValue: raw) ?? .shortClips
     }
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
@@ -796,6 +836,15 @@ struct CustomizationSettings: Codable, Hashable {
     var contentHDRFilter: String = ""
     var contentRemuxOnly: Bool = false
     var preferredAudioLanguage: String = "ar"
+    /// Build 45 («صوت العمل الأصلي»): at playback start,
+    /// auto-select the work's original-language audio
+    /// track when the file carries one, ahead of
+    /// `preferredAudioLanguage`. Default ON; older saves
+    /// without the key decode to ON (tolerant decoder
+    /// below). Encoding/CodingKeys are synthesized for
+    /// this struct, so the stored property is persisted
+    /// automatically.
+    var originalAudioPreferred: Bool = true
     var preferredSubtitleLanguage: String = "ar"
 
     // Remux playback (4K UHD remux / Dolby Vision / HDR priority)
@@ -816,12 +865,24 @@ struct CustomizationSettings: Codable, Hashable {
     /// Default OFF: internal playback stays the behaviour until
     /// the user explicitly enables the Infuse handoff.
     var routeProfile7ToInfuse: Bool = false
-    /// Dialogue lift (center-channel gain) for TV-speaker downmix.
+    /// Gentle dialogue lift (build 50, item 4): centre-
+    /// channel gain ONLY on a stated 5.1/7.1 source, never
+    /// stereo dialogue extraction, never LFE mixed into
+    /// TV speakers (see PlayerEngine.makeLoadOptions).
+    /// The persisted value is the user's: turning it off
+    /// on device stays off across updates.
     var dialogueBoost: Bool = true
     /// Loudness normalization target for quiet remux mixes.
     var loudnessNormalization: Bool = false
+    /// Build 50: Siri Remote touch is DISABLED by
+    /// default app-wide; the viewer enables it manually
+    /// in Settings. Older saves decode to disabled.
+    var enableRemoteTouch: Bool = false
 
     // Accounts & sync
+    /// Legacy (pre-build-62) "active account" choice.
+    /// It controlled nothing and its picker is removed;
+    /// the field stays only so old saves/exports decode.
     var activeProvider: AccountProvider = .stremio
     var traktSyncEnabled: Bool = false
     /// Scrobble internal playback (start/pause/stop) to Trakt.
@@ -845,8 +906,12 @@ struct CustomizationSettings: Codable, Hashable {
     var maxStreamSizeGB: Double = 0
 
     // Player extras
-    /// Global default subtitle offset in ms (+ = subtitles later).
-    /// Per-title values stored on the profile override this.
+    /// Legacy global subtitle offset. Deliberately NOT
+    /// applied and neutralized to 0 on decode/sanitize/
+    /// import: seeding every source from one value was
+    /// the inherited-delay bug. Kept only so old
+    /// saves/exports still decode; offsets are per
+    /// exact source in the player (SubtitleOffsetStore).
     var subtitleOffsetMs: Int = 0
     /// Global default audio offset in ms (+ = audio later; remux engine).
     var audioOffsetMs: Int = 0
@@ -875,6 +940,11 @@ struct CustomizationSettings: Codable, Hashable {
     /// (poster rows, hero/banner, detail trailer tile).
     /// Default 3 s; .off disables every preview.
     var trailerPreviewDelay: TrailerPreviewDelay = .threeSeconds
+    /// Focused-poster preview content (build 42). Default
+    /// `.shortClips` for every install/account; only an
+    /// explicit user change in Settings turns it off or
+    /// switches it to full trailers.
+    var focusPreviewMode: FocusPreviewMode = .shortClips
     /// Optional on-screen clock (top corner overlay).
     var showClock: Bool = true
     var clockPosition: ClockPosition = .right
@@ -1002,6 +1072,7 @@ struct CustomizationSettings: Codable, Hashable {
         contentHDRFilter = c.tolerant(String.self, forKey: .contentHDRFilter, default: d.contentHDRFilter)
         contentRemuxOnly = c.tolerant(Bool.self, forKey: .contentRemuxOnly, default: d.contentRemuxOnly)
         preferredAudioLanguage = c.tolerant(String.self, forKey: .preferredAudioLanguage, default: d.preferredAudioLanguage)
+        originalAudioPreferred = c.tolerant(Bool.self, forKey: .originalAudioPreferred, default: d.originalAudioPreferred)
         preferredSubtitleLanguage = c.tolerant(String.self, forKey: .preferredSubtitleLanguage, default: d.preferredSubtitleLanguage)
         bufferSize = c.tolerant(BufferSizeChoice.self, forKey: .bufferSize, default: d.bufferSize)
         audioOutput = c.tolerant(AudioOutputPreference.self, forKey: .audioOutput, default: d.audioOutput)
@@ -1012,7 +1083,12 @@ struct CustomizationSettings: Codable, Hashable {
         routeProfile7ToInfuse = c.tolerant(Bool.self, forKey: .routeProfile7ToInfuse, default: d.routeProfile7ToInfuse)
         dialogueBoost = c.tolerant(Bool.self, forKey: .dialogueBoost, default: d.dialogueBoost)
         loudnessNormalization = c.tolerant(Bool.self, forKey: .loudnessNormalization, default: d.loudnessNormalization)
-        activeProvider = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)
+        enableRemoteTouch = c.tolerant(Bool.self, forKey: .enableRemoteTouch, default: d.enableRemoteTouch)
+        // Dead legacy field: decoded only so old saves
+        // still parse, then discarded — never resurrected
+        // into a reader or re-exported as a live choice.
+        _ = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)
+        activeProvider = d.activeProvider
         traktSyncEnabled = c.tolerant(Bool.self, forKey: .traktSyncEnabled, default: d.traktSyncEnabled)
         traktScrobbleEnabled = c.tolerant(Bool.self, forKey: .traktScrobbleEnabled, default: d.traktScrobbleEnabled)
         traktPullEnabled = c.tolerant(Bool.self, forKey: .traktPullEnabled, default: d.traktPullEnabled)
@@ -1023,7 +1099,10 @@ struct CustomizationSettings: Codable, Hashable {
         preferRemuxStreams = c.tolerant(Bool.self, forKey: .preferRemuxStreams, default: d.preferRemuxStreams)
         preferDolbyVision = c.tolerant(Bool.self, forKey: .preferDolbyVision, default: d.preferDolbyVision)
         maxStreamSizeGB = c.tolerant(Double.self, forKey: .maxStreamSizeGB, default: d.maxStreamSizeGB)
-        subtitleOffsetMs = c.tolerant(Int.self, forKey: .subtitleOffsetMs, default: d.subtitleOffsetMs)
+        // Dead legacy global offset: decoded only so old
+        // saves still parse, then discarded (see field).
+        _ = c.tolerant(Int.self, forKey: .subtitleOffsetMs, default: d.subtitleOffsetMs)
+        subtitleOffsetMs = 0
         audioOffsetMs = c.tolerant(Int.self, forKey: .audioOffsetMs, default: d.audioOffsetMs)
         showPlaybackStats = c.tolerant(Bool.self, forKey: .showPlaybackStats, default: d.showPlaybackStats)
         defaultPlaybackSpeed = c.tolerant(Double.self, forKey: .defaultPlaybackSpeed, default: d.defaultPlaybackSpeed)
@@ -1047,6 +1126,12 @@ struct CustomizationSettings: Codable, Hashable {
             TrailerPreviewDelay.self, forKey: .trailerPreviewDelay,
             default: (trailerAutoplayOnFocus && posterFocusPreviewEnabled)
                 ? d.trailerPreviewDelay : .off)
+        // Absent in every pre-build-42 save: defaults to
+        // short clips ON, whatever the legacy preview
+        // switches said — the mode is a fresh choice.
+        focusPreviewMode = c.tolerant(
+            FocusPreviewMode.self, forKey: .focusPreviewMode,
+            default: .shortClips)
         showSmartTopRatedRow = c.tolerant(Bool.self, forKey: .showSmartTopRatedRow, default: d.showSmartTopRatedRow)
         showSmartUnwatchedRow = c.tolerant(Bool.self, forKey: .showSmartUnwatchedRow, default: d.showSmartUnwatchedRow)
         showSmartNewThisWeekRow = c.tolerant(Bool.self, forKey: .showSmartNewThisWeekRow, default: d.showSmartNewThisWeekRow)
@@ -1127,7 +1212,9 @@ struct CustomizationSettings: Codable, Hashable {
         // layout/player math an absurd magnitude.
         oledBlackIntensity = min(max(oledBlackIntensity, 0), 1)
         maxStreamSizeGB = min(max(maxStreamSizeGB, 0), 500)
-        subtitleOffsetMs = min(max(subtitleOffsetMs, -60_000), 60_000)
+        // (Global subtitleOffsetMs stays 0: dead field,
+        // neutralized above, deliberately not clamped
+        // back into a usable value.)
         audioOffsetMs = min(max(audioOffsetMs, -60_000), 60_000)
         defaultPlaybackSpeed = min(max(defaultPlaybackSpeed, 0.25), 4)
         screensaverMinutes = min(max(screensaverMinutes, 0), 240)
@@ -1155,11 +1242,39 @@ struct ProfileAvatar: Identifiable, Hashable {
 }
 
 enum ProfileAvatars {
-    /// Rakan's own avatar images (uploaded 2026-12-22):
+    /// Instrument photos lead the list (build 42, approved
+    /// 2026-12-26): oud first, then piano, violin, guitar,
+    /// drums, trumpet, headphones. Their images live in
+    /// `ProfileAvatarInstruments.base64ByID`; the rest are
+    /// Rakan's own avatar images (uploaded 2026-12-22:
     /// Batman x4, Patrick Jane x4, silhouette scenes and the
-    /// gaming cat. Images live in
-    /// `ProfileAvatarImages.base64ByID`, keyed by id.
+    /// gaming cat) in `ProfileAvatarImages.base64ByID`.
+    /// Legacy-ID migration maps by index into the
+    /// pre-instrument set, so it skips this many entries —
+    /// existing profiles keep their exact avatar.
+    static let instrumentAvatarCount = 7
     static let all: [ProfileAvatar] = [
+        ProfileAvatar(id: "instrumentOud", nameArabic: "عود", nameEnglish: "Oud",
+                      symbol: "music.note",
+                      gradientStartHex: "#292524", gradientEndHex: "#D6A85C"),
+        ProfileAvatar(id: "instrumentPiano", nameArabic: "بيانو", nameEnglish: "Piano",
+                      symbol: "pianokeys",
+                      gradientStartHex: "#111827", gradientEndHex: "#DC2626"),
+        ProfileAvatar(id: "instrumentViolin", nameArabic: "كمان", nameEnglish: "Violin",
+                      symbol: "music.quarternote.3",
+                      gradientStartHex: "#1C1917", gradientEndHex: "#B45309"),
+        ProfileAvatar(id: "instrumentGuitar", nameArabic: "قيتار", nameEnglish: "Guitar",
+                      symbol: "guitars.fill",
+                      gradientStartHex: "#44403C", gradientEndHex: "#F59E0B"),
+        ProfileAvatar(id: "instrumentDrums", nameArabic: "طبول", nameEnglish: "Drums",
+                      symbol: "music.note.list",
+                      gradientStartHex: "#450A0A", gradientEndHex: "#EF4444"),
+        ProfileAvatar(id: "instrumentTrumpet", nameArabic: "بوق", nameEnglish: "Trumpet",
+                      symbol: "megaphone.fill",
+                      gradientStartHex: "#111827", gradientEndHex: "#E9C46A"),
+        ProfileAvatar(id: "instrumentHeadphones", nameArabic: "سماعات", nameEnglish: "Headphones",
+                      symbol: "headphones",
+                      gradientStartHex: "#18181B", gradientEndHex: "#A1A1AA"),
         ProfileAvatar(id: "batmanBats", nameArabic: "باتمان والخفافيش", nameEnglish: "Batman Bats",
                       symbol: "moon.fill",
                       gradientStartHex: "#111827", gradientEndHex: "#6B7280"),
@@ -1248,9 +1363,17 @@ enum ProfileAvatars {
         if let current = all.first(where: { $0.id == stored }) {
             return current
         }
+        // Legacy sets predate the instrument avatars, so
+        // their index mapping targets the set that followed
+        // them (skipping the instruments at the front);
+        // without the offset every migrated profile would
+        // silently change avatar in build 42.
+        let legacyTargets = Array(
+            all.dropFirst(instrumentAvatarCount))
         for legacyIDs in legacyIDListsInOrder {
-            if let index = legacyIDs.firstIndex(of: stored) {
-                return all[index % all.count]
+            if let index = legacyIDs.firstIndex(of: stored),
+               !legacyTargets.isEmpty {
+                return legacyTargets[index % legacyTargets.count]
             }
         }
         return all[0]
@@ -1310,6 +1433,25 @@ struct ServerMemory: Codable, Hashable {
     var subtitleURL: String?
     var subtitleLabel: String?
     var updatedAt: Double = Date().timeIntervalSince1970
+    /// Exact last-source identity (build 59): returning
+    /// to the same episode replays THIS source, not a
+    /// same-signature/top-quality substitute. Optional
+    /// so old saves decode unchanged. No URL stored.
+    var lastBingeGroup: String?
+    var lastInfoHash: String?
+    var lastFileIdx: Int?
+    var lastStreamName: String?
+    var lastSizeGB: Double?
+    var lastSeasonEpisode: String?
+    /// Build 62: explicit subtitle state —
+    /// "file" / "automatic" / "embedded" / "off".
+    /// Nil = never chosen (older saves). Without it an
+    /// embedded/off pick was indistinguishable from
+    /// automatic and the next play re-picked a file.
+    var subtitleMode: String?
+    /// Embedded track label when subtitleMode is
+    /// "embedded" (display/restore hint only).
+    var subtitleEmbeddedLabel: String?
 }
 
 /// Learned segment marks per show (smart skip). Recap/intro ends are
@@ -1362,21 +1504,62 @@ struct Profile: Codable, Identifiable, Hashable {
     /// Epoch seconds when each progress value was last written (locally
     /// or from Trakt) — newest wins when merging with Trakt playback.
     var progressUpdatedAt: [String: Double] = [:]
+    /// Build 44 (item 3): absolute resume position in the
+    /// file actually played, alongside the fraction.
+    /// Fraction x meta runtime resumed at the wrong place
+    /// whenever the file's duration differed from the
+    /// meta runtime (different cut, wrong runtime, episode
+    /// runtime missing). Optional dicts with defaults:
+    /// saves from older builds decode with these empty
+    /// and resume falls back to fraction x runtime until
+    /// the next local playback writes real seconds.
+    /// Trakt-sourced entries have no seconds (Trakt only
+    /// carries a percent) and keep the fraction path.
+    var progressSeconds: [String: Double] = [:]
+    /// Duration of that same file, so resume can clamp
+    /// the stored seconds to the file they came from.
+    var progressDurations: [String: Double] = [:]
     /// Continue-watching titles with metadata (incl. Trakt/Infuse ones).
     var continueItems: [ContinueItem] = []
     /// Titles removed from Continue Watching in Wamda only
     /// ("type|metaID" -> epoch). Progress and Trakt stay untouched;
     /// newer playback shows the title again.
     var hiddenContinue: [String: Double] = [:]
+    /// Build 57: the build-56 one-time history wipe
+    /// marker lives IN the profile data, persisted in
+    /// the same write as the wipe itself. The old
+    /// UserDefaults-only flag could be lost while the
+    /// profile file survived, repeating the wipe over
+    /// new progress.
+    var historyWipeBuild56Done: Bool = false
 
     func isHiddenFromContinue(type: String, metaID: String) -> Bool {
-        guard let hiddenAt = hiddenContinue[
-            type.lowercased() + "|" + metaID] else { return false }
-        let played = continueItems
-            .filter { $0.metaID == metaID
-                && $0.type.lowercased() == type.lowercased() }
+        // Build 54: a manual hide must yield to ANY newer
+        // activity, not just a live continue/progress entry.
+        // Finishing an episode deletes both, so comparing
+        // only those made one old hide permanent for the
+        // synthesized next-episode entry (row never came
+        // back however much was watched after). Hide keys
+        // are matched across type spellings (tv| vs
+        // series|) for the same title.
+        let suffix = "|" + metaID
+        guard let hiddenAt = hiddenContinue
+            .filter({ $0.key == type.lowercased() + suffix
+                || $0.key.hasSuffix(suffix) })
+            .map(\.value).max() else { return false }
+        let continueAt = continueItems
+            .filter { $0.metaID == metaID }
             .map(\.updatedAt).max() ?? 0
-        return max(played, progressUpdatedAt[metaID] ?? 0) <= hiddenAt
+        let episodePrefix = metaID + ":"
+        let progressAt = progressUpdatedAt
+            .filter { $0.key == metaID
+                || $0.key.hasPrefix(episodePrefix) }
+            .map(\.value).max() ?? 0
+        let sessionAt = watchHistory
+            .filter { $0.metaID == metaID }
+            .map(\.date).max() ?? 0
+        return max(continueAt, progressAt, sessionAt)
+            <= hiddenAt
     }
     /// أبغى أشوفه watchlist, synced with Trakt when connected.
     var watchlist: [MediaCollection.Item] = []
@@ -1413,9 +1596,11 @@ struct Profile: Codable, Identifiable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, name, avatarID, avatarSymbol, settings, library,
              collections, watchedVideoIDs, progress, progressUpdatedAt,
+             progressSeconds, progressDurations,
              continueItems, watchlist, watchlistSyncedIDs, watchHistory,
              subtitleOffsetsMs, audioOffsetsMs, isKidsProfile, personalRatings,
-             verdicts, serverMemory, skipMarks, hiddenContinue
+             verdicts, serverMemory, skipMarks, hiddenContinue,
+             historyWipeBuild56Done
     }
 
     /// Tolerant decoding: profiles saved before avatars existed (only
@@ -1434,8 +1619,13 @@ struct Profile: Codable, Identifiable, Hashable {
             || ProfileAvatars.legacyIDsInOrder.contains(stored) {
             avatarID = ProfileAvatars.migratedAvatar(id: stored).id
         } else if let index = ProfileAvatars.legacySymbolsInOrder
-            .firstIndex(of: avatarSymbol), index < ProfileAvatars.all.count {
-            avatarID = ProfileAvatars.all[index].id
+            .firstIndex(of: avatarSymbol),
+                  index + ProfileAvatars.instrumentAvatarCount
+                    < ProfileAvatars.all.count {
+            // Offset past the build-42 instrument avatars:
+            // legacy symbols map into the pre-instrument set.
+            avatarID = ProfileAvatars.all[
+                index + ProfileAvatars.instrumentAvatarCount].id
         } else {
             avatarID = ProfileAvatars.all[0].id
         }
@@ -1446,8 +1636,12 @@ struct Profile: Codable, Identifiable, Hashable {
         watchedVideoIDs = c.tolerant([String].self, forKey: .watchedVideoIDs, default: [])
         progress = c.tolerant([String: Double].self, forKey: .progress, default: [:])
         progressUpdatedAt = c.tolerant([String: Double].self, forKey: .progressUpdatedAt, default: [:])
+        // Missing in pre-build-44 saves: default empty.
+        progressSeconds = c.tolerant([String: Double].self, forKey: .progressSeconds, default: [:])
+        progressDurations = c.tolerant([String: Double].self, forKey: .progressDurations, default: [:])
         continueItems = c.tolerantLossy([ContinueItem].self, forKey: .continueItems)
         hiddenContinue = c.tolerant([String: Double].self, forKey: .hiddenContinue, default: [:])
+        historyWipeBuild56Done = c.tolerant(Bool.self, forKey: .historyWipeBuild56Done, default: false)
         watchlist = c.tolerantLossy([MediaCollection.Item].self, forKey: .watchlist)
         watchlistSyncedIDs = c.tolerant([String].self, forKey: .watchlistSyncedIDs, default: [])
         watchHistory = c.tolerantLossy([WatchEvent].self, forKey: .watchHistory)
@@ -1480,8 +1674,11 @@ struct Profile: Codable, Identifiable, Hashable {
         try c.encode(watchedVideoIDs, forKey: .watchedVideoIDs)
         try c.encode(progress, forKey: .progress)
         try c.encode(progressUpdatedAt, forKey: .progressUpdatedAt)
+        try c.encode(progressSeconds, forKey: .progressSeconds)
+        try c.encode(progressDurations, forKey: .progressDurations)
         try c.encode(continueItems, forKey: .continueItems)
         try c.encode(hiddenContinue, forKey: .hiddenContinue)
+        try c.encode(historyWipeBuild56Done, forKey: .historyWipeBuild56Done)
         try c.encode(watchlist, forKey: .watchlist)
         try c.encode(watchlistSyncedIDs, forKey: .watchlistSyncedIDs)
         try c.encode(watchHistory, forKey: .watchHistory)
@@ -1667,6 +1864,13 @@ extension ServerMemory {
     private enum CodingKeys: String, CodingKey {
         case signature, addonName, audioLabel, subtitleLanguage
         case subtitleURL, subtitleLabel, updatedAt
+        // Build 62: the exact-source fields existed on the
+        // struct but not here, so every save silently
+        // dropped them and exact-source restore never
+        // survived a relaunch.
+        case lastBingeGroup, lastInfoHash, lastFileIdx
+        case lastStreamName, lastSizeGB, lastSeasonEpisode
+        case subtitleMode, subtitleEmbeddedLabel
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1684,6 +1888,22 @@ extension ServerMemory {
                                            forKey: .subtitleLabel)
         updatedAt = c.tolerant(Double.self, forKey: .updatedAt,
                                default: 0)
+        lastBingeGroup = c.tolerantOptional(
+            String.self, forKey: .lastBingeGroup)
+        lastInfoHash = c.tolerantOptional(
+            String.self, forKey: .lastInfoHash)
+        lastFileIdx = c.tolerantOptional(
+            Int.self, forKey: .lastFileIdx)
+        lastStreamName = c.tolerantOptional(
+            String.self, forKey: .lastStreamName)
+        lastSizeGB = c.tolerantOptional(
+            Double.self, forKey: .lastSizeGB)
+        lastSeasonEpisode = c.tolerantOptional(
+            String.self, forKey: .lastSeasonEpisode)
+        subtitleMode = c.tolerantOptional(
+            String.self, forKey: .subtitleMode)
+        subtitleEmbeddedLabel = c.tolerantOptional(
+            String.self, forKey: .subtitleEmbeddedLabel)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1695,6 +1915,21 @@ extension ServerMemory {
         try c.encodeIfPresent(subtitleURL, forKey: .subtitleURL)
         try c.encodeIfPresent(subtitleLabel, forKey: .subtitleLabel)
         try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(lastBingeGroup,
+                              forKey: .lastBingeGroup)
+        try c.encodeIfPresent(lastInfoHash,
+                              forKey: .lastInfoHash)
+        try c.encodeIfPresent(lastFileIdx,
+                              forKey: .lastFileIdx)
+        try c.encodeIfPresent(lastStreamName,
+                              forKey: .lastStreamName)
+        try c.encodeIfPresent(lastSizeGB, forKey: .lastSizeGB)
+        try c.encodeIfPresent(lastSeasonEpisode,
+                              forKey: .lastSeasonEpisode)
+        try c.encodeIfPresent(subtitleMode,
+                              forKey: .subtitleMode)
+        try c.encodeIfPresent(subtitleEmbeddedLabel,
+                              forKey: .subtitleEmbeddedLabel)
     }
 }
 
@@ -1745,8 +1980,13 @@ struct ThemePalette {
         accent = Color(hex: settings.accentHexOrDefault) ?? .orange
         primaryText = .white
         focusTextColor = .white
-        focusRingColor = accent
-        focusGlowColor = accent.opacity(theme.focusGlowOpacity)
+        // Unified focus colour app-wide (2026-12-26):
+        // warm gold like the Dexter poster edges and
+        // the profile-picture ring, whatever the accent.
+        focusRingColor = Color(red: 233 / 255,
+                               green: 196 / 255,
+                               blue: 106 / 255)
+        focusGlowColor = focusRingColor.opacity(0.35)
         cardCornerRadius = theme.cardCornerRadius
         focusScale = theme.focusScale
         focusAnimationDuration = theme.focusAnimationDuration

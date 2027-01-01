@@ -12,9 +12,9 @@ import SwiftUI
 private enum SettingsMetrics {
     static let sideMargin: CGFloat = WamdaMetrics.sideMargin
     static let verticalMargin: CGFloat = WamdaMetrics.verticalMargin
-    static let sidebarWidth: CGFloat = 420
+    static let sidebarWidth: CGFloat = 392
     /// Gap between the sidebar panel and the content pane.
-    static let paneGap: CGFloat = 48
+    static let paneGap: CGFloat = 64
     /// Inset inside the sidebar panel so the 1.03 focus scale
     /// of a section row is never clipped by the panel edge.
     static let sidebarInset: CGFloat = 16
@@ -38,14 +38,42 @@ private enum SettingsMetrics {
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
+    /// Last section + row across Settings visits within
+    /// the launch (switching section destroys this view,
+    /// which used to restart Settings at the top — the
+    /// back-button complaint, 2026-12-26).
+    static var rememberedSection: SettingsSection?
+    static var rememberedRows:
+        [SettingsSection: String] = [:]
+
     /// First section rendered. RootView passes Add-ons when
     /// that was the requested/first-run target, so entry never
     /// renders Profiles first and then rebuilds into Add-ons
     /// one runloop later (entry-crash pattern).
-    init(initialSection: SettingsSection = .profiles) {
-        _selectedSection = State(initialValue: initialSection)
+    /// Build 56: opened by resting on الإعدادات — the
+    /// sidebar must not claim focus until the user
+    /// presses down from the top bar himself.
+    let suppressInitialFocus: Bool
+
+    init(initialSection: SettingsSection = .profiles,
+         suppressInitialFocus: Bool = false) {
+        self.suppressInitialFocus = suppressInitialFocus
+        // Restore where the user left Settings, unless a
+        // specific section was requested (Add-ons route).
+        let restored = initialSection == .addons
+            ? initialSection
+            : (Self.rememberedSection ?? initialSection)
+        _selectedSection = State(initialValue: restored)
+        _lastContentFocus = State(
+            initialValue: Self.rememberedRows)
     }
 
+    /// «تشخيص على الشاشة» (build 44): on-screen diagnostic
+    /// codes overlay. UserDefaults bool, off by default;
+    /// RootView (scroll/trailer codes) and the player read
+    /// the same key.
+    @AppStorage("wamdaDiagnosticsOverlay")
+    private var diagnosticsOverlay = false
     @State private var newProfileName = ""
     @State private var manifestURLInput = ""
     @State private var customAccentHex = ""
@@ -61,10 +89,20 @@ struct SettingsView: View {
     @State private var stremioPasswordInput = ""
     @State private var isStremioBusy = false
     @State private var accountRefreshTick = 0
+    @State private var showSignOutConfirm = false
+    @FocusState private var signOutFocused: Bool
     @State private var realDebridKeyInput = ""
     @State private var torBoxKeyInput = ""
     @State private var debridStatus: [String: String] = [:]
     @State private var debridBusyProvider: DebridProvider?
+    /// Focus ID of the Debrid key-entry button that opened
+    /// the entry popup, restored on close/save.
+    @State private var debridKeyReturnFocusID: String?
+    /// QR phone entry inside the Debrid key popup (same
+    /// local-network server as search «اكتب من الجوال»).
+    @StateObject private var debridPhoneEntry =
+        PhoneSearchServer()
+    @State private var debridQRVisible = false
     @State private var activePopup: SettingsPopup?
     @State private var exportStatus: String?
     @State private var isImportingAddon = false
@@ -98,6 +136,10 @@ struct SettingsView: View {
     /// default focus when a popup opens, not the Close button.
     @Namespace private var popupFocusScope
     @FocusState private var sideFocus: SettingsSection?
+    /// Build 48: pending focus-preview section switch,
+    /// debounced so sweeping the sidebar does not rebuild
+    /// the content pane for every row passed.
+    @State private var sidePreviewWork: DispatchWorkItem?
     /// Focus inside the content pane, addressed by stable string IDs
     /// (first control per section + text-size stepper neighbours).
     /// Lets Select on a section move focus into its content, and
@@ -529,6 +571,14 @@ struct SettingsView: View {
         .sheet(item: $activePopup) { popup in
             popupView(popup)
         }
+        // Back inside a section returns to that section's
+        // sidebar row (the last place), not the top of
+        // Settings / Home. Back on the sidebar itself
+        // falls through to RootView's section exit.
+        .onExitCommand(perform: contentFocus != nil
+                       && activePopup == nil
+                       ? { claimSideFocus(selectedSection) }
+                       : nil)
         .onAppear {
             CrashBreadcrumb.mark(
                 "settings:appear stage=\(mountStage) section="
@@ -556,14 +606,23 @@ struct SettingsView: View {
                     // claiming in the same update is the focus
                     // contention that exited the app on entry.
                     claimSideFocus(target)
-                } else if !didInitialSection {
-                    if store.addons.isEmpty {
+                } else if !didInitialSection,
+                          !suppressInitialFocus {
+                    if Self.rememberedSection != nil,
+                       store.requestedSettingsSection == nil {
+                        // Returning to Settings: land back
+                        // on the remembered section/row.
+                        claimSideFocus(selectedSection)
+                        enterContent(selectedSection)
+                    } else if store.addons.isEmpty {
                         // First run: land on Add-ons, the one
                         // section that makes the app show
                         // content. Otherwise Profiles.
                         selectedSection = .addons
+                        claimSideFocus(selectedSection)
+                    } else {
+                        claimSideFocus(selectedSection)
                     }
-                    claimSideFocus(selectedSection)
                 }
                 // Later appearances (screensaver dismissed,
                 // auto-theme tick, returning from a sheet)
@@ -573,6 +632,9 @@ struct SettingsView: View {
                 // (both owners nil), in which case restore
                 // the sidebar rather than stranding arrows.
                 if didInitialSection,
+                   !suppressInitialFocus
+                    || sideFocus != nil
+                    || contentFocus != nil,
                    sideFocus == nil, contentFocus == nil,
                    activePopup == nil {
                     claimSideFocus(selectedSection)
@@ -633,7 +695,8 @@ struct SettingsView: View {
                 claimContentFocus(target)
             }
         }
-        .onChange(of: selectedSection) { _, _ in
+        .onChange(of: selectedSection) { _, section in
+            Self.rememberedSection = section
             refreshRatingLinkedCache()
         }
         .onChange(of: ratingStatusTick) { _, _ in
@@ -646,7 +709,32 @@ struct SettingsView: View {
             let section = selectedSection
             DispatchQueue.main.async {
                 lastContentFocus[section] = focused
+                Self.rememberedRows[section] = focused
             }
+        }
+        // Build 48 (Rakan): the content follows the cursor
+        // — moving focus over a sidebar section switches
+        // the pane to it with no OK press, so the shown
+        // content always matches the highlighted section.
+        // Debounced 0.28 s: a fast sweep rebuilds once, at
+        // rest. Focus STAYS on the sidebar (preview only);
+        // OK still enters the content, arrows still walk
+        // the list, Back on the sidebar still exits.
+        .onChange(of: sideFocus) { _, focused in
+            sidePreviewWork?.cancel()
+            guard let focused, focused != selectedSection,
+                  activePopup == nil else { return }
+            let work = DispatchWorkItem {
+                guard settingsAlive, activePopup == nil,
+                      sideFocus == focused,
+                      selectedSection != focused else { return }
+                contentFocus = nil
+                resetHeavyStaging(for: focused)
+                selectedSection = focused
+            }
+            sidePreviewWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.28, execute: work)
         }
     }
 
@@ -660,11 +748,19 @@ struct SettingsView: View {
                 // Aligns with the section-row icons below.
                 .padding(.horizontal,
                          SettingsMetrics.sidebarInset + 22)
-                .padding(.top, SettingsMetrics.verticalMargin)
+                .padding(.top, SettingsMetrics.verticalMargin + 44)
                 .padding(.bottom, 24)
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(SettingsSection.allCases) { section in
+                        // Red «تسجيل خروج» at the very
+                        // bottom of Settings, directly
+                        // above «حول», always visible —
+                        // including pre-existing sessions
+                        // (it was missing there before).
+                        if section == .about {
+                            signOutSidebarButton
+                        }
                         Button {
                             // Deferred: switching the section
                             // rebuilds the whole content pane and
@@ -697,6 +793,7 @@ struct SettingsView: View {
                         } label: {
                             SettingsSectionLabel(
                                 symbol: section.symbol,
+                                chipColor: section.chipColor,
                                 title: section.title(store),
                                 isSelected: selectedSection == section,
                                 accent: Color.white,
@@ -724,7 +821,7 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, SettingsMetrics.sidebarInset)
-                .padding(.bottom, SettingsMetrics.verticalMargin)
+                .padding(.bottom, SettingsMetrics.verticalMargin + 48)
             }
         }
         .frame(width: SettingsMetrics.sidebarWidth)
@@ -741,6 +838,82 @@ struct SettingsView: View {
     }
 
     @MainActor
+    private var signOutSidebarButton: some View {
+        Button {
+            if WamdaAuthGate.hideSignOutWarning {
+                performSignOut()
+            } else {
+                showSignOutConfirm = true
+            }
+        } label: {
+            SignOutSidebarLabel(
+                title: store.tr("تسجيل خروج", "Sign Out"),
+                font: scaledFont(SettingsMetrics.labelSize,
+                                 weight: .semibold))
+        }
+        .buttonStyle(SettingsGlassFocusButtonStyle(
+            cornerRadius: SettingsMetrics.cardRadius,
+            scale: 1.0, ring: false))
+        .focused($signOutFocused)
+        .alert(store.tr("تسجيل الخروج؟", "Sign out?"),
+               isPresented: $showSignOutConfirm) {
+            Button(store.tr("تسجيل خروج", "Sign Out"),
+                   role: .destructive) {
+                performSignOut()
+            }
+            Button(store.tr(
+                "تسجيل خروج ولا تظهر هذا التحذير مرة أخرى",
+                "Sign Out & Don't Show Again"),
+                   role: .destructive) {
+                WamdaAuthGate.hideSignOutWarning = true
+                performSignOut()
+            }
+            Button(store.tr("إلغاء", "Cancel"),
+                   role: .cancel) {}
+        } message: {
+            Text(store.tr(
+                "بتظهر صفحة الدخول الإجبارية عند فتح التطبيق الجاي. إعداداتك وملفاتك وإضافاتك محفوظة وما تنحذف.",
+                "The mandatory login page will appear on next launch. Your settings, profiles and add-ons are saved and are not deleted."))
+        }
+    }
+
+    @MainActor
+    private func performSignOut() {
+        Task { @MainActor in
+            _ = await StremioAccountService().logout()
+            WamdaAuthGate.signOut()
+            accountRefreshTick += 1
+            statusMessage = store.tr(
+                "تم تسجيل الخروج — بتظهر صفحة الدخول عند فتح التطبيق الجاي",
+                "Signed out — the login page will appear on next launch")
+        }
+    }
+
+    @MainActor
+    private var settingsSectionHeader: some View {
+        HStack(spacing: 26) {
+            Image(systemName: selectedSection.symbol)
+                .font(.system(size: 54, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 118, height: 118)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: 30, style: .continuous)
+                        .fill(selectedSection.chipColor))
+                .shadow(color: selectedSection.chipColor
+                            .opacity(0.45),
+                        radius: 22, y: 8)
+            Text(selectedSection.title(store))
+                .font(scaledFont(44, weight: .bold))
+                .foregroundColor(store.palette.primaryText)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.bottom, 10)
+        .accessibilityHidden(true)
+    }
+
+    @MainActor
     private var sectionContent: some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
@@ -753,6 +926,11 @@ struct SettingsView: View {
                     // first time starts at its top.
                     Color.clear.frame(height: 1)
                         .id("settingsContentTop")
+                    // Build 54 reference card: big section
+                    // icon + title above the same content
+                    // (visual only, follows the cursor
+                    // preview like the pane itself).
+                    settingsSectionHeader
                     switch selectedSection {
                     case .profiles: profilesSection
                     case .appearance: appearanceSection
@@ -769,8 +947,9 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.leading, SettingsMetrics.paneGap)
-                .padding(.top, SettingsMetrics.verticalMargin)
-                .padding(.bottom, SettingsMetrics.verticalMargin)
+                .padding(.trailing, 8)
+                .padding(.top, SettingsMetrics.verticalMargin + 36)
+                .padding(.bottom, SettingsMetrics.verticalMargin + 64)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .focusSection()
@@ -828,7 +1007,8 @@ struct SettingsView: View {
         "profiles.newProfileName", "addons.manifestField",
         "sync.traktClientID", "sync.tmdbField",
         "extras.currentPinField", "extras.pinField",
-        "appearance.customAccentField"
+        "appearance.customAccentField",
+        "accounts.stremioEmail"
     ]
 
     @MainActor
@@ -867,6 +1047,19 @@ struct SettingsView: View {
             return store.settings.skipRecapEnabled
         case "extras.popup.skipOutroMode":
             return store.settings.skipOutroEnabled
+        // Rows removed in build 62 (dead settings): a
+        // remembered ID from an older build must fall
+        // back to the section's first row, not claim
+        // focus on a row that no longer mounts.
+        case "accounts.popup.activeProvider",
+             "extras.popup.subtitleOffset":
+            return false
+        case "accounts.stremioEmail":
+            if case .connected = StremioAccountService()
+                .state {
+                return false
+            }
+            return true
         default:
             return true
         }
@@ -960,7 +1153,13 @@ struct SettingsView: View {
         case .playback: return "playback.popup.player"
         case .extras: return "extras.popup.streamSort"
         case .sync: return "sync.row.Trakt Sync"
-        case .accounts: return "accounts.popup.activeProvider"
+        case .accounts:
+            // Sync/Connect button: always mounted and
+            // focusable in both states (Connect validates
+            // on press instead of disabling, so entry
+            // focus never lands on the email field and
+            // pops the keyboard unasked).
+            return "accounts.stremioPrimary"
         // First add-on's toggle, never the manifest text
         // field; no add-ons = stay on the sidebar.
         case .addons:
@@ -999,9 +1198,17 @@ struct SettingsView: View {
         )
     }
 
-    /// Trailer preview delay (off / 1 / 3 / 5 s, default 3).
-    /// Keeps the two legacy bools in sync so older builds reading
-    /// the same save still honor an "off" choice.
+    /// Trailer preview delay (1 / 3 / 5 s, default 3).
+    /// Build 44 gate unification: `focusPreviewMode` is
+    /// the one on/off switch (مقاطع قصيرة default ON,
+    /// إيقاف respected); the delay is only the dwell.
+    /// The old delay=إيقاف beside mode=مقاطع قصيرة silently
+    /// killed the feature while Settings showed it on, so
+    /// the delay popup no longer offers إيقاف, and setting
+    /// .off here (legacy/imported saves) also turns the
+    /// mode off — shown state and behaviour always agree.
+    /// Keeps the two legacy bools in sync so older builds
+    /// reading the same save still honor an "off" choice.
     @MainActor
     private var trailerPreviewDelayBinding: Binding<TrailerPreviewDelay> {
         Binding(
@@ -1011,6 +1218,9 @@ struct SettingsView: View {
                     store.settings.trailerPreviewDelay = delay
                     store.settings.trailerAutoplayOnFocus = delay != .off
                     store.settings.posterFocusPreviewEnabled = delay != .off
+                    if delay == .off {
+                        store.settings.focusPreviewMode = .off
+                    }
                 }
             }
         )
@@ -1018,16 +1228,32 @@ struct SettingsView: View {
 
     /// Trailer-delay choice as a popup row (choices appear only
     /// after pressing the setting; current value on the row).
+    /// This is only the DWELL delay; what plays is
+    /// `focusPreviewMode` below.
     @MainActor
     private func trailerPreviewDelayRow(
         description: (String, String)? = nil) -> some View {
-        popupRow("معاينة الإعلان عند التركيز",
-                 "Trailer Preview on Focus",
+        popupRow("تأخير بدء المعاينة",
+                 "Preview Delay",
                  value: store.tr(
                     store.settings.trailerPreviewDelay.labelArabic,
                     store.settings.trailerPreviewDelay.labelEnglish),
                  description: description,
                  popup: .trailerDelay)
+    }
+
+    /// «معاينة عند التركيز» (build 42): مقاطع قصيرة (default)
+    /// / إعلانات / إيقاف, bound to focusPreviewMode.
+    @MainActor
+    private func focusPreviewModeRow(
+        description: (String, String)? = nil) -> some View {
+        popupRow("معاينة عند التركيز",
+                 "Preview on Focus",
+                 value: store.tr(
+                    store.settings.focusPreviewMode.labelArabic,
+                    store.settings.focusPreviewMode.labelEnglish),
+                 description: description,
+                 popup: .focusPreviewMode)
     }
 
     @MainActor
@@ -1043,6 +1269,7 @@ struct SettingsView: View {
                 .foregroundColor(store.palette.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, 4))
     }
 
@@ -1577,9 +1804,12 @@ struct SettingsView: View {
             row("البانر الرئيسي", "Hero Banner") {
                 Toggle("", isOn: bind(\.showHeroBanner)).labelsHidden()
             }
+            focusPreviewModeRow(
+                description: ("إذا وقف المؤشر على بوستر، يتوسع ويشتغل إعلان العمل الرسمي صامتًا داخله، والبانر يتزامن مع العمل. مقاطع قصيرة: مقطع مثير حوالي ٢٠ ثانية من الإعلان. إعلانات: الإعلان الرسمي كاملًا من البداية.",
+                              "When focus rests on a poster it expands and the official trailer plays muted inside it, with the banner synced to the title. Short Clips: an exciting ~20-second segment. Trailers: the full official trailer from the start."))
             trailerPreviewDelayRow(
-                description: ("إذا وقف المؤشر على بوستر أو البانر الرئيسي هذي المدة، يشتغل إعلان العمل صامتًا في البانر (روابط مباشرة فقط؛ إعلانات يوتيوب ما تشتغل داخل Wamda). يوقف أول ما يتحرك المؤشر.",
-                              "When focus rests on a poster or the hero for this long, the trailer plays muted in the hero (direct streams only; YouTube trailers can't play in Wamda). It stops as soon as focus moves."))
+                description: ("كم يوقف المؤشر على البوستر أو البانر قبل ما تبدأ المعاينة. توقف أول ما يتحرك المؤشر.",
+                              "How long focus rests on a poster or the hero before the preview starts. It stops as soon as focus moves."))
             row("صف أعلى تقييم في قائمتي",
                 "Highest Rated Row") {
                 Toggle("", isOn: bind(\.showSmartTopRatedRow))
@@ -1594,8 +1824,8 @@ struct SettingsView: View {
                     .labelsHidden()
             }
             Text(store.tr(
-                "القوائم الذكية تُبنى من قائمتك: الأعلى تقييمًا، ما لم تشاهده، وما أضفته آخر ٧ أيام. معاينة التركيز تشغّل الإعلان صامتًا في البانر إذا توفر رابط مباشر.",
-                "Smart rows build from your list: top rated, unwatched, added in the last 7 days. Focus preview plays the trailer muted in the hero when a direct stream exists."))
+                "القوائم الذكية تُبنى من قائمتك: الأعلى تقييمًا، ما لم تشاهده، وما أضفته آخر ٧ أيام. معاينة التركيز تشغّل الإعلان الرسمي صامتًا داخل البوستر المتوسع.",
+                "Smart rows build from your list: top rated, unwatched, added in the last 7 days. Focus preview plays the official trailer muted inside the expanded poster."))
                 .foregroundColor(store.palette.secondaryText)
 
             Text(store.tr(
@@ -1637,12 +1867,16 @@ struct SettingsView: View {
                     // after a reorder the index pointed at a
                     // different row, so hiding Continue/custom
                     // rows hid (or unhid) the wrong one.
-                    Toggle(store.tr("إخفاء", "Hide"), isOn: Binding(
+                    // Build 57: «إظهار» — on means the row
+                    // shows. The old «إخفاء» switch read
+                    // backwards and hid أكمل المشاهدة
+                    // while looking enabled.
+                    Toggle(store.tr("إظهار", "Show"), isOn: Binding(
                         get: {
                             Self.onMain {
-                                store.settings.homeRows.first(
+                                !(store.settings.homeRows.first(
                                     where: { $0.id == rowConfig.id })?
-                                    .isHidden ?? false
+                                    .isHidden ?? false)
                             }
                         },
                         set: { newValue in
@@ -1654,7 +1888,7 @@ struct SettingsView: View {
                                         })
                                 else { return }
                                 store.settings.homeRows[liveIndex]
-                                    .isHidden = newValue
+                                    .isHidden = !newValue
                                 store.flushPersistence()
                             }
                         }
@@ -1866,6 +2100,14 @@ struct SettingsView: View {
                 Toggle("", isOn: bind(\.showNextEpisode)).labelsHidden()
             }
 
+            row("تفعيل اللمس داخل التطبيق",
+                "Enable Touch in App",
+                description: ("اللمس معطّل تلقائيًا داخل ومضة والمشغّل، والتنقل بالأسهم والضغط بس. فعّل ذا الخيار يدويًا إذا بغيت سحب وحركات لمس الريموت.",
+                              "Touch is disabled automatically inside Wamda and the player; navigation uses arrow presses and clicks only. Turn this on manually to allow Siri Remote touch swipes.")) {
+                Toggle("", isOn: bind(\.enableRemoteTouch))
+                    .labelsHidden()
+            }
+
             subheader("جودة المحتوى", "Content Quality")
             popupRow("جودة المحتوى", "Content Quality",
                      value: contentQualityLabel,
@@ -1895,6 +2137,12 @@ struct SettingsView: View {
                      description: ("مسار الصوت اللي يُختار تلقائيًا إذا توفر بأكثر من لغة.",
                                    "Audio track picked automatically when several languages exist."),
                      popup: .audioLanguage)
+            row("صوت العمل الأصلي", "Original Audio",
+                description: ("عند التفعيل، يختار المشغّل صوت العمل الأصلي تلقائيًا عند بدء التشغيل إذا توفر في الملف. إذا أغلقته، تُستخدم لغة الصوت المفضلة فوق.",
+                              "When on, the player automatically selects the work's original-language audio at playback start when the file carries it. When off, the preferred audio language above is used.")) {
+                Toggle("", isOn: bind(\.originalAudioPreferred))
+                    .labelsHidden()
+            }
             popupRow("لغة الترجمة المفضلة", "Preferred Subtitles",
                      value: languageCodeLabel(
                         store.settings.preferredSubtitleLanguage),
@@ -1924,8 +2172,8 @@ struct SettingsView: View {
             }
             SettingsDeferred {
             row("رفع صوت الحوار", "Dialogue Boost",
-                description: ("يرفع قناة الحوار عشان الكلام يوضح على سماعات التلفزيون.",
-                              "Lifts the dialogue channel so speech is clear on TV speakers.")) {
+                description: ("رفع خفيف لقناة الحوار الوسطى في الصوت المحيطي (5.1/7.1) فقط. الستيريو يبقى مثل ما هو بدون أي معالجة.",
+                              "Gently lifts the centre dialogue channel on surround audio (5.1/7.1) only. Stereo stays exactly as it is, unprocessed.")) {
                 Toggle("", isOn: bind(\.dialogueBoost)).labelsHidden()
             }
             row("توحيد مستوى الصوت", "Loudness Normalization",
@@ -1979,35 +2227,38 @@ struct SettingsView: View {
             let _ = accountRefreshTick
             sectionTitle("تسجيل الدخول والحسابات", "Sign-In & Accounts")
 
-            popupRow("الحساب النشط", "Active Account",
-                     value: store.settings.activeProvider.label,
-                     description: ("الحساب اللي تُزامَن إضافاته مع Wamda.",
-                                   "The account whose add-ons sync with Wamda."),
-                     popup: .activeProvider)
+            // No "active account" picker (build 62): it
+            // controlled nothing — Stremio syncs from its
+            // own section below and Nuvio has no account
+            // API — so the dead choice is removed rather
+            // than left pretending to switch sync.
 
             // MARK: Stremio — real login (official api.strem.io)
             subheader("حساب Stremio", "Stremio Account")
             let stremioState = StremioAccountService().state
             switch stremioState {
             case .connected(let label):
-                note("مرتبط بحساب \(label). تقدر تستورد مجموعة إضافات حسابك الآن، وكل إضافة تنضاف برابط manifest الخاص فيها.",
-                     "Connected as \(label). Import your account add-on collection now; each add-on is added by its manifest URL.")
+                note("مرتبط بحساب \(label). المزامنة تستورد إضافات حسابك الحالية وتحذف الإضافات اللي حذفتها أو غيّرت إعدادها في Stremio؛ الإضافات اللي أضفتها يدوياً في ومضة تبقى، وإضافات ما قبل ذا التحديث (مصدرها غير مسجل) تبقى لين تحذفها يدوياً.",
+                     "Connected as \(label). Sync imports your current account add-ons and removes add-ons you deleted or reconfigured in Stremio; add-ons you added manually in Wamda stay, and pre-update add-ons (origin unrecorded) stay until you remove them manually.")
                 HStack(spacing: 24) {
                     Button(isStremioBusy
-                           ? store.tr("جارٍ الاستيراد…", "Importing…")
-                           : store.tr("استيراد إضافات حسابي", "Import My Add-ons")) {
+                           ? store.tr("جارٍ المزامنة…", "Syncing…")
+                           : store.tr("مزامنة إضافات حسابي", "Sync My Add-ons")) {
                         guard !isStremioBusy else { return }
                         Task { await importStremioAddons() }
                     }
+                    .focused($contentFocus,
+                             equals: "accounts.stremioPrimary")
+                    .id("accounts.stremioPrimary")
                     Button(store.tr("فصل الحساب", "Disconnect"),
                            role: .destructive) {
                         Task {
                             await StremioAccountService().logout()
                             accountRefreshTick += 1
-                            claimContentFocus("accounts.popup.activeProvider")
+                            claimContentFocus("accounts.stremioPrimary")
                             statusMessage = store.tr(
-                                "تم فصل حساب Stremio",
-                                "Stremio account disconnected")
+                                "تم فصل حساب Stremio — إضافاتك تبقى كما هي",
+                                "Stremio disconnected — your add-ons stay as they are")
                         }
                     }
                 }
@@ -2020,6 +2271,9 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity)
                         .textContentType(.emailAddress)
                         .autocorrectionDisabled()
+                        .focused($contentFocus,
+                                 equals: "accounts.stremioEmail")
+                        .id("accounts.stremioEmail")
                     SecureField(store.tr("كلمة المرور", "Password"),
                                 text: $stremioPasswordInput)
                         .frame(maxWidth: .infinity)
@@ -2029,9 +2283,9 @@ struct SettingsView: View {
                        : store.tr("ربط حساب Stremio", "Connect Stremio")) {
                     Task { await connectStremio() }
                 }
-                .disabled(stremioEmailInput.trimmingCharacters(
-                              in: .whitespaces).isEmpty
-                          || stremioPasswordInput.isEmpty)
+                .focused($contentFocus,
+                         equals: "accounts.stremioPrimary")
+                .id("accounts.stremioPrimary")
             }
 
             // MARK: Nuvio — honest explanation, never a dead button
@@ -2046,6 +2300,31 @@ struct SettingsView: View {
                      equals: "accounts.nuvioExplanation")
             .id("accounts.nuvioExplanation")
 
+            // MARK: Mandatory-login session (launch gate)
+            subheader("جلسة تسجيل الدخول",
+                      "Sign-In Session")
+            if WamdaAuthGate.isSignedIn {
+                note("مسجّل دخولك\(WamdaAuthGate.label.map { " بحساب \($0)" } ?? "") — الجلسة والإعدادات والإضافات والمزامنة محفوظة، فما تظهر صفحة الدخول كل مرة. رابط إضافات خارجي مثل AIOStreams ينضاف من قسم الإضافات.",
+                     "You are signed in\(WamdaAuthGate.label.map { " as \($0)" } ?? "") — session, settings, add-ons and sync are saved, so the login page does not repeat. Add an external add-ons link such as AIOStreams from the Add-ons section.")
+                Button(store.tr("تسجيل الخروج",
+                                "Sign Out")) {
+                    Task { @MainActor in
+                        _ = await StremioAccountService()
+                            .logout()
+                        WamdaAuthGate.signOut()
+                        statusMessage = store.tr(
+                            "تم تسجيل الخروج — بتظهر صفحة الدخول عند فتح التطبيق الجاي",
+                            "Signed out — the login page will appear on next launch")
+                    }
+                }
+                .focused($contentFocus,
+                         equals: "accounts.signOut")
+                .id("accounts.signOut")
+            } else {
+                note("ما سجّلت دخولك بعد — صفحة الدخول الإجبارية بتظهر عند فتح التطبيق الجاي (Stremio أو Nuvio أو إنشاء حساب).",
+                     "Not signed in yet — the mandatory login page appears on next launch (Stremio, Nuvio, or create an account).")
+            }
+
             // MARK: Debrid
             debridSection
         }
@@ -2054,6 +2333,15 @@ struct SettingsView: View {
     @MainActor
     private func connectStremio() async {
         guard !isStremioBusy else { return }
+        guard !stremioEmailInput.trimmingCharacters(
+                in: .whitespaces).isEmpty,
+              !stremioPasswordInput.isEmpty else {
+            statusMessage = store.tr(
+                "عبّي البريد الإلكتروني وكلمة المرور أولاً",
+                "Enter your email and password first")
+            claimContentFocus("accounts.stremioEmail")
+            return
+        }
         isStremioBusy = true
         defer { isStremioBusy = false }
         do {
@@ -2061,7 +2349,7 @@ struct SettingsView: View {
                 email: stremioEmailInput, password: stremioPasswordInput)
             stremioPasswordInput = ""
             accountRefreshTick += 1
-            claimContentFocus("accounts.popup.activeProvider")
+            claimContentFocus("accounts.stremioPrimary")
             statusMessage = store.tr(
                 "تم ربط Stremio: \(label) — جارٍ استيراد إضافاتك…",
                 "Stremio connected: \(label) — importing your add-ons…")
@@ -2077,23 +2365,35 @@ struct SettingsView: View {
         isStremioBusy = true
         defer { isStremioBusy = false }
         do {
-            let urls = try await StremioAccountService()
-                .fetchAddonManifestURLs()
-            var imported = 0
-            var failed = 0
-            for url in urls {
-                do {
-                    try await store.importAddon(manifestURL: url)
-                    imported += 1
-                } catch {
-                    failed += 1
-                }
-            }
+            // Fetch first, reconcile only on success:
+            // a failed fetch throws before this point and
+            // deletes nothing. Sync imports/adopts the
+            // current collection, deletes Stremio-managed
+            // add-ons removed/reconfigured there, keeps
+            // manual/legacy add-ons, and refreshes the
+            // survivors' stored manifests (build 47).
+            let collection = try await StremioAccountService()
+                .fetchAddonCollection()
+            let result = await store.syncStremioAddons(
+                manifestURLs: collection.manifestURLs,
+                skippedCollectionEntries:
+                    collection.skippedEntries,
+                refreshStoredManifests: true)
             statusMessage = store.tr(
-                "استوردنا \(imported) إضافة من حساب Stremio" +
-                    (failed > 0 ? "، وتعذّر استيراد \(failed)" : ""),
-                "Imported \(imported) add-ons from Stremio" +
-                    (failed > 0 ? ", \(failed) failed" : ""))
+                "زامنّا \(result.imported) إضافة من حساب Stremio" +
+                    (result.removed > 0
+                        ? "، وحذفنا \(result.removed) ما عادت في حسابك" : "") +
+                    (result.failed > 0
+                        ? "، وتعذّر استيراد \(result.failed)" : "") +
+                    (result.deletionDeferred > 0
+                        ? "، وتأجل حذف \(result.deletionDeferred) لين تنجح كل الاستيرادات" : ""),
+                "Synced \(result.imported) add-ons from Stremio" +
+                    (result.removed > 0
+                        ? ", removed \(result.removed) no longer in your account" : "") +
+                    (result.failed > 0
+                        ? ", \(result.failed) failed" : "") +
+                    (result.deletionDeferred > 0
+                        ? ", deletion of \(result.deletionDeferred) deferred until every import succeeds" : ""))
         } catch {
             statusMessage = error.localizedDescription
         }
@@ -2105,12 +2405,11 @@ struct SettingsView: View {
     private var debridSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
             subheader("خدمات Debrid", "Debrid Services")
-            note("Debrid يحوّل روابط التورنت (infoHash) من إضافاتك إلى روابط مباشرة سريعة بمفتاح API الخاص فيك. المفاتيح تنحفظ في Keychain فقط، وما في أي مفتاح مدمج بالتطبيق.",
-                 "Debrid turns torrent (infoHash) streams from your add-ons into fast direct links using your own API key. Keys live in the Keychain only; no key is bundled with the app.")
-            popupRow("خدمة Debrid المستخدمة", "Debrid Provider",
-                     value: store.settings.debridProvider == .none
-                         ? store.tr("بدون خدمة", "None")
-                         : store.settings.debridProvider.label,
+            note("Debrid يحوّل روابط التورنت (infoHash) من إضافاتك إلى روابط مباشرة سريعة بمفتاح API الخاص فيك. الخدمتان تقدر تشتغل مع بعض: كل مفتاح محفوظ مفعّل، والتحويل يجرّب المفضلة أولاً وإذا فشلت أو الملف مو مخزّن عندها يرجع للثانية. المفاتيح تنحفظ في Keychain فقط، وما في أي مفتاح مدمج بالتطبيق.",
+                 "Debrid turns torrent (infoHash) streams from your add-ons into fast direct links using your own API key. Both services can be active together: every saved key is enabled, conversion tries the preferred one first and falls back to the other on failure or an uncached file. Keys live in the Keychain only; no key is bundled with the app.")
+            popupRow("خدمة Debrid المفضلة أولاً",
+                     "Preferred Debrid Provider",
+                     value: debridPreferenceValueText,
                      popup: .debridProvider)
             row("تحويل الروابط تلقائيًا", "Auto-Resolve Streams",
                 description: ("عند تشغيل رابط تورنت، يحوّله Debrid تلقائيًا لرابط مباشر قبل التشغيل.",
@@ -2120,6 +2419,59 @@ struct SettingsView: View {
             debridProviderCard(.realDebrid, keyInput: $realDebridKeyInput)
             debridProviderCard(.torBox, keyInput: $torBoxKeyInput)
         }
+    }
+
+    /// Row value names BOTH active services, not just the
+    /// preferred one: showing only "Real-Debrid" after
+    /// picking "Real-Debrid first, then TorBox" read as
+    /// TorBox being switched off. The selector is try
+    /// order only; every saved key stays active.
+    @MainActor
+    private var debridPreferenceValueText: String {
+        let preferred = store.settings.debridProvider
+        guard preferred != .none else {
+            return store.tr("بدون خدمة — إيقاف الكل",
+                            "None — disable both")
+        }
+        let active = DebridService.activeProviders(
+            preferred: preferred)
+        let other: DebridProvider =
+            preferred == .realDebrid ? .torBox : .realDebrid
+        if active.count > 1 {
+            return store.tr(
+                "\(preferred.label) أولاً ثم \(other.label) — الثنتين مفعّلتين",
+                "\(preferred.label) first, then \(other.label) — both active")
+        }
+        if active.count == 1 {
+            return store.tr(
+                "\(active[0].label) مفعّلة — \(other.label) بلا مفتاح",
+                "\(active[0].label) active — \(other.label) has no key")
+        }
+        return store.tr(
+            "\(preferred.label) أولاً ثم \(other.label) — ما في مفاتيح محفوظة",
+            "\(preferred.label) first, then \(other.label) — no keys saved")
+    }
+
+    /// Per-card activation state: a saved key means the
+    /// service is ACTIVE (fallback included) unless the
+    /// selector is "none"; preference order never
+    /// deactivates the other service.
+    @MainActor
+    private func debridCardStatusText(
+        _ provider: DebridProvider) -> String {
+        guard DebridService.hasKey(for: provider) else {
+            return store.tr("لا يوجد مفتاح بعد", "No key yet")
+        }
+        if store.settings.debridProvider == .none {
+            return store.tr(
+                "مفتاح محفوظ — موقفة (بدون خدمة)",
+                "Key saved — off (None selected)")
+        }
+        return store.settings.debridProvider == provider
+            ? store.tr("مفعّلة أولاً — مفتاح محفوظ",
+                       "Active first — key saved")
+            : store.tr("مفعّلة احتياطاً — مفتاح محفوظ",
+                       "Active as fallback — key saved")
     }
 
     @MainActor
@@ -2133,55 +2485,63 @@ struct SettingsView: View {
                     .font(scaledFont(SettingsMetrics.labelSize,
                                      weight: .bold))
                     .foregroundColor(store.palette.primaryText)
-                Text(DebridService.hasKey(for: provider)
-                     ? store.tr("مفتاح محفوظ في Keychain", "Key saved in Keychain")
-                     : store.tr("لا يوجد مفتاح بعد", "No key yet"))
+                Text(debridCardStatusText(provider))
                     .font(scaledFont(25))
                     .foregroundColor(store.palette.secondaryText)
                 Spacer()
             }
             HStack(spacing: 24) {
-                SecureField(store.tr("مفتاح API الخاص فيك", "Your API key"),
-                            text: keyInput)
-                    .frame(maxWidth: .infinity)
-                    .focused($contentFocus,
-                             equals: "accounts.debrid.\(provider.rawValue).field")
-                    .id("accounts.debrid.\(provider.rawValue).field")
-                // Explicit OK/confirm (item 3): saves to Keychain,
-                // makes this the active Debrid service, then tests
-                // the connection and reports the result inline.
-                Button(debridBusyProvider == provider
-                       ? store.tr("جارٍ التأكيد والاختبار…",
-                                  "Confirming & testing…")
-                       : store.tr("OK — تأكيد وحفظ المفتاح",
-                                  "OK — Confirm & Save Key")) {
-                    let key = keyInput.wrappedValue
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                    guard !key.isEmpty else { return }
-                    DebridService.saveKey(key, for: provider)
-                    keyInput.wrappedValue = ""
-                    accountRefreshTick += 1
-                    debridStatus[provider.rawValue] = store.tr(
-                        "تم حفظ المفتاح في Keychain — جارٍ اختبار الاتصال فعليًا مع \(provider.label)…",
-                        "Key saved to Keychain — testing the real connection with \(provider.label)…")
-                    // OK disables itself once the field clears;
-                    // hand focus to Test (now enabled) first.
-                    claimContentFocus("accounts.debrid.\(provider.rawValue).test")
-                    // Become the active service only after the
-                    // real API test passes: a bad key used to
-                    // activate anyway and every playback failed
-                    // later with no explanation here.
-                    Task {
-                        if await testDebrid(provider) {
-                            store.settings.debridProvider = provider
-                            accountRefreshTick += 1
-                        }
+                // Entry button, not an inline SecureField:
+                // tvOS focus skipped straight past the inline
+                // field (same defect fixed for OMDb/TMDB), so
+                // the key could never be entered — the field
+                // looked locked. This button is focusable
+                // regardless of the preferred provider and
+                // opens the key-entry popup (keyboard + QR).
+                Button {
+                    DispatchQueue.main.async {
+                        debridKeyReturnFocusID =
+                            "accounts.debrid.\(provider.rawValue).field"
+                        debridQRVisible = false
+                        activePopup = provider == .realDebrid
+                            ? .realDebridKeyEntry
+                            : .torBoxKeyEntry
                     }
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName:
+                            DebridService.hasKey(for: provider)
+                                ? "checkmark.circle.fill"
+                                : "key.fill")
+                            .font(.system(size: 26))
+                        Text(DebridService.hasKey(for: provider)
+                             ? store.tr("تغيير المفتاح",
+                                        "Change Key")
+                             : store.tr("إدخال المفتاح",
+                                        "Enter Key"))
+                            .font(scaledFont(
+                                SettingsMetrics.valueSize,
+                                weight: .semibold))
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundColor(store.palette.primaryText)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .frame(minHeight:
+                        SettingsMetrics.chipMinHeight)
+                    .modifier(initialCard(
+                        cornerRadius: SettingsMetrics.chipRadius))
                 }
-                .disabled(keyInput.wrappedValue.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty
-                    || debridBusyProvider != nil)
+                .buttonStyle(SettingsGlassFocusButtonStyle(
+                    cornerRadius: SettingsMetrics.chipRadius,
+                    scale: 1.03))
+                .focused($contentFocus,
+                         equals: "accounts.debrid.\(provider.rawValue).field")
+                .id("accounts.debrid.\(provider.rawValue).field")
                 Button(store.tr("اختبار الاتصال", "Test Connection")) {
                     Task { await testDebrid(provider) }
                 }
@@ -2365,20 +2725,20 @@ struct SettingsView: View {
             sectionTitle("المزامنة", "Sync")
 
             Text(store.tr(
-                "كل المزامنة في مكان واحد، قبل تسجيل الدخول. مزامنة Trakt تلقائية بالكامل بعد الربط: سجل التقدّم والمشاهدة مربوط بين Wamda وInfuse عن طريق Trakt بدون أي تدخل منك — تحديث عند فتح التطبيق والعناوين وقبل التشغيل وبعد الرجوع من Infuse وكل ٥ دقائق. حساب Stremio يرتبط من قسم الحسابات لاستيراد إضافاتك؛ Nuvio ما له واجهة حسابات عامة (الشرح والبدائل في قسم الحسابات)، ومزامنة TMDB لسا قيد التفعيل.",
-                "All sync in one place, before sign-in. Trakt sync is fully automatic once connected: progress and watched history bridge Wamda and Infuse through Trakt with no action needed — refreshing on launch, on opening titles, before playback, after returning from Infuse, and every 5 minutes. Stremio connects from the Accounts section to import your add-ons; Nuvio has no public account API (see Accounts for alternatives), and TMDB sync is still pending."))
+                "كل المزامنة هنا. Trakt يزامن التقدّم والمشاهدة مع Infuse تلقائياً بعد الربط. Stremio يرتبط من قسم الحسابات، ومزامنة TMDB لسا قيد التفعيل.",
+                "All sync lives here. Trakt syncs progress and watched history with Infuse automatically once connected. Stremio connects from Accounts; TMDB sync is still pending."))
                 .foregroundColor(store.palette.secondaryText)
 
             syncStatusRow(
                 title: "Stremio",
                 detail: store.tr(
-                    "مزامنة الإضافات والمكتبة: \(accountStateText(AccountServices.service(for: .stremio).state))",
-                    "Add-on & library sync: \(accountStateText(AccountServices.service(for: .stremio).state))"))
+                    "مزامنة الإضافات فقط (المكتبة ما تتزامن): \(accountStateText(AccountServices.service(for: .stremio).state))",
+                    "Add-on sync only (library does not sync): \(accountStateText(AccountServices.service(for: .stremio).state))"))
             syncStatusRow(
                 title: "Nuvio",
                 detail: store.tr(
-                    "مزامنة الإضافات والمكتبة: \(accountStateText(AccountServices.service(for: .nuvio).state))",
-                    "Add-on & library sync: \(accountStateText(AccountServices.service(for: .nuvio).state))"))
+                    "ما له واجهة حسابات عامة — الإضافات تنضاف برابط manifest من قسم الإضافات",
+                    "No public account API — add-ons are added by manifest link in the Add-ons section"))
             syncStatusRow(
                 title: store.tr("آخر مزامنة Trakt", "Last Trakt Sync"),
                 detail: trakt.lastSyncDate.map {
@@ -2396,10 +2756,6 @@ struct SettingsView: View {
                 if trakt.isSyncing {
                     ProgressView()
                 }
-                Text(store.tr(
-                    "الحساب النشط للمزامنة: \(store.settings.activeProvider.label) (يُبدَّل من قسم تسجيل الدخول تحت)",
-                    "Active sync account: \(store.settings.activeProvider.label) (switch it in the sign-in section below)"))
-                    .foregroundColor(store.palette.secondaryText)
             }
 
             row("مزامنة Trakt", "Trakt Sync") {
@@ -2408,8 +2764,8 @@ struct SettingsView: View {
             }
             SettingsDeferred {
             Text(store.tr(
-                "عشان يرتبط سجل التقدّم والمشاهدة بين Wamda وInfuse: ١) فعّل نفس حساب Trakt داخل Infuse (الإعدادات ← Trakt) — المزامنة باتجاهين في Infuse تحتاج Infuse Pro، والمجاني يرسل لـ Trakt. ٢) سوِّ تطبيق API خاص فيك على trakt.tv/oauth/applications وحط رابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID فقط هنا واضغط ربط، ثم أدخل الرمز اللي يظهر على صفحة التفعيل — ما تحتاج Client Secret (Trakt ألغاه لتسجيل الدخول لصالح PKCE، والتطبيقات الجديدة ممكن ما يجيها سر أصلًا). المطابقة تعتمد على معرّفات IMDb/TMDB؛ العناوين بدونها تتخطى المزامنة.",
-                "To bridge progress and watched history between Wamda and Infuse: 1) Enable the same Trakt account inside Infuse (Settings > Trakt) — two-way sync in Infuse needs Infuse Pro; free sends to Trakt. 2) Create your own API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste only its Client ID here, tap Connect, then enter the shown code on the activation page — no Client Secret needed (Trakt deprecated it for sign-in in favour of PKCE; new apps may not receive one at all). Matching depends on IMDb/TMDB ids; titles without them skip sync."))
+                "١) فعّل نفس حساب Trakt داخل Infuse. ٢) سوِّ تطبيق API على trakt.tv/oauth/applications برابط إعادة التوجيه urn:ietf:wg:oauth:2.0:oob. ٣) الصق Client ID هنا واضغط ربط — ما تحتاج Client Secret.",
+                "1) Enable the same Trakt account in Infuse. 2) Create an API app at trakt.tv/oauth/applications with redirect urn:ietf:wg:oauth:2.0:oob. 3) Paste only its Client ID here and tap Connect — no Client Secret needed."))
                 .foregroundColor(store.palette.secondaryText)
 
             if trakt.isConnected {
@@ -2623,20 +2979,28 @@ struct SettingsView: View {
                 "Smart Play on the detail page picks the best stream by these preferences plus preferred audio language and quality, with badges explaining the pick."))
                 .foregroundColor(store.palette.secondaryText)
 
-            popupRow("إزاحة الترجمة الافتراضية",
-                     "Default Subtitle Offset",
-                     value: offsetLabel(store.settings.subtitleOffsetMs),
-                     popup: .subtitleOffset)
+            // No default subtitle offset (build 62): a
+            // global value seeding every source was the
+            // inherited-delay bug, so the dead setting is
+            // removed. Offsets live per exact subtitle
+            // source in the player; embedded tracks are
+            // never offset.
             popupRow("إزاحة الصوت الافتراضية", "Default Audio Offset",
                      value: offsetLabel(store.settings.audioOffsetMs),
                      popup: .audioOffset)
             Text(store.tr(
-                "الإزاحة لكل عنوان تُضبط من أدوات المشغّل وتُحفظ له. إزاحة الصوت والترجمة المدمجة تشتغل في مشغّل الريمكس؛ المشغّل السريع (Apple) ما يدعم تأخير الصوت.",
-                "Per-title offsets are set in the player tools and saved per title. Audio and embedded-subtitle offsets work in the remux player; the fast Apple player cannot delay audio."))
+                "إزاحة الترجمة تُضبط من أدوات المشغّل وتُحفظ لنفس مصدر الترجمة بالضبط، والمدمجة ما تنزاح أبداً. إزاحة الصوت الافتراضية تشتغل في مشغّل الريمكس؛ المشغّل السريع (Apple) ما يدعم تأخير الصوت.",
+                "Subtitle offset is set in the player tools and saved for that exact subtitle source; embedded tracks are never offset. The default audio offset works in the remux player; the fast Apple player cannot delay audio."))
                 .foregroundColor(store.palette.secondaryText)
 
             row("إظهار إحصائيات التشغيل", "Playback Stats Overlay") {
                 Toggle("", isOn: bind(\.showPlaybackStats))
+                    .labelsHidden()
+            }
+            row("تشخيص على الشاشة", "On-Screen Diagnostics",
+                description: ("يظهر رموز تشخيص صغيرة على الشاشة (التمرير والإعلانات والمشغّل). صوّر الرموز وأرسلها إذا طلبناها منك، وأوقفها بعدها.",
+                              "Shows small diagnostic codes on screen (scrolling, trailers, player). Photograph the codes and send them if we ask, then turn this off.")) {
+                Toggle("", isOn: $diagnosticsOverlay)
                     .labelsHidden()
             }
             popupRow("سرعة التشغيل الافتراضية",
@@ -3232,8 +3596,19 @@ struct SettingsView: View {
     @MainActor
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing) {
-            sectionTitle("حول Wamda", "About Wamda")
-            WamdaLogoView(size: 52)
+            HStack(spacing: 18) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.white)
+                    .frame(width: 8,
+                           height: SettingsMetrics.headerSize)
+                Text(store.tr("حول", "About"))
+                    .font(scaledFont(
+                        SettingsMetrics.headerSize,
+                        weight: .bold))
+                    .foregroundColor(store.palette.primaryText)
+                WamdaLogoView(size: 52)
+            }
+            .padding(.bottom, 4)
             Text(store.tr("الإصدار \(appVersion)", "Version \(appVersion)"))
                 .font(scaledFont(SettingsMetrics.valueSize,
                                  weight: .semibold))
@@ -3244,12 +3619,14 @@ struct SettingsView: View {
                  "Wamda hosts and provides no content, and is not affiliated with Stremio, Nuvio, Trakt, Real-Debrid, TorBox or Infuse — independent services you use with your own accounts.")
             subheader("المصادر المفتوحة", "Open Source")
             Text(store.tr(
-                "مشغّل الريمكس مبني على AetherEngine 7.84.0 (LGPL-3.0 مع استثناء متاجر التطبيقات): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0 — وFFmpeg (LGPL-2.1+) كأطر ديناميكية من FFmpegBuild، وlibdovi (MIT) © quietvoid، وAnime4K (MIT) © bloc97. التفاصيل الكاملة في ملف LICENSES.md مع المشروع.",
-                "The remux player is built on AetherEngine 7.84.0 (LGPL-3.0 with App Store exception): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0 — FFmpeg (LGPL-2.1+) as dynamic frameworks from FFmpegBuild, libdovi (MIT) © quietvoid, Anime4K (MIT) © bloc97. Full details in LICENSES.md with the project."))
+                "مشغّل الريمكس مبني على AetherEngine 7.86.0 (LGPL-3.0 مع استثناء متاجر التطبيقات): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.86.0 — وFFmpeg (LGPL-2.1+) كأطر ديناميكية من FFmpegBuild، وlibdovi (MIT) © quietvoid، وAnime4K (MIT) © bloc97. التفاصيل الكاملة في ملف LICENSES.md مع المشروع.",
+                "The remux player is built on AetherEngine 7.86.0 (LGPL-3.0 with App Store exception): https://github.com/superuser404notfound/AetherEngine/releases/tag/7.86.0 — FFmpeg (LGPL-2.1+) as dynamic frameworks from FFmpegBuild, libdovi (MIT) © quietvoid, Anime4K (MIT) © bloc97. Full details in LICENSES.md with the project."))
                 .foregroundColor(store.palette.secondaryText)
                 .font(scaledFont(SettingsMetrics.captionSize))
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
+            note("صور الآلات الموسيقية للحسابات من Wikimedia Commons: العود (ملك عام)، البيانو والكمان والقيتار والسماعات (CC0)، الطبول © Mostafameraji (CC BY 4.0)، البوق © User:PJ / EWikist (CC BY 3.0) — مقصوصة مربعة.",
+                 "Instrument account photos from Wikimedia Commons: oud (public domain), piano/violin/guitar/headphones (CC0), drums © Mostafameraji (CC BY 4.0), trumpet © User:PJ / EWikist (CC BY 3.0) — square-cropped.")
         }
     }
 
@@ -3427,14 +3804,15 @@ enum SettingsPopup: String, Identifiable {
     case language, theme, accent, background, clockPosition
     case dayTheme, eveningTheme, dayHour, eveningHour, screensaver
     case trailerDelay
+    case focusPreviewMode
     case detailLayout, subtitleColor, subtitlePosition
     case player, quality, contentQuality, contentHDR, audioLanguage, subtitleLanguage
     case buffer, audioOutput, audioCodec, subtitleFormat
-    case activeProvider
-    case streamSort, maxStreamSize, subtitleOffset, audioOffset
+    case streamSort, maxStreamSize, audioOffset
     case playbackSpeed, skipIntroMode, skipRecapMode, skipOutroMode
     case autoMinQuality, autoMaxQuality, autoHDR, kidsCertification
     case omdbKeyEntry, tmdbKeyEntry
+    case realDebridKeyEntry, torBoxKeyEntry
     var id: String { rawValue }
 }
 
@@ -3906,6 +4284,9 @@ extension SettingsView {
                         if popup == .omdbKeyEntry
                             || popup == .tmdbKeyEntry {
                             closeRatingKeyEntry()
+                        } else if popup == .realDebridKeyEntry
+                            || popup == .torBoxKeyEntry {
+                            closeDebridKeyEntry()
                         } else {
                             DispatchQueue.main.async {
                                 activePopup = nil
@@ -4062,11 +4443,47 @@ extension SettingsView {
                         }
                     })
             })
+        case .focusPreviewMode:
+            return AnyView(Group {
+                choicePopup("معاينة عند التركيز",
+                            "Preview on Focus",
+                    [FocusPreviewMode.shortClips, .trailers,
+                     .off].map { mode in
+                        SettingsChoice(
+                            title: store.tr(mode.labelArabic,
+                                            mode.labelEnglish),
+                            selected: store.settings
+                                .focusPreviewMode == mode) {
+                            store.settings.focusPreviewMode = mode
+                            // Gate unification (build 44):
+                            // mode on + legacy delay off
+                            // must not silently kill the
+                            // preview — restore the default
+                            // dwell. Mode إيقاف is respected
+                            // as-is.
+                            if mode != .off,
+                               store.settings
+                                   .trailerPreviewDelay == .off {
+                                store.settings
+                                    .trailerPreviewDelay
+                                    = .threeSeconds
+                                store.settings
+                                    .trailerAutoplayOnFocus = true
+                                store.settings
+                                    .posterFocusPreviewEnabled
+                                    = true
+                            }
+                        }
+                    })
+            })
         case .trailerDelay:
             return AnyView(Group {
-                choicePopup("معاينة الإعلان عند التركيز",
-                            "Trailer Preview on Focus",
-                    TrailerPreviewDelay.allCases.map { delay in
+                choicePopup("تأخير بدء المعاينة",
+                            "Preview Delay",
+                    // No إيقاف here (build 44): the mode
+                    // row above is the on/off switch.
+                    TrailerPreviewDelay.allCases
+                        .filter { $0 != .off }.map { delay in
                         SettingsChoice(
                             title: store.tr(delay.labelArabic,
                                             delay.labelEnglish),
@@ -4295,34 +4712,34 @@ extension SettingsView {
                         }
                     })
             })
-        case .activeProvider:
-            return AnyView(Group {
-                choicePopup("الحساب النشط", "Active Account",
-                    AccountProvider.allCases.map { provider in
-                        SettingsChoice(
-                            title: provider.label,
-                            selected: store.settings.activeProvider
-                                == provider) {
-                            store.settings.activeProvider = provider
-                        }
-                    })
-            })
         case .debridProvider:
             return AnyView(Group {
-                choicePopup("خدمة Debrid", "Debrid Provider", [
+                choicePopup("خدمة Debrid المفضلة أولاً",
+                            "Preferred Debrid Provider", [
                     SettingsChoice(
-                        title: store.tr("بدون خدمة", "None"),
+                        title: store.tr("بدون خدمة — إيقاف الكل",
+                                        "None — disable both"),
                         selected: store.settings.debridProvider == .none) {
                         store.settings.debridProvider = .none
                     },
                     SettingsChoice(
-                        title: "Real-Debrid",
+                        title: store.tr(
+                            "Real-Debrid أولاً ثم TorBox",
+                            "Real-Debrid first, then TorBox"),
+                        detail: store.tr(
+                            "الخدمتان مفعّلتان مع بعض إذا حفظت مفتاحيهما؛ ذا ترتيب المحاولة بس.",
+                            "Both stay active when both keys are saved; this is only the try order."),
                         selected: store.settings.debridProvider
                             == .realDebrid) {
                         store.settings.debridProvider = .realDebrid
                     },
                     SettingsChoice(
-                        title: "TorBox",
+                        title: store.tr(
+                            "TorBox أولاً ثم Real-Debrid",
+                            "TorBox first, then Real-Debrid"),
+                        detail: store.tr(
+                            "الخدمتان مفعّلتان مع بعض إذا حفظت مفتاحيهما؛ ذا ترتيب المحاولة بس.",
+                            "Both stay active when both keys are saved; this is only the try order."),
                         selected: store.settings.debridProvider
                             == .torBox) {
                         store.settings.debridProvider = .torBox
@@ -4352,15 +4769,6 @@ extension SettingsView {
                             store.settings.maxStreamSizeGB = gb
                         }
                     })
-            })
-        case .subtitleOffset:
-            return AnyView(Group {
-                offsetChoicePopup(
-                    "إزاحة الترجمة الافتراضية",
-                    "Default Subtitle Offset",
-                    current: store.settings.subtitleOffsetMs) {
-                    store.settings.subtitleOffsetMs = $0
-                }
             })
         case .audioOffset:
             return AnyView(Group {
@@ -4459,6 +4867,12 @@ extension SettingsView {
         case .omdbKeyEntry, .tmdbKeyEntry:
             return AnyView(Group {
                 ratingKeyEntryPopup(popup)
+            })
+        case .realDebridKeyEntry, .torBoxKeyEntry:
+            return AnyView(Group {
+                debridKeyEntryPopup(
+                    popup == .realDebridKeyEntry
+                        ? .realDebrid : .torBox)
             })
         case .nuvioExplanation:
             return AnyView(Group {
@@ -4611,6 +5025,161 @@ extension SettingsView {
         .disabled((isOMDb ? omdbKeyInput : ratingTMDBInput)
             .trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// Text entry for a Debrid API key, opened from the
+    /// focusable entry button on the provider card (the
+    /// inline SecureField was skipped by tvOS focus and
+    /// looked locked). Keyboard entry via the field, or
+    /// QR phone typing on the same local network. The key
+    /// is never displayed back, logged, or put in status
+    /// text; it goes straight to the Keychain on confirm.
+    @ViewBuilder
+    func debridKeyEntryPopup(
+        _ provider: DebridProvider) -> some View {
+        popupTitle("مفتاح \(provider.label) API",
+                   "\(provider.label) API Key")
+        Text(store.tr(
+            "اضغط على الحقل لفتح لوحة المفاتيح والصق أو اكتب المفتاح، أو اكتبه من جوالك بالرمز تحت. ينحفظ في Keychain على جهازك فقط، والخدمتان تقدر تشتغل مع بعض.",
+            "Press the field to open the keyboard and paste or type the key, or type it from your phone with the code below. It is stored only in the Keychain on this device, and both services can be active together."))
+            .font(scaledFont(SettingsMetrics.bodySize))
+            .foregroundColor(store.palette.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+        SecureField(store.tr("مفتاح API الخاص فيك",
+                             "Your API key"),
+                    text: provider == .realDebrid
+                        ? $realDebridKeyInput
+                        : $torBoxKeyInput)
+            .frame(maxWidth: .infinity)
+            .prefersDefaultFocus(true, in: popupFocusScope)
+            .onSubmit { saveDebridKey(provider) }
+        Button {
+            debridQRVisible.toggle()
+        } label: {
+            Label(store.tr("اكتب من الجوال",
+                           "Type from Phone"),
+                  systemImage: "qrcode")
+                .font(scaledFont(SettingsMetrics.valueSize,
+                                 weight: .semibold))
+        }
+        if debridQRVisible {
+            VStack(spacing: 20) {
+                if let url = debridPhoneEntry.url {
+                    if let qr = PhoneSearchServer
+                        .qrImage(for: url) {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 360, height: 360)
+                            .background(Color.white)
+                            .cornerRadius(24)
+                    }
+                    Text(url)
+                        .font(.system(size: 26,
+                                      design: .monospaced))
+                        .foregroundColor(
+                            store.palette.secondaryText)
+                } else {
+                    ProgressView()
+                    Text(store.tr(
+                        "جارٍ تجهيز الرابط… إذا ما ظهر، تأكد من سماح الشبكة المحلية للتطبيق.",
+                        "Preparing the link… If it never appears, allow Local Network access for the app."))
+                        .font(scaledFont(
+                            SettingsMetrics.captionSize))
+                        .foregroundColor(
+                            store.palette.secondaryText)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+                Text(store.tr(
+                    "لازم الجوال والتلفزيون على نفس الشبكة، ولا تمسح الرمز إلا بجوالك. النص يوصل للحقل فوق مباشرة وانت تكتب، وبعدها اضغط تأكيد.",
+                    "Phone and TV must be on the same network, and only scan the code with your own phone. Text lands in the field above as you type; then press Confirm."))
+                    .font(scaledFont(
+                        SettingsMetrics.captionSize))
+                    .foregroundColor(
+                        store.palette.secondaryText)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .onAppear {
+                debridPhoneEntry.onText = { text in
+                    let value = String(text.prefix(200))
+                    if provider == .realDebrid {
+                        realDebridKeyInput = value
+                    } else {
+                        torBoxKeyInput = value
+                    }
+                }
+                debridPhoneEntry.start()
+            }
+            .onDisappear { debridPhoneEntry.stop() }
+        }
+        Button(store.tr("OK — تأكيد وحفظ المفتاح",
+                        "OK — Confirm & Save Key")) {
+            saveDebridKey(provider)
+        }
+        .disabled((provider == .realDebrid
+                   ? realDebridKeyInput
+                   : torBoxKeyInput)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+            || debridBusyProvider != nil)
+    }
+
+    /// Save a Debrid key from the entry popup to the
+    /// Keychain, then run the real connection test. Both
+    /// providers stay active together: saving a second key
+    /// does NOT flip the preferred order — it only becomes
+    /// the preference when none was chosen yet.
+    @MainActor
+    private func saveDebridKey(_ provider: DebridProvider) {
+        let key = (provider == .realDebrid
+                   ? realDebridKeyInput
+                   : torBoxKeyInput)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        DebridService.saveKey(key, for: provider)
+        if provider == .realDebrid {
+            realDebridKeyInput = ""
+        } else {
+            torBoxKeyInput = ""
+        }
+        accountRefreshTick += 1
+        debridStatus[provider.rawValue] = store.tr(
+            "تم حفظ المفتاح في Keychain — جارٍ اختبار الاتصال فعليًا مع \(provider.label)…",
+            "Key saved to Keychain — testing the real connection with \(provider.label)…")
+        closeDebridKeyEntry()
+        Task {
+            if await testDebrid(provider),
+               store.settings.debridProvider == .none {
+                store.settings.debridProvider = provider
+                accountRefreshTick += 1
+            }
+        }
+    }
+
+    /// Close the Debrid key-entry popup, stop the QR
+    /// server, and hand focus back to the entry button
+    /// that opened it (deferred past sheet dismissal,
+    /// same as closeRatingKeyEntry).
+    @MainActor
+    private func closeDebridKeyEntry() {
+        debridPhoneEntry.stop()
+        debridQRVisible = false
+        activePopup = nil
+        let target = debridKeyReturnFocusID
+        debridKeyReturnFocusID = nil
+        guard let target else { return }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) {
+            guard activePopup == nil,
+                  target.hasPrefix(
+                    selectedSection.rawValue + ".")
+            else { return }
+            claimContentFocus(target)
+        }
     }
 
     func popupTitle(_ arabic: String, _ english: String) -> some View {
@@ -4830,6 +5399,26 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Build 54 reference look: each section's icon sits
+    /// in its own coloured chip (visual only — content
+    /// and order unchanged).
+    var chipColor: Color {
+        switch self {
+        case .profiles: return Color(red: 0.42, green: 0.36, blue: 0.95)
+        case .sync: return Color(red: 0.15, green: 0.65, blue: 0.85)
+        case .accounts: return Color(red: 0.95, green: 0.65, blue: 0.15)
+        case .addons: return Color(red: 0.25, green: 0.75, blue: 0.45)
+        case .appearance: return Color(red: 0.92, green: 0.35, blue: 0.60)
+        case .layout: return Color(red: 0.30, green: 0.55, blue: 0.95)
+        case .home: return Color(red: 0.95, green: 0.50, blue: 0.20)
+        case .detail: return Color(red: 0.20, green: 0.70, blue: 0.80)
+        case .playback: return Color(red: 0.90, green: 0.30, blue: 0.30)
+        case .extras: return Color(red: 0.60, green: 0.45, blue: 0.95)
+        case .importExport: return Color(red: 0.35, green: 0.80, blue: 0.65)
+        case .about: return Color(red: 0.55, green: 0.60, blue: 0.70)
+        }
+    }
+
     @MainActor
     func title(_ store: AppStore) -> String {
         switch self {
@@ -4852,9 +5441,58 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 /// Side-list row: at least 72 high, label 30, frosted-glass
 /// focus (item 8) and no chevron (item 13); the text colour
 /// never flips.
+/// Red «تسجيل خروج» sidebar row; gold focus like
+/// every other cursor, red text always.
+struct SignOutSidebarLabel: View {
+    @Environment(\.isFocused) private var isFocused
+    let title: String
+    let font: Font
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: "rectangle.portrait.and.arrow.right")
+                .font(.system(size: 27))
+                .frame(width: 42)
+            Text(title)
+                .font(font)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .foregroundColor(Color(red: 1, green: 0.35,
+                               blue: 0.32))
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity,
+               minHeight: SettingsMetrics.sectionRowMinHeight,
+               alignment: .leading)
+        .background(
+            RoundedRectangle(
+                cornerRadius: SettingsMetrics.cardRadius,
+                style: .continuous)
+                // Build 43: no wash behind the focused
+                // row; border inside the bounds.
+                .fill(Color.clear)
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius:
+                            SettingsMetrics.cardRadius,
+                        style: .continuous)
+                        .strokeBorder(isFocused
+                                ? Color(red: 233 / 255,
+                                        green: 196 / 255,
+                                        blue: 106 / 255)
+                                : Color.white.opacity(0.10),
+                                lineWidth: isFocused ? 3 : 1)))
+        .scaleEffect(isFocused ? 1.03 : 1.0)
+        .animation(.easeOut(duration: 0.18),
+                   value: isFocused)
+    }
+}
+
 struct SettingsSectionLabel: View {
     @Environment(\.isFocused) private var isFocused
     let symbol: String
+    var chipColor: Color = .gray
     let title: String
     let isSelected: Bool
     let accent: Color
@@ -4864,13 +5502,23 @@ struct SettingsSectionLabel: View {
 
     var body: some View {
         HStack(spacing: 16) {
+            // Build 54: coloured icon chip + chevron,
+            // reference-photo row shape.
             Image(systemName: symbol)
-                .font(.system(size: 27))
-                .frame(width: 42)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 48, height: 48)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: 14, style: .continuous)
+                        .fill(chipColor))
             Text(title)
                 .font(isSelected || isFocused ? boldFont : regularFont)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            Image(systemName: "chevron.left")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(textColor.opacity(0.45))
         }
         .foregroundColor(textColor)
         .padding(.horizontal, 22)
@@ -4883,19 +5531,22 @@ struct SettingsSectionLabel: View {
         .background(
             RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius,
                              style: .continuous)
-                .fill(isFocused ? Color.white.opacity(0.18)
-                      : (isSelected ? Color.white.opacity(0.10)
-                         : Color.clear))
+                // Build 54 pill row: soft solid fill,
+                // brighter under focus; gold border stays
+                // the cursor. No material blur per row.
+                .fill(Color.white.opacity(
+                    isFocused ? 0.16
+                        : (isSelected ? 0.10 : 0.06))))
                 .overlay(
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.cardRadius,
                         style: .continuous)
-                        .stroke(isFocused
-                                ? Color.white.opacity(0.85)
+                        .strokeBorder(isFocused
+                                ? Color(red: 233 / 255,
+                                        green: 196 / 255,
+                                        blue: 106 / 255)
                                 : Color.white.opacity(0.10),
-                                lineWidth: isFocused ? 3 : 1)))
-        .shadow(color: isFocused ? Color.black.opacity(0.45) : .clear,
-                radius: 18, y: 4)
+                                lineWidth: isFocused ? 3 : 1))
         .scaleEffect(isFocused ? 1.03 : 1.0)
         .animation(.easeOut(duration: 0.18), value: isFocused)
     }
@@ -4933,11 +5584,10 @@ private struct SettingsGlassFocusButtonStyle: ButtonStyle {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(Color.white.opacity(0.85),
+                        .strokeBorder(Color(red: 233 / 255,
+                                      green: 196 / 255,
+                                      blue: 106 / 255),
                                 lineWidth: ring && isFocused ? 3 : 0))
-                .shadow(color: isFocused
-                        ? Color.black.opacity(0.45) : .clear,
-                        radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98
                              : (isFocused ? max(scale, 1.0) : 1))
@@ -4990,11 +5640,10 @@ private struct SettingsChipButtonStyle: ButtonStyle {
                     RoundedRectangle(
                         cornerRadius: SettingsMetrics.chipRadius,
                         style: .continuous)
-                        .stroke(Color.white.opacity(0.85),
+                        .strokeBorder(Color(red: 233 / 255,
+                                      green: 196 / 255,
+                                      blue: 106 / 255),
                                 lineWidth: isFocused ? 3 : 0))
-                .shadow(color: isFocused
-                        ? Color.black.opacity(0.45) : .clear,
-                        radius: 18, y: 6)
                 .scaleEffect(configuration.isPressed
                              ? 0.98 : (isFocused ? 1.03 : 1))
                 .opacity(isEnabled ? 1 : 0.45)

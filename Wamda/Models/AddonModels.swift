@@ -263,12 +263,31 @@ struct AddonManifest: Codable, Hashable {
     }
 }
 
+/// Who owns an installed add-on's lifecycle (build 62).
+/// Stremio sync may delete only `.stremio` entries it no
+/// longer returns; `.manual` entries (manifest link pasted
+/// in Wamda, incl. the Nuvio link path) are never sync-
+/// deleted. Manual wins permanently: sync returning a
+/// manual add-on's exact URL does NOT adopt/flip it to
+/// `.stremio`, and a manual re-import protects a managed
+/// or legacy entry forever. `.legacyUnknown` is every
+/// add-on stored before build 62 recorded an origin: it
+/// cannot be proven manual or Stremio-managed, so sync
+/// preserves it and adopts it as `.stremio` only if
+/// Stremio currently returns its exact URL.
+enum AddonOrigin: String, Codable, Hashable {
+    case manual
+    case stremio
+    case legacyUnknown
+}
+
 /// An add-on the user installed by importing its manifest URL.
 /// The manifest is cached so the UI works before the first refresh.
 struct InstalledAddon: Codable, Identifiable, Hashable {
     var manifestURL: String
     var manifest: AddonManifest
     var isEnabled: Bool = true
+    var origin: AddonOrigin = .legacyUnknown
 
     var id: String { manifestURL }
 
@@ -379,6 +398,191 @@ struct MetaPreview: Codable, Identifiable, Hashable {
         return (genres ?? []).contains { genre in
             let g = genre.lowercased()
             return markers.contains { g.contains($0) }
+        }
+    }
+
+    /// Build 46: non-content utility entries add-ons
+    /// inject into movie/series catalogs — e.g.
+    /// MediaFusion's «Delete all files» / «Delete all
+    /// files in streaming provider», clear-cache,
+    /// configure/login rows. They are actions, not
+    /// works, and must never render as posters.
+    ///
+    /// Two conditions, BOTH required:
+    /// 1. No real content id: no IMDb id (id or
+    ///    `imdb_id`) and no numeric tmdb:/tvdb:/kitsu:/
+    ///    mal:/anilist: id. A catalogued work keeps its
+    ///    row whatever its title says.
+    /// 2. Utility PHRASING in the name or the id
+    ///    (id slugs like `mf_delete_all_files` count):
+    ///    a destructive/management action paired with
+    ///    a file/cache/library/provider object, or an
+    ///    anchored configure/login/settings phrase.
+    ///    A single word never matches, so a real film
+    ///    titled «Delete» (or «Trash», «Settings»…)
+    ///    survives even without a real id.
+    /// Applied at catalog ingestion (CatalogResponse)
+    /// and to meta recommendations, which between them
+    /// feed Home rows, movies/series browse, search,
+    /// similar and tonight — every addon list.
+    var isNonContentUtilityItem: Bool {
+        guard !Self.hasRealContentID(id: id, imdbID: imdbID)
+        else { return false }
+        return Self.hasUtilityPhrasing(name)
+            || Self.hasUtilityPhrasing(id)
+    }
+
+    private static func hasRealContentID(
+        id: String, imdbID: String?) -> Bool {
+        if normalizedIMDbID(imdbID) != nil
+            || normalizedIMDbID(id) != nil {
+            return true
+        }
+        let lowered = id.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        for prefix in ["tmdb:", "tvdb:", "kitsu:", "mal:",
+                       "anilist:", "imdb:"]
+        where lowered.hasPrefix(prefix) {
+            let rest = lowered.dropFirst(prefix.count)
+            if normalizedIMDbID(String(rest)) != nil {
+                return true
+            }
+            // Numeric component after the prefix, allowing
+            // tmdb:movie:123 and trailing :season:episode.
+            if rest.split(separator: ":").contains(where: {
+                !$0.isEmpty && $0.allSatisfy(\.isNumber)
+            }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasUtilityPhrasing(
+        _ raw: String) -> Bool {
+        // Tokens only: case/diacritic-folded, split on
+        // punctuation/underscores/colons/emoji, so
+        // «🗑 Delete-all_files!» reads delete/all/files.
+        let folded = raw.folding(
+            options: [.caseInsensitive,
+                      .diacriticInsensitive],
+            locale: nil)
+        let tokens = folded.components(
+            separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        // Never a single word («Delete» the film).
+        guard tokens.count >= 2 else { return false }
+
+        func paired(_ actions: Set<String>,
+                    _ objects: Set<String>,
+                    within distance: Int) -> Bool {
+            for (i, token) in tokens.enumerated()
+            where actions.contains(token) {
+                for (j, other) in tokens.enumerated()
+                where objects.contains(other)
+                    && abs(i - j) <= distance {
+                    return true
+                }
+            }
+            return false
+        }
+        func hasAdjacent(_ phrase: [String]) -> Bool {
+            guard phrase.count <= tokens.count else {
+                return false
+            }
+            for start in 0...(tokens.count - phrase.count)
+            where Array(tokens[start..<(start + phrase.count)])
+                == phrase {
+                return true
+            }
+            return false
+        }
+
+        // Destructive action + file/cache/library/
+        // provider object, in either order, up to five
+        // tokens apart («delete all files in streaming
+        // provider», «clear your streaming provider
+        // cache», «حذف جميع الملفات»).
+        let destructive: Set<String> = [
+            "delete", "remove", "clear", "purge", "erase",
+            "wipe", "empty", "clean",
+            "حذف", "احذف", "مسح", "امسح", "ازالة", "إزالة",
+            "ازل", "أزل", "تنظيف", "افرغ", "إفراغ",
+        ]
+        let objects: Set<String> = [
+            "file", "files", "cache", "cached", "library",
+            "download", "downloads", "torrent", "torrents",
+            "trash", "history", "data", "items", "content",
+            "everything", "provider", "debrid", "account",
+            "الملفات", "ملفات", "المكتبة", "مكتبة", "الكاش",
+            "ذاكرة", "التخزين", "التنزيلات", "تنزيلات",
+            "المهملات", "السجل", "المحفوظات", "الحساب",
+        ]
+        if paired(destructive, objects, within: 5) {
+            return true
+        }
+        // «Delete all» / «Remove all» / «Clear all» as
+        // the whole (or leading) label.
+        if destructive.contains(tokens[0]),
+           tokens[1] == "all" || tokens[1] == "كل"
+            || tokens[1] == "جميع" {
+            return true
+        }
+        // Management action + library/catalog/addon
+        // object («refresh library», «configure addon»,
+        // «reset cache», «sync downloads»).
+        let management: Set<String> = [
+            "manage", "management", "configure",
+            "configuration", "setup", "reset", "refresh",
+            "resync", "sync", "rebuild", "install",
+            "uninstall", "update",
+        ]
+        let managedObjects: Set<String> = [
+            "library", "cache", "catalog", "catalogue",
+            "files", "downloads", "addon", "addons",
+            "account", "provider", "debrid", "app",
+            "المكتبة", "الاضافة", "الإضافة",
+        ]
+        if paired(management, managedObjects, within: 3) {
+            return true
+        }
+        // Settings only with a utility qualifier, never
+        // bare («addon settings», «account settings»,
+        // «إعدادات الإضافة»); a film «Settings» survives.
+        if paired(["settings", "setting", "إعدادات",
+                   "اعدادات"],
+                  managedObjects, within: 2) {
+            return true
+        }
+        // Anchored utility labels: configure/login/
+        // logout as the leading action («Configure
+        // MediaFusion», «Login to Real-Debrid»,
+        // «تسجيل الدخول»), file/library manager, and
+        // the recycle-bin label. Anchoring keeps titles
+        // merely containing the word («The Login»)
+        // safe.
+        if ["configure", "login", "logout", "uninstall"]
+            .contains(tokens[0]) {
+            return true
+        }
+        let phrases: [[String]] = [
+            ["log", "in"], ["sign", "in"], ["log", "out"],
+            ["sign", "out"], ["file", "manager"],
+            ["files", "manager"], ["library", "manager"],
+            ["recycle", "bin"], ["open", "settings"],
+            ["تسجيل", "الدخول"], ["تسجيل", "الخروج"],
+            ["سلة", "المهملات"],
+        ]
+        // log/sign phrases only when leading, like the
+        // anchored labels above; manager/bin phrases
+        // anywhere (they are not plausible titles).
+        if phrases.prefix(4).contains(where: {
+            Array(tokens.prefix(2)) == $0
+        }) {
+            return true
+        }
+        return phrases.dropFirst(4).contains {
+            hasAdjacent($0)
         }
     }
 
@@ -627,12 +831,26 @@ fileprivate extension AddonStream.BehaviorHints {
 }
 
 struct AddonSubtitle: Codable, Identifiable, Hashable {
-    var id: String?
+    var id: String? = nil
     var url: String
     var lang: String
     /// Add-on that provided this file (filled in by AddonClient;
     /// not part of the wire protocol, absent in older payloads).
-    var source: String?
+    var source: String? = nil
+    /// Build 62: wire alternates some add-ons send instead of
+    /// (or beside) the spec fields — `label`/`title`/`name`
+    /// for the display label, `forced`/`sdh` flags. Decoded
+    /// tolerantly below; absent in older payloads.
+    var label: String? = nil
+    var forced: Bool? = nil
+    var sdh: Bool? = nil
+
+    /// List identity: the same URL can be offered in two
+    /// languages, so URL alone collided in pickers/dedupe.
+    var listID: String {
+        url + "|" + lang.lowercased()
+            + "|" + (source ?? "")
+    }
 
     // The protocol's subtitle objects carry their own `id`; SwiftUI needs one.
     // (Synthesized Codable would clash, so identity is derived below instead.)
@@ -647,17 +865,38 @@ struct AddonSubtitle: Codable, Identifiable, Hashable {
         URL(string: url)?.lastPathComponent ?? url
     }
 
-    /// Picker label: language · format · source add-on.
+    /// Picker label: language · format · label · flags ·
+    /// source add-on.
     var pickerLabel: String {
-        [lang, formatLabel, source]
-            .compactMap { $0 }
+        let cleanLabel = label?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = [lang, formatLabel]
+        // A label repeating the language/source adds noise.
+        if let cleanLabel, !cleanLabel.isEmpty,
+           cleanLabel != lang, cleanLabel != source {
+            parts.append(String(cleanLabel.prefix(60)))
+        }
+        if forced == true { parts.append("Forced") }
+        if sdh == true { parts.append("SDH") }
+        if let source, !source.isEmpty {
+            parts.append(source)
+        }
+        return parts
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }
 
     /// Unique track name handed to the remux engine so the chosen
     /// file can be matched back to its track after load.
-    var trackName: String { pickerLabel + " | " + fileName }
+    var trackName: String {
+        var hash: UInt64 = 1469598103934665603
+        for byte in url.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return pickerLabel + " | " + fileName
+            + " #" + String(hash, radix: 16)
+    }
 }
 
 // MARK: - Response envelopes
@@ -672,8 +911,17 @@ struct CatalogResponse: Decodable {
         case metas, results, items
     }
     init(from decoder: Decoder) throws {
+        // Build 46: drop non-content utility entries
+        // («Delete all files»…) at ingestion — this is
+        // the one chokepoint every addon catalog list
+        // (Home rows, movies/series, search, similar,
+        // tonight) decodes through. Filter AFTER the
+        // metas/results/items fallback choice so the
+        // alternate-key semantics are unchanged.
         if let list = try? LossyArray<MetaPreview>(from: decoder) {
-            metas = list.elements
+            metas = list.elements.filter {
+                !$0.isNonContentUtilityItem
+            }
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -686,6 +934,7 @@ struct CatalogResponse: Decodable {
             metas = c.tolerantLossy([MetaPreview].self,
                                     forKey: .items)
         }
+        metas = metas.filter { !$0.isNonContentUtilityItem }
     }
 }
 
@@ -1413,7 +1662,7 @@ extension AddonManifest.ConfigEntry {
 
 extension InstalledAddon {
     private enum CodingKeys: String, CodingKey {
-        case manifestURL, manifest, isEnabled
+        case manifestURL, manifest, isEnabled, origin
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1424,12 +1673,17 @@ extension InstalledAddon {
             default: AddonManifest(id: "", name: "Add-on"))
         isEnabled = c.tolerant(Bool.self, forKey: .isEnabled,
                                default: true)
+        // Pre-build-62 saves have no origin: unknown, and
+        // therefore preserved by Stremio sync deletion.
+        origin = c.tolerant(AddonOrigin.self, forKey: .origin,
+                            default: .legacyUnknown)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(manifestURL, forKey: .manifestURL)
         try c.encode(manifest, forKey: .manifest)
         try c.encode(isEnabled, forKey: .isEnabled)
+        try c.encode(origin, forKey: .origin)
     }
 }
 
@@ -1508,9 +1762,14 @@ extension MetaDetail {
         cast = c.tolerantOptional(FlexibleStringList.self, forKey: .cast)
         director = c.tolerantOptional(FlexibleStringList.self,
                                       forKey: .director)
+        // Build 46: same utility-entry drop as catalogs,
+        // so a «Delete all files» recommendation can
+        // never reach the similar row either.
         recommendations = c.contains(.recommendations)
             ? c.tolerantLossy([MetaPreview].self,
-                              forKey: .recommendations) : nil
+                              forKey: .recommendations)
+                .filter { !$0.isNonContentUtilityItem }
+            : nil
         certification = c.tolerantOptional(String.self,
                                            forKey: .certification)
         status = c.tolerantOptional(String.self, forKey: .status)
@@ -1592,13 +1851,30 @@ extension MetaVideo {
 extension AddonSubtitle {
     private enum CodingKeys: String, CodingKey {
         case id, url, lang, source
+        // Build 62 alternates: non-spec add-ons spell the
+        // language `language` and the label
+        // `label`/`title`/`name`; ignoring them dropped the
+        // language entirely (file unmatchable as ar/en).
+        case language, label, title, name, forced, sdh
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.tolerantOptional(String.self, forKey: .id)
         url = c.tolerant(String.self, forKey: .url, default: "")
-        lang = c.tolerant(String.self, forKey: .lang, default: "")
+        let specLang = c.tolerantOptional(
+            String.self, forKey: .lang)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let altLang = c.tolerantOptional(
+            String.self, forKey: .language)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        lang = (specLang?.isEmpty == false)
+            ? specLang! : (altLang ?? "")
         source = c.tolerantOptional(String.self, forKey: .source)
+        label = c.tolerantOptional(String.self, forKey: .label)
+            ?? c.tolerantOptional(String.self, forKey: .title)
+            ?? c.tolerantOptional(String.self, forKey: .name)
+        forced = c.tolerantOptional(Bool.self, forKey: .forced)
+        sdh = c.tolerantOptional(Bool.self, forKey: .sdh)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1606,6 +1882,9 @@ extension AddonSubtitle {
         try c.encode(url, forKey: .url)
         try c.encode(lang, forKey: .lang)
         try c.encodeIfPresent(source, forKey: .source)
+        try c.encodeIfPresent(label, forKey: .label)
+        try c.encodeIfPresent(forced, forKey: .forced)
+        try c.encodeIfPresent(sdh, forKey: .sdh)
     }
 }
 

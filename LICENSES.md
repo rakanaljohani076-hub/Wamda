@@ -1,10 +1,10 @@
 # Open-source licenses — ومضة | Wamda
 
 Wamda's remux player is built on **AetherEngine**, pinned to the exact tag
-**7.84.0**: https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0
+**7.86.0**: https://github.com/superuser404notfound/AetherEngine/releases/tag/7.86.0
 
 Per AetherEngine's licensing guide
-(https://github.com/superuser404notfound/AetherEngine/blob/7.84.0/docs/licensing.md):
+(https://github.com/superuser404notfound/AetherEngine/blob/7.86.0/docs/licensing.md):
 
 | Component | License | How it reaches the app | Obligation |
 |---|---|---|---|
@@ -35,3 +35,9 @@ Bundled app font (Light/Regular/Medium/SemiBold/Bold), from Google Fonts.
 Copyright 2018 The Readex Pro Project Authors, licensed under the SIL
 Open Font License 1.1; full text in `Assets/Fonts/OFL.txt` (also copied
 into the app bundle as `ReadexPro-OFL.txt`).
+
+## Intro sting
+
+"Horror Cinematic Logo (Version 2)" by AleXZavesa, from Pixabay
+(https://pixabay.com/sound-effects/film-special-effects-horror-cinematic-logo-version-2-500075/),
+free for use under the Pixabay Content License.
