@@ -259,6 +259,10 @@ struct HomeView: View {
     /// episode directly (DetailView auto-play behind a
     /// cover), never opens the work page.
     @State private var continuePlayMeta: MetaPreview?
+    /// Build 64: «صفحة العمل» from an أكمل المشاهدة
+    /// long-press — opens the work page WITHOUT autoplay
+    /// (a plain press on the card still plays directly).
+    @State private var continueDetailMeta: MetaPreview?
 
     /// One TMDB movie collection («السلاسل» row): real
     /// collection data only — resolved by exact-name
@@ -346,6 +350,14 @@ struct HomeView: View {
         case platform(id: String)
     }
 
+    /// Build 64: award logo drawn beside a row title —
+    /// gold trophy cup for «أفلام أوسكارية», gold crown
+    /// for «مسلسلات إيمي».
+    enum AwardBadge: Hashable {
+        case oscar
+        case emmy
+    }
+
     /// One rendered poster row (non-empty rows only).
     private struct DisplayRow: Identifiable {
         let id: String
@@ -363,6 +375,8 @@ struct HomeView: View {
         var moreItems: [MetaPreview] = []
         /// Top-10 rows draw a rank number on each poster.
         var ranked: Bool = false
+        /// Build 64: gold award logo beside the title.
+        var award: AwardBadge? = nil
 
         var gridItems: [MetaPreview] {
             moreItems.isEmpty ? items : moreItems
@@ -1023,7 +1037,8 @@ struct HomeView: View {
             title: store.tr("أفلام أوسكارية",
                             "Oscar Best Picture Winners"),
             items: Array(tmdbOscarWinners.prefix(15)),
-            moreItems: tmdbOscarWinners)
+            moreItems: tmdbOscarWinners,
+            award: .oscar)
     }
 
     /// Build 63: «مسلسلات إيمي» — Primetime Emmy
@@ -1038,7 +1053,8 @@ struct HomeView: View {
             title: store.tr("مسلسلات إيمي",
                             "Emmy Winners"),
             items: Array(tmdbEmmyWinners.prefix(15)),
-            moreItems: tmdbEmmyWinners)
+            moreItems: tmdbEmmyWinners,
+            award: .emmy)
     }
 
     private var posterRows: [DisplayRow] {
@@ -2211,6 +2227,45 @@ struct HomeView: View {
         return String(hasher.finalize())
     }
 
+    /// Build 64: «حذف العمل» from an أكمل المشاهدة
+    /// long-press already hid the title in the store;
+    /// land focus on the neighbouring card (next, else
+    /// previous, else the banner) once the context menu
+    /// has dismissed and the row has reloaded, instead of
+    /// stranding focus on the removed card. Only moves
+    /// focus if it is still on the removed card / lost.
+    private func continueRemoved(_ meta: MetaPreview) {
+        let row = continueRow
+        let items = row?.items ?? []
+        let index = items.firstIndex {
+            $0.typeScopedID == meta.typeScopedID
+        } ?? 0
+        let remaining = items.filter {
+            $0.typeScopedID != meta.typeScopedID
+        }
+        let removedFocus = row.map {
+            HomeFocus.poster(rowID: $0.id,
+                             itemID: meta.typeScopedID)
+        }
+        let target: HomeFocus?
+        if let row, !remaining.isEmpty {
+            let neighbour = remaining[
+                min(index, remaining.count - 1)]
+            target = .poster(rowID: row.id,
+                             itemID: neighbour.typeScopedID)
+        } else if displayedHero != nil {
+            target = .banner
+        } else {
+            target = .tonight
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) {
+            guard focus == removedFocus || focus == nil
+            else { return }
+            focus = target
+        }
+    }
+
     /// Build 63: open a row's «أعمال أكثر» grid with its
     /// full list (shown posters + additional works).
     private func openMore(
@@ -2236,6 +2291,25 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    /// Build 64: the row holding focus paints above its
+    /// neighbouring rows (banner zIndex 0, rows 1), so a
+    /// trailer-expanded / focus-scaled card is never
+    /// covered by the row above or below it.
+    private func homeRowZIndex(_ rowID: String) -> Double {
+        switch focus {
+        case .poster(let focusedRowID, _),
+             .more(let focusedRowID):
+            return focusedRowID == rowID ? 2 : 1
+        default:
+            return 1
+        }
+    }
+
+    private var platformRowZIndex: Double {
+        if case .platform = focus { return 2 }
+        return 1
     }
 
     private var homeRootContent: some View {
@@ -2299,9 +2373,16 @@ struct HomeView: View {
                                 onMore: {
                                     openMore(continueRow,
                                              kind: .continuePlay)
+                                },
+                                onOpenDetail: { meta in
+                                    continueDetailMeta = meta
+                                },
+                                onContinueRemoved: { meta in
+                                    continueRemoved(meta)
                                 })
                             .id(continueRow.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(
+                                        continueRow.id))
                         }
                         // مسلسلات ترند في المنصات then ترند
                         // الأفلام (TMDB trending), directly
@@ -2321,7 +2402,7 @@ struct HomeView: View {
                                     openMore(row)
                                 })
                             .id(row.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(row.id))
                         }
                         // «السلاسل» then «أعمال بريطانية»
                         // (build 54), under trending.
@@ -2343,7 +2424,8 @@ struct HomeView: View {
                                              kind: .collection)
                                 })
                             .id(franchiseRow.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(
+                                        franchiseRow.id))
                         }
                         if let britishRow {
                             HomePosterRow(
@@ -2355,7 +2437,8 @@ struct HomeView: View {
                                     openMore(britishRow)
                                 })
                             .id(britishRow.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(
+                                        britishRow.id))
                         }
                         // Build 63: «أفلام أوسكارية» then
                         // «مسلسلات إيمي» (actual top-category
@@ -2366,24 +2449,28 @@ struct HomeView: View {
                                 rowID: oscarRow.id,
                                 title: oscarRow.title,
                                 items: oscarRow.items,
+                                award: oscarRow.award,
                                 focus: $focus,
                                 onMore: {
                                     openMore(oscarRow)
                                 })
                             .id(oscarRow.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(
+                                        oscarRow.id))
                         }
                         if let emmyRow {
                             HomePosterRow(
                                 rowID: emmyRow.id,
                                 title: emmyRow.title,
                                 items: emmyRow.items,
+                                award: emmyRow.award,
                                 focus: $focus,
                                 onMore: {
                                     openMore(emmyRow)
                                 })
                             .id(emmyRow.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(
+                                        emmyRow.id))
                         }
                         // Rows 1-7, fixed order, below أكمل
                         // المشاهدة and the trending rows, at their
@@ -2403,13 +2490,13 @@ struct HomeView: View {
                                     openMore(row)
                                 })
                             .id(row.id)
-                            .zIndex(1)
+                            .zIndex(homeRowZIndex(row.id))
                         }
                         // Row 8: streaming-platform
                         // collections.
                         if !platformCollections.isEmpty {
                             platformRow
-                                .zIndex(1)
+                                .zIndex(platformRowZIndex)
                         }
                         if !displayRows.isEmpty
                             || !trendingRows.isEmpty
@@ -2526,6 +2613,12 @@ struct HomeView: View {
             DetailView(preview: meta,
                        autoPlayFromContinue: true)
         }
+        // Build 64: «صفحة العمل» from the أكمل المشاهدة
+        // long-press — the work page, no autoplay.
+        .navigationDestination(
+            item: $continueDetailMeta) { meta in
+            DetailView(preview: meta)
+        }
         .navigationDestination(
             item: $selectedFranchise) { franchise in
             PlatformPageView(platform: PlatformCollection(
@@ -2545,7 +2638,9 @@ struct HomeView: View {
             HomeMorePageView(
                 title: selection.title,
                 items: selection.items,
-                onSelect: moreGridSelect(selection.kind))
+                onSelect: moreGridSelect(selection.kind),
+                isContinueWatching:
+                    selection.kind == .continuePlay)
         }
         .background(ambientBackground)
     }
@@ -3265,21 +3360,26 @@ struct HomeView: View {
                         .focused($focus, equals: .platform(
                             id: platform.id))
                         .accessibilityLabel(platform.name)
+                        // Build 64: focused tile above
+                        // neighbours (cell-level zIndex).
+                        .zIndex(focus == .platform(
+                                    id: platform.id)
+                                ? 10 : 0)
                     }
                 }
-                .padding(.leading, 90
-                         + (store.settings.language
-                                .layoutDirection
-                                == .rightToLeft
-                            ? 0 : leadingChromeInset))
-                .padding(.trailing, 90
-                         + (store.settings.language
-                                .layoutDirection
-                                == .rightToLeft
-                            ? leadingChromeInset : 0))
+                // Build 64: row runs in the UI direction
+                // (Arabic: first tile at the physical
+                // right); sidebar clearance on the leading
+                // end.
+                .padding(.leading, 90 + leadingChromeInset)
+                .padding(.trailing, 90)
                 .padding(.vertical, 18)
             }
-            .environment(\.layoutDirection, .leftToRight)
+            .environment(\.layoutDirection,
+                         store.settings.language
+                            .layoutDirection)
+            .defaultScrollAnchor(.leading)
+            .scrollClipDisabled()
             .frame(maxWidth: .infinity)
             .focusSection()
         }
@@ -3488,10 +3588,20 @@ struct HomeView: View {
             }
             // Vertical readability gradient: light top dim
             // so the glass nav pill/clock stay legible over
-            // bright art, deepening over the info zones and
-            // ending in the theme background at the bottom
-            // edge, so scrolling into the rows below never
-            // shows a hard seam.
+            // bright art, deepening over the info zones.
+            // Build 64 (smooth banner -> أكمل المشاهدة, no
+            // black line): both gradients now FADE OUT
+            // over the overflow below the 1080 banner
+            // (mask black to 0.76 = 1080/1420, clear at
+            // the bottom) instead of ending in a solid
+            // rectangle. The solid theme-background bottom
+            // edge covered the ambient wash behind the
+            // rows and stopped dead at artworkHeight,
+            // which read as a hard dark line across the
+            // first row; the text-side black gradient had
+            // the same hard bottom edge at full strength.
+            // Above 1080 the mask is opaque, so banner
+            // readability is unchanged.
             LinearGradient(
                 stops: [
                     .init(color: Color.black.opacity(0.38),
@@ -3511,6 +3621,13 @@ struct HomeView: View {
                 ],
                 startPoint: .top, endPoint: .bottom)
                 .frame(height: artworkHeight)
+                .mask(LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.76),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom))
             // Text-side dimming: strongest behind the info
             // block (physical right in Arabic RTL, left in
             // LTR — computed physically, gradient points do
@@ -3530,6 +3647,16 @@ struct HomeView: View {
                 endPoint: UnitPoint(
                     x: textSideIsRight ? 0 : 1, y: 0.5))
                 .frame(height: artworkHeight)
+                // Build 64: same bottom fade as the
+                // vertical gradient — no hard black edge
+                // under the banner (see above).
+                .mask(LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.76),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom))
         }
         .frame(maxWidth: .infinity)
         .frame(height: artworkHeight)
@@ -6410,12 +6537,17 @@ struct HomeView: View {
 /// focus on appear — the old restore-on-appear yanked focus
 /// whenever a lazy row scrolled into existence.
 ///
-/// The horizontal ScrollView is LTR even in Arabic UI: with
-/// the app in .rightToLeft, SwiftUI mirrors the row's
-/// anchoring but tvOS focus geometry does not follow (first
-/// poster unreachable, right-move dead). First poster at the
-/// physical left, Right = next, Left = previous, like every
-/// tvOS row; the row title and poster text stay RTL.
+/// Build 64: the horizontal ScrollView follows the UI
+/// language direction — whole-platform Arabic RTL, so in
+/// Arabic the first poster is at the physical right and
+/// the row runs right-to-left (Left = next, Right =
+/// previous, «أعمال أكثر» at the far left end).
+/// defaultScrollAnchor(.leading) pins the initial scroll
+/// position to the leading edge, fixing the old RTL
+/// off-screen anchoring that forced LTR rows;
+/// scrollClipDisabled + cell-level zIndex keep the
+/// focused/trailer-expanded card unclipped and fully
+/// above its neighbours.
 private struct HomePosterRow: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.wamdaLeadingChromeInset)
@@ -6443,6 +6575,14 @@ private struct HomePosterRow: View {
     /// Build 63: opens this row's «أعمال أكثر» grid.
     /// Every poster row ends with that stop.
     var onMore: (() -> Void)? = nil
+    /// Build 64: gold award logo beside the row title
+    /// (Oscar trophy cup / Emmy crown).
+    var award: HomeView.AwardBadge? = nil
+    /// Build 64: أكمل المشاهدة long-press «صفحة العمل».
+    var onOpenDetail: ((MetaPreview) -> Void)? = nil
+    /// Build 64: أكمل المشاهدة long-press «حذف العمل»
+    /// already hid the title; Home moves focus.
+    var onContinueRemoved: ((MetaPreview) -> Void)? = nil
     @FocusState.Binding var focus: HomeView.HomeFocus?
 
     init(rowID: String, title: String, items: [MetaPreview],
@@ -6451,17 +6591,24 @@ private struct HomePosterRow: View {
          continueDetails:
              [String: HomeView.ContinueDetail] = [:],
          wideCards: Bool = false,
+         award: HomeView.AwardBadge? = nil,
          focus: FocusState<HomeView.HomeFocus?>.Binding,
          onSelect: ((MetaPreview) -> Void)? = nil,
-         onMore: (() -> Void)? = nil) {
+         onMore: (() -> Void)? = nil,
+         onOpenDetail: ((MetaPreview) -> Void)? = nil,
+         onContinueRemoved:
+             ((MetaPreview) -> Void)? = nil) {
         self.rowID = rowID
         self.title = title
         self.ranked = ranked
         self.progressByItemID = progressByItemID
         self.continueDetails = continueDetails
         self.wideCards = wideCards
+        self.award = award
         self.onSelect = onSelect
         self.onMore = onMore
+        self.onOpenDetail = onOpenDetail
+        self.onContinueRemoved = onContinueRemoved
         // Items arrive de-duplicated (type-scoped) from the
         // cached row builders; re-deduping here ran a Set
         // pass per row on every focus move.
@@ -6471,20 +6618,54 @@ private struct HomePosterRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(title)
-                .font(WamdaTypography.font(
-                    store.settings,
-                    size: WamdaMetrics.rowTitleSize,
-                    weight: .bold))
-                .foregroundColor(store.palette.primaryText)
-                .shadow(color: .black.opacity(0.45),
-                        radius: 8, y: 2)
-                // Complete row titles: wrap, never clip.
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 90 + leadingChromeInset)
-                .padding(.trailing, 90)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .center, spacing: 16) {
+                // Build 64: gold award logo beside the
+                // title — trophy cup for «أفلام
+                // أوسكارية», crown for «مسلسلات إيمي».
+                // First in the HStack, so in Arabic RTL it
+                // sits at the physical right of the title.
+                if let award {
+                    Image(systemName: award == .oscar
+                          ? "trophy.fill" : "crown.fill")
+                        .font(.system(
+                            size: WamdaMetrics.rowTitleSize,
+                            weight: .bold))
+                        .foregroundStyle(LinearGradient(
+                            colors: [
+                                Color(red: 1.0, green: 0.84,
+                                      blue: 0.35),
+                                Color(red: 0.83, green: 0.60,
+                                      blue: 0.16),
+                                Color(red: 0.98, green: 0.80,
+                                      blue: 0.42),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom))
+                        .shadow(color: Color(
+                                    red: 0.83, green: 0.60,
+                                    blue: 0.16)
+                                    .opacity(0.55),
+                                radius: 10, y: 2)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(WamdaTypography.font(
+                        store.settings,
+                        size: WamdaMetrics.rowTitleSize,
+                        weight: .bold))
+                    .foregroundColor(
+                        store.palette.primaryText)
+                    .shadow(color: .black.opacity(0.45),
+                            radius: 8, y: 2)
+                    // Complete row titles: wrap, never clip.
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 90 + leadingChromeInset)
+            .padding(.trailing, 90)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // Build 63: NO ScrollViewReader / programmatic
             // scrollTo in rows. The outer vertical
@@ -6532,6 +6713,17 @@ private struct HomePosterRow: View {
                             rowID: rowID,
                             itemID: meta.typeScopedID))
                         .id(meta.typeScopedID)
+                        // Build 64: zIndex on the direct
+                        // LazyHStack child (the button
+                        // style's / PosterCard's zIndex is
+                        // inside the label and never lifted
+                        // the card over a neighbour cell) —
+                        // the trailer-expanded poster paints
+                        // fully above its neighbours.
+                        .zIndex(focus == .poster(
+                                    rowID: rowID,
+                                    itemID: meta.typeScopedID)
+                                ? 10 : 0)
                     }
                     // Build 63: every poster row ends with
                     // «أعمال أكثر» — the word alone, written
@@ -6561,19 +6753,21 @@ private struct HomePosterRow: View {
                             "أعمال أكثر", "More Works"))
                     }
                 }
-                // Row scrolls LTR; the overlay sidebar sits on
-                // the UI-leading side (physical right in
-                // Arabic), so its clearance goes on the row's
-                // trailing end in RTL, leading end in LTR.
-                .padding(.leading, 90
-                         + (isRTL ? 0 : leadingChromeInset))
-                .padding(.trailing, 90
-                         + (isRTL ? leadingChromeInset : 0))
+                // Build 64: row runs in the UI direction
+                // (Arabic right-to-left, first poster at
+                // the physical right); the overlay sidebar
+                // clearance is on the leading end.
+                .padding(.leading, 90 + leadingChromeInset)
+                .padding(.trailing, 90)
                 // Room for the focus scale so the focused
                 // poster is never clipped by the row.
                 .padding(.vertical, 28)
             }
-            .environment(\.layoutDirection, .leftToRight)
+            .environment(\.layoutDirection,
+                         store.settings.language
+                            .layoutDirection)
+            .defaultScrollAnchor(.leading)
+            .scrollClipDisabled()
             .frame(maxWidth: .infinity)
             // One focus section per row: up/down between rows
             // lands on the nearest poster first, then remembers
@@ -6594,7 +6788,9 @@ private struct HomePosterRow: View {
                 progress: progressByItemID[
                     meta.typeScopedID] ?? 0,
                 detail: continueDetails[
-                    meta.typeScopedID])
+                    meta.typeScopedID],
+                onOpenDetail: onOpenDetail,
+                onContinueRemoved: onContinueRemoved)
         } else {
             // Build 63: no onPreviewExpanded scrollTo —
             // the focus engine owns row scrolling (see
@@ -6634,10 +6830,6 @@ private struct HomePosterRow: View {
                 }
             }
     }
-    private var isRTL: Bool {
-        store.settings.language.layoutDirection == .rightToLeft
-    }
-
     /// Rank in Arabic-Indic digits (١…١٠) in Arabic UI,
     /// matching the أفضل ١٠ row titles.
     private func rankLabel(_ rank: Int) -> String {
@@ -6662,6 +6854,10 @@ private struct ContinueWideCard: View {
     let meta: MetaPreview
     let progress: Double
     let detail: HomeView.ContinueDetail?
+    /// Build 64: long-press «صفحة العمل» / «حذف العمل»
+    /// follow-up (Home moves focus after a delete).
+    var onOpenDetail: ((MetaPreview) -> Void)? = nil
+    var onContinueRemoved: ((MetaPreview) -> Void)? = nil
 
     private var width: CGFloat { 520 }
     private var height: CGFloat { 292 }
@@ -6787,41 +6983,30 @@ private struct ContinueWideCard: View {
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
-        // Long-press parity with PosterCard: remove from
-        // أكمل المشاهدة / قائمتي toggle.
+        // Build 64: أكمل المشاهدة long-press shows ONLY
+        // «حذف العمل» and «صفحة العمل» — both native
+        // context-menu items, reachable with the remote;
+        // the old قائمتي toggle is gone from this card.
+        // (A plain press still plays the episode directly;
+        // «صفحة العمل» opens the work page, no autoplay.)
         .contextMenu {
-            if store.isInContinueWatching(
-                type: meta.type, metaID: meta.id) {
-                Button(role: .destructive) {
-                    store.hideFromContinueWatching(
-                        type: meta.type, metaID: meta.id)
-                } label: {
-                    Label(store.tr(
-                        "إزالة من أكمل المشاهدة",
-                        "Remove from Continue Watching"),
-                        systemImage: "eye.slash")
-                }
-            }
-            Button {
-                store.toggleMyList(MediaCollection.Item(
-                    metaID: meta.id, type: meta.type,
-                    name: meta.name, poster: meta.poster,
-                    year: meta.year?.value,
-                    rating: meta.imdbRating?.value,
-                    background: meta.background,
-                    overview: meta.description,
-                    genres: meta.genres,
-                    imdbID: meta.resolvedIMDbID))
+            Button(role: .destructive) {
+                store.hideFromContinueWatching(
+                    type: meta.type, metaID: meta.id)
+                onContinueRemoved?(meta)
             } label: {
-                Label(
-                    store.isInMyList(metaID: meta.id)
-                        ? store.tr("إزالة من قائمتي",
-                                   "Remove from My List")
-                        : store.tr("أضف لقائمتي",
-                                   "Add to My List"),
-                    systemImage: store.isInMyList(
-                        metaID: meta.id)
-                        ? "bookmark.slash" : "bookmark")
+                Label(store.tr("حذف العمل",
+                               "Remove Title"),
+                      systemImage: "trash")
+            }
+            if let onOpenDetail {
+                Button {
+                    onOpenDetail(meta)
+                } label: {
+                    Label(store.tr("صفحة العمل",
+                                   "Title Page"),
+                          systemImage: "info.circle")
+                }
             }
         }
     }
@@ -7220,10 +7405,21 @@ private struct HomeMorePageView: View {
     let title: String
     let items: [MetaPreview]
     var onSelect: ((MetaPreview) -> Void)? = nil
+    /// Build 64: أكمل المشاهدة «أعمال أكثر» grid — cards
+    /// get the two-item long-press menu («حذف العمل» /
+    /// «صفحة العمل») and a delete drops the cell here.
+    var isContinueWatching: Bool = false
     @FocusState private var focusedItemID: String?
     @FocusState private var closeFocused: Bool
     @State private var selectedTitle: MetaPreview?
     @State private var lastFocusedItemID: String?
+    @State private var removedItemIDs: Set<String> = []
+
+    private var visibleItems: [MetaPreview] {
+        items.filter {
+            !removedItemIDs.contains($0.typeScopedID)
+        }
+    }
 
     private var columns: [GridItem] {
         WamdaMetrics.posterGridColumns(store.settings)
@@ -7255,11 +7451,11 @@ private struct HomeMorePageView: View {
         .onAppear {
             Task { @MainActor in
                 if let lastFocusedItemID,
-                   items.contains(where: {
+                   visibleItems.contains(where: {
                        $0.typeScopedID == lastFocusedItemID
                    }) {
                     focusedItemID = lastFocusedItemID
-                } else if let first = items.first {
+                } else if let first = visibleItems.first {
                     focusedItemID = first.typeScopedID
                 } else {
                     closeFocused = true
@@ -7303,7 +7499,8 @@ private struct HomeMorePageView: View {
     private var grid: some View {
         LazyVGrid(columns: columns, alignment: .leading,
                   spacing: 36) {
-            ForEach(items, id: \.typeScopedID) { meta in
+            ForEach(visibleItems,
+                    id: \.typeScopedID) { meta in
                 Button {
                     if let onSelect {
                         onSelect(meta)
@@ -7311,17 +7508,66 @@ private struct HomeMorePageView: View {
                         selectedTitle = meta
                     }
                 } label: {
-                    PosterCard(meta: meta,
-                               showsTitleBelow: false,
-                               shapeOverride: .portrait)
+                    PosterCard(
+                        meta: meta,
+                        showsTitleBelow: false,
+                        shapeOverride: .portrait,
+                        continueWatchingMenu:
+                            isContinueWatching,
+                        onOpenDetail: isContinueWatching
+                            ? { selectedTitle = meta }
+                            : nil,
+                        onContinueRemoved:
+                            isContinueWatching
+                            ? { removed in
+                                continueRemoved(removed)
+                              }
+                            : nil)
                 }
                 .buttonStyle(WamdaPosterFocusButtonStyle())
                 .focused($focusedItemID,
                          equals: meta.typeScopedID)
+                // Build 64: expanded trailer card fully
+                // above its grid neighbours (cell-level
+                // zIndex; the in-label one never counted).
+                .zIndex(focusedItemID == meta.typeScopedID
+                        ? 10 : 0)
             }
         }
-        .environment(\.layoutDirection, .leftToRight)
+        // Build 64: grid runs in the UI direction
+        // (Arabic: first poster top-right, then
+        // right-to-left).
+        .environment(\.layoutDirection,
+                     store.settings.language
+                        .layoutDirection)
         .focusSection()
+    }
+
+    /// Build 64: «حذف العمل» in the CW grid — drop the
+    /// cell and land focus on its neighbour (next, else
+    /// previous, else إغلاق) after the menu dismisses.
+    private func continueRemoved(_ meta: MetaPreview) {
+        let visible = visibleItems
+        let index = visible.firstIndex {
+            $0.typeScopedID == meta.typeScopedID
+        } ?? 0
+        removedItemIDs.insert(meta.typeScopedID)
+        let remaining = visible.filter {
+            $0.typeScopedID != meta.typeScopedID
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) {
+            guard focusedItemID == meta.typeScopedID
+                    || focusedItemID == nil
+            else { return }
+            if remaining.isEmpty {
+                closeFocused = true
+            } else {
+                focusedItemID = remaining[
+                    min(index, remaining.count - 1)]
+                    .typeScopedID
+            }
+        }
     }
 }
 
@@ -7488,8 +7734,8 @@ private struct PlatformPageView: View {
 
     /// Side-by-side poster grid (round 10): adaptive
     /// columns at the standard 320x480 card width, poster
-    /// only. LTR grid geometry like every poster row/grid
-    /// (RTL focus fix); card content stays RTL-aware.
+    /// only. Build 64: grid geometry follows the UI
+    /// direction (Arabic right-to-left).
     private func grid(_ items: [MetaPreview]) -> some View {
         LazyVGrid(columns: columns, alignment: .leading,
                   spacing: 36) {
@@ -7503,9 +7749,17 @@ private struct PlatformPageView: View {
                 .buttonStyle(WamdaPosterFocusButtonStyle())
                 .focused($focusedItemID,
                          equals: meta.typeScopedID)
+                // Build 64: expanded trailer card fully
+                // above its grid neighbours.
+                .zIndex(focusedItemID == meta.typeScopedID
+                        ? 10 : 0)
             }
         }
-        .environment(\.layoutDirection, .leftToRight)
+        // Build 64: grid runs in the UI direction
+        // (Arabic right-to-left).
+        .environment(\.layoutDirection,
+                     store.settings.language
+                        .layoutDirection)
         .focusSection()
     }
 }

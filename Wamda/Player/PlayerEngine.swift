@@ -1322,13 +1322,55 @@ struct SubtitleRetimeMeasurement {
     var anchor: Double
     var pairs: Int
     var span: Double
+    /// Wide-search evidence (build 64): the peak's
+    /// prominence over the second peak and over the
+    /// chance background, whether both outer quarters
+    /// of the reference matched, and one-sided coverage
+    /// (the better of candidate/reference coverage).
+    /// Defaults keep older construction sites honest:
+    /// no evidence recorded = no evidence claimed.
+    var prominence: Double = 0
+    var backgroundRatio: Double = 0
+    var quartersOK: Bool = false
+    var oneSidedCoverage: Double = 0
 
-    /// Strong enough to apply and claim «تمت المزامنة».
-    var isStrong: Bool {
-        score >= 0.50 && pairs >= 12 && span >= 50
-            && offsetAtAnchor.isFinite
+    private var plausibleFit: Bool {
+        offsetAtAnchor.isFinite
             && abs(offsetAtAnchor) <= 180
             && slope >= 0.94 && slope <= 1.06
+    }
+
+    /// Strong enough to apply and claim «تمت المزامنة»
+    /// on the harmonic score alone.
+    var isStrong: Bool {
+        score >= 0.50 && pairs >= 12 && span >= 50
+            && plausibleFit
+    }
+
+    /// Actually synced (build 64): the harmonic score
+    /// alone called a perfectly timed file «فشلت
+    /// المزامنة» whenever the reference was sparse
+    /// (forced/signs track, short harvest window) or
+    /// the translation's segmentation differed enough
+    /// (split/merged cues) — one side then covers
+    /// ~100% while the harmonic mean stays under 0.50.
+    /// Simulation (split/merged, sparse reference,
+    /// window, wrong episode, different cut,
+    /// truncated): a true alignment has a prominent
+    /// wide-search peak (prominence >= 1.35,
+    /// background >= 1.8), both outer quarters
+    /// matched, and one-sided coverage >= 0.80;
+    /// wrong-episode peaks sit at prominence ~0.95
+    /// and different-cut/truncated files fail the
+    /// quarters, so neither can claim sync here.
+    var isSynced: Bool {
+        if isStrong { return true }
+        return plausibleFit
+            && pairs >= 8 && span >= 60
+            && prominence >= 1.35
+            && backgroundRatio >= 1.8
+            && quartersOK
+            && oneSidedCoverage >= 0.80
     }
 }
 
@@ -1350,7 +1392,17 @@ struct RankedAddonSubtitle {
             score -= 500
         }
         if let measurement {
-            score += measurement.score * 130
+            // A sparse-reference alignment scores low
+            // harmonically yet is proven synced; rank
+            // it by its one-sided coverage too, or the
+            // picker/auto-pick undervalues the file
+            // that actually matches the picture.
+            let timingScore = measurement.isSynced
+                ? max(measurement.score,
+                      min(measurement.oneSidedCoverage,
+                          1) * 0.85)
+                : measurement.score
+            score += timingScore * 130
             score -= min(abs(measurement.offsetAtAnchor),
                          120) * 0.15
             if abs(measurement.slope - 1) > 0.002 {
@@ -2612,6 +2664,10 @@ enum AppSubtitles {
         var offset: Double
         var pairs: Int
         var span: Double
+        var prominence: Double = 0
+        var backgroundRatio: Double = 0
+        var quartersOK: Bool = false
+        var oneSidedCoverage: Double = 0
     }
 
     private static func correlate(
@@ -2786,7 +2842,12 @@ enum AppSubtitles {
         return CorrelationResult(
             score: min(max(score, 0), 1),
             offset: medianOffset, pairs: pairs.count,
-            span: max(span, 0))
+            span: max(span, 0),
+            prominence: prominence,
+            backgroundRatio: backgroundRatio,
+            quartersOK: quartersOK,
+            oneSidedCoverage: max(candidateCoverage,
+                                  referenceCoverage))
     }
 
     /// Measure offset + drift of a candidate against an
@@ -2808,7 +2869,8 @@ enum AppSubtitles {
         let refSpan = refLast - refFirst
         let anchor = (refFirst + refLast) / 2
 
-        func verify(offsetAtAnchor: Double, slope: Double)
+        func verify(offsetAtAnchor: Double, slope: Double,
+                    search: CorrelationResult? = nil)
             -> SubtitleRetimeMeasurement? {
             guard slope >= 0.94, slope <= 1.06,
                   abs(offsetAtAnchor) <= 240 else { return nil }
@@ -2823,20 +2885,44 @@ enum AppSubtitles {
                 offsetRange: 2.0)
             else { return nil }
             // Residual is measured in retimed space;
-            // scale it back by the slope.
+            // scale it back by the slope. Prominence /
+            // background come from the WIDE search:
+            // inside this ±2 s verify window there is
+            // no far peak to compare against, so its
+            // own ratios are meaningless (~pairs/1).
+            // Quarters and one-sided coverage are
+            // judged here, on the retimed candidate.
             return SubtitleRetimeMeasurement(
                 score: result.score,
                 offsetAtAnchor: offsetAtAnchor
                     + result.offset * slope,
                 slope: slope, anchor: anchor,
-                pairs: result.pairs, span: result.span)
+                pairs: result.pairs, span: result.span,
+                prominence: search?.prominence ?? 0,
+                backgroundRatio:
+                    search?.backgroundRatio ?? 0,
+                quartersOK: result.quartersOK,
+                oneSidedCoverage:
+                    result.oneSidedCoverage)
         }
 
         var best: SubtitleRetimeMeasurement? = nil
         func consider(_ measurement: SubtitleRetimeMeasurement?) {
             guard let measurement else { return }
-            if best == nil
-                || measurement.score > (best?.score ?? 0) {
+            // A proven-synced fit outranks a marginally
+            // higher harmonic score without evidence:
+            // picking by score alone could discard the
+            // only verdict that may claim sync.
+            if let current = best {
+                if measurement.isSynced
+                    && !current.isSynced {
+                    best = measurement
+                } else if measurement.isSynced
+                            == current.isSynced,
+                          measurement.score > current.score {
+                    best = measurement
+                }
+            } else {
                 best = measurement
             }
         }
@@ -2848,7 +2934,7 @@ enum AppSubtitles {
             windowReference: reference.isWindow,
             offsetRange: 180) {
             consider(verify(offsetAtAnchor: whole.offset,
-                            slope: 1))
+                            slope: 1, search: whole))
         }
 
         // Drift fit by slope search. Segmented
@@ -2875,7 +2961,8 @@ enum AppSubtitles {
                             24 / 25, 25 / 24]
             var slopeWinner: (slope: Double,
                               offset: Double,
-                              score: Double)? = nil
+                              score: Double,
+                              search: CorrelationResult)? = nil
             func trySlope(_ slope: Double) {
                 guard slope >= 0.94, slope <= 1.06,
                       abs(slope - 1) > 0.0005 else { return }
@@ -2893,7 +2980,7 @@ enum AppSubtitles {
                     || result.score
                         > (slopeWinner?.score ?? 0) {
                     slopeWinner = (slope, result.offset,
-                                   result.score)
+                                   result.score, result)
                 }
             }
             for slope in trialSlopes { trySlope(slope) }
@@ -2912,7 +2999,8 @@ enum AppSubtitles {
                 consider(verify(
                     offsetAtAnchor: winner.offset
                         * winner.slope,
-                    slope: winner.slope))
+                    slope: winner.slope,
+                    search: winner.search))
             }
         }
         return best
@@ -4280,6 +4368,10 @@ struct SubtitlePickerView: View, Equatable {
     /// as the viewer moving.
     @State private var didLandOnSelected = false
     @State private var userMovedFocus = false
+    /// Last row actually stood on (build 64): a focus
+    /// drop reclaims THIS row, not always the selected
+    /// one the viewer had already walked away from.
+    @State private var lastFocusedID: String? = nil
 
     private var rankedAddonCount: Int {
         snapshot.entries.filter { $0.rank != nil }.count
@@ -4395,6 +4487,9 @@ struct SubtitlePickerView: View, Equatable {
                     }
                 }
                 .onChange(of: focusedID) { newValue in
+                    if let newValue {
+                        lastFocusedID = newValue
+                    }
                     if newValue == snapshot.selectedID {
                         didLandOnSelected = true
                     } else if didLandOnSelected,
@@ -4402,15 +4497,18 @@ struct SubtitlePickerView: View, Equatable {
                         userMovedFocus = true
                     } else if newValue == nil,
                               didLandOnSelected {
-                        // Focus trap: escape to the
-                        // timeline behind reclaims the
-                        // selected row; only Back/close
-                        // leaves the picker.
+                        // Focus trap backstop (build 64:
+                        // the surface underneath is
+                        // disabled while the picker is
+                        // open, so this should not fire):
+                        // reclaim the row last stood on;
+                        // only Back/close leaves.
+                        let reclaim = lastFocusedID
+                            ?? snapshot.selectedID
                         DispatchQueue.main.asyncAfter(
                             deadline: .now() + 0.15) {
                             if focusedID == nil {
-                                focusedID =
-                                    snapshot.selectedID
+                                focusedID = reclaim
                             }
                         }
                     }
@@ -4554,6 +4652,27 @@ struct SubtitlePickerView: View, Equatable {
     }
 }
 
+/// The ONE focus identity inside the subtitle panel
+/// (build 64). It used to be four separate Bool
+/// FocusStates (close / embedded / add-ons / sync):
+/// setting one true programmatically never cleared
+/// the others, so the highlighted row and the row
+/// that actually held focus could disagree — OK on
+/// «مزامنة» opened the add-ons, OK on «من الإضافات»
+/// did nothing. One enum value cannot disagree with
+/// itself, and the offset steppers are bound too so
+/// a focus reclaim can never steal from them.
+enum SubtitlePanelFocus: Hashable {
+    case close
+    case embedded
+    case addon
+    case sync
+    /// Offset stepper: row 0 = balance, 1 = audio;
+    /// index 0...4 = -large, -small, +small, +large,
+    /// reset.
+    case offset(row: Int, index: Int)
+}
+
 // MARK: - Player screen (engine host + fallback ladder)
 
 /// Non-rendering player bookkeeping (item 1 flicker / item 9
@@ -4638,6 +4757,16 @@ final class PlayerBookkeeping {
     var subtitleReference: SubtitleReferenceTimings? = nil
     var subtitleReferenceAttempted = false
     var subtitleRankingCompleted = false
+    /// Toast expiry generation (build 64): each toast
+    /// schedules its own hard dismissal; a newer toast
+    /// bumps the generation so a stale timer can never
+    /// clear it, and no cancellation path can strand
+    /// the current toast on screen.
+    var subtitleToastGeneration = 0
+    /// Last subtitle-panel row the viewer stood on, so
+    /// picker return / focus reclaim land back there
+    /// instead of always resetting to the first row.
+    var lastSubtitlePanelFocus: SubtitlePanelFocus? = nil
     var skipFocusGeneration = 0
     /// Skip pressed (or auto-skip due) before the engine
     /// reported its first progress: target stored and
@@ -4764,7 +4893,8 @@ struct PlayerView: View {
     @State private var listPanelSeason: Int? = nil
     @FocusState private var listPanelFocus: String?
     @State private var subtitleFileFocusNonce = 0
-    @FocusState private var subtitlePanelFocused: Bool
+    @FocusState private var subtitlePanelFocus:
+        SubtitlePanelFocus?
     @State private var showStats = false
     @State private var stats = PlaybackStats()
     @State private var subtitleOffsetMs: Int = 0
@@ -4881,9 +5011,11 @@ struct PlayerView: View {
     /// Last remote press (type + time) from the press observer;
     /// validates menu-open inference (Select just before focus
     /// left the anchor = menu opened; arrows = focus moved).
-    @FocusState private var subtitleFileMenuFocused: Bool
-    @FocusState private var subtitleAddonMenuFocused: Bool
-    @FocusState private var subtitleVerifyFocused: Bool
+    /// Which panel row opened the picker, so closing
+    /// it returns the cursor to that exact row
+    /// («من الإضافات» back to «من الإضافات»).
+    @State private var subtitlePickerReturnFocus:
+        SubtitlePanelFocus? = nil
     /// Background ranking + retime measurement; separate
     /// from subtitleSyncTask so the provisional pick and
     /// its display never wait on downloads.
@@ -5408,13 +5540,15 @@ struct PlayerView: View {
         }
         // Pause emblem cancelled by Rakan — do not display.
         skipSegmentOverlay
+            .disabled(subtitlePageOpen)
         nextEpisodeCountdownOverlay
         subtitleSyncToast
         sourceChangedToastView
         topChromeOverlay
             .opacity(controlsVisible ? 1 : 0)
-            .disabled(!controlsVisible)
-            .allowsHitTesting(controlsVisible)
+            .disabled(!controlsVisible || subtitlePageOpen)
+            .allowsHitTesting(controlsVisible
+                              && !subtitlePageOpen)
         if showSubtitlePanel, controlsVisible, !isExiting,
            subtitlePickerSnapshot == nil, listPanel == nil {
             subtitleFilePanel
@@ -5518,6 +5652,7 @@ struct PlayerView: View {
                 .buttonStyle(PlayerFocusButtonStyle(
                     cornerRadius: 14, scale: 1.06))
                 .foregroundColor(.white)
+                .disabled(subtitlePageOpen)
             }
             .padding(.bottom, 120)
         }
@@ -5542,12 +5677,21 @@ struct PlayerView: View {
             .frame(width: 1, height: 1)
             .opacity(0.01)
             .allowsHitTesting(false)
+            // Build 64 focus trap: while the subtitle
+            // page is open the engine surface (bar,
+            // timeline, menus, AVKit transport) is
+            // disabled, so the cursor cannot walk out
+            // of the page onto the episode controls.
+            // Playback itself is unaffected; the close
+            // paths re-enable and refocus together.
             engineSurface
+                .disabled(subtitlePageOpen)
 
             // Invisible focus anchor while chrome is hidden, so any
             // remote press lands somewhere we can react to (show
             // controls) instead of triggering an invisible button.
-            if !controlsVisible, activeSkipSegment == nil {
+            if !controlsVisible, activeSkipSegment == nil,
+               !subtitlePageOpen {
                 Button {
                     // Build 57: OK with chrome hidden
                     // pauses/resumes, not just opens
@@ -5697,26 +5841,41 @@ struct PlayerView: View {
         .onChange(of: showSubtitlePanel) { open in
             if !open { focusSkipButtonSoon() }
         }
+        .onChange(of: subtitlePanelFocus) { focus in
+            if let focus {
+                book.lastSubtitlePanelFocus = focus
+            } else if showSubtitlePanel,
+                      subtitlePickerSnapshot == nil,
+                      !subtitlePickerPending, !isExiting {
+                // Focus dropped inside the page (the
+                // focused row was disabled/unmounted,
+                // e.g. balance steppers when an embedded
+                // track took over): reclaim the
+                // remembered row instead of stranding
+                // the cursor nowhere / on the player.
+                claimSubtitlePanelFocus(
+                    validSubtitlePanelFocus(
+                        book.lastSubtitlePanelFocus))
+            }
+        }
         .onChange(of: playerFocus) { focus in
             // Focus trap (build 50, item 10): while the
             // subtitle panel / picker is open, focus
             // landing on the chrome (timeline etc.) is
             // pulled back inside; only Back/close exits.
-            if let focus, focus != 11,
-               showSubtitlePanel
-                || subtitlePickerSnapshot != nil
-                || subtitlePickerPending {
+            if let focus, focus != 11, subtitlePageOpen {
+                // Backstop only: the surface underneath
+                // is disabled while the page is open, so
+                // this should never fire. If it does,
+                // reclaim the row the viewer was on —
+                // not always the first row — and never
+                // claim a panel row under the picker.
                 playerFocus = nil
-                if showSubtitlePanel {
-                    DispatchQueue.main.async {
-                        if showSubtitlePanel {
-                            if hasArabicEmbeddedSubtitle {
-                                subtitleFileMenuFocused = true
-                            } else {
-                                subtitleAddonMenuFocused = true
-                            }
-                        }
-                    }
+                if showSubtitlePanel,
+                   subtitlePickerSnapshot == nil {
+                    claimSubtitlePanelFocus(
+                        validSubtitlePanelFocus(
+                            book.lastSubtitlePanelFocus))
                 }
                 return
             }
@@ -5863,6 +6022,7 @@ struct PlayerView: View {
             failureMessageTask?.cancel()
             startBadgeTask?.cancel()
             diagSeekTask?.cancel()
+            book.subtitleToastGeneration += 1
             subtitleToastTask?.cancel()
             subtitleSyncTask?.cancel()
             subtitleRankingTask?.cancel()
@@ -6044,6 +6204,7 @@ struct PlayerView: View {
         book.controlsHideTask?.cancel()
         subtitleSyncTask?.cancel()
         subtitleRankingTask?.cancel()
+        book.subtitleToastGeneration += 1
         subtitleToastTask?.cancel()
         clearMenuOpen()
         flushProgressWrite()
@@ -6351,6 +6512,76 @@ struct PlayerView: View {
 
     // MARK: Subtitle-file panel (item 3)
 
+    /// The subtitle page (panel, picker, or the picker
+    /// on its way in) owns the remote (build 64):
+    /// everything underneath — engine chrome, timeline,
+    /// top row, skip pill, hidden anchor — is disabled
+    /// while this is true, so geometric focus movement
+    /// physically cannot leave the page. `.focusSection`
+    /// alone never trapped anything; it only groups.
+    /// Only Back / close / a selection exits, and the
+    /// close paths re-enable the surface and hand focus
+    /// back in the same transaction.
+    private var subtitlePageOpen: Bool {
+        showSubtitlePanel
+            || subtitlePickerSnapshot != nil
+            || subtitlePickerPending
+    }
+
+    /// Row the panel cursor lands on when it has no
+    /// remembered place: embedded when proven Arabic
+    /// exists (it is enabled then), else add-ons.
+    private var defaultSubtitlePanelFocus:
+        SubtitlePanelFocus {
+        hasArabicEmbeddedSubtitle ? .embedded : .addon
+    }
+
+    /// A remembered row that is currently disabled
+    /// (embedded without proven Arabic, balance
+    /// steppers while an embedded track plays) cannot
+    /// take focus; claiming it would strand the
+    /// cursor nowhere inside the trapped page.
+    private func validSubtitlePanelFocus(
+        _ focus: SubtitlePanelFocus?
+    ) -> SubtitlePanelFocus {
+        switch focus {
+        case .embedded where !hasArabicEmbeddedSubtitle:
+            return .addon
+        case .offset(let row, _) where row == 0
+            && !activeSubtitleIsAddon:
+            return defaultSubtitlePanelFocus
+        case let focus?:
+            return focus
+        case nil:
+            return defaultSubtitlePanelFocus
+        }
+    }
+
+    /// Claim a panel row next runloop (rows mount in
+    /// the same pass that opens the panel / closes the
+    /// picker), with a short backup claim only if focus
+    /// is still nowhere — never fighting a row the
+    /// viewer already reached.
+    private func claimSubtitlePanelFocus(
+        _ target: SubtitlePanelFocus) {
+        DispatchQueue.main.async {
+            guard showSubtitlePanel,
+                  subtitlePickerSnapshot == nil,
+                  !isExiting else { return }
+            if subtitlePanelFocus == nil {
+                subtitlePanelFocus = target
+            }
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.2) {
+            guard showSubtitlePanel,
+                  subtitlePickerSnapshot == nil,
+                  !isExiting,
+                  subtitlePanelFocus == nil else { return }
+            subtitlePanelFocus = target
+        }
+    }
+
     private func toggleSubtitlePanel() {
         if showSubtitlePanel {
             closeSubtitlePanel(refocus: true)
@@ -6365,33 +6596,40 @@ struct PlayerView: View {
                 controlsVisible = true
             }
         }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(180))
-            if showSubtitlePanel {
-                // Land on the subtitle-file row itself:
-                // focus used to go to the close X and the
-                // file/verify rows were unreachable.
-                if hasArabicEmbeddedSubtitle {
-                                subtitleFileMenuFocused = true
-                            } else {
-                                subtitleAddonMenuFocused = true
-                            }
-            }
-        }
+        // Land on the remembered row, else the first
+        // usable row — never the close X, and without
+        // the old 180 ms focusless gap in which an
+        // arrow press landed geometrically.
+        let target = validSubtitlePanelFocus(
+            book.lastSubtitlePanelFocus)
+        subtitlePanelFocus = nil
+        claimSubtitlePanelFocus(target)
     }
 
     private func closeSubtitlePanel(refocus: Bool) {
         guard showSubtitlePanel else { return }
         beginFocusTransition()
+        if let current = subtitlePanelFocus {
+            book.lastSubtitlePanelFocus = current
+        }
         if refocus, engine == .remux {
             // Target set BEFORE the panel unmounts, so
             // the focus engine never picks a geometric
             // (possibly extreme) candidate (build 55).
+            // The surface is disabled while the page is
+            // open, so re-assert next runloop if the
+            // claim did not take on re-enable.
             playerFocus = 8
             subtitleFileFocusNonce += 1
+            DispatchQueue.main.async {
+                guard !isExiting, !showSubtitlePanel,
+                      subtitlePickerSnapshot == nil,
+                      playerFocus != 8 else { return }
+                playerFocus = 8
+            }
         }
         showSubtitlePanel = false
-        subtitlePanelFocused = false
+        subtitlePanelFocus = nil
         if controlsVisible, !isExiting { showControls() }
         focusSkipButtonSoon()
     }
@@ -7344,7 +7582,8 @@ struct PlayerView: View {
     /// cancel). Background ranking is separate and guarded
     /// by selection identity.
     private func startSubtitleSync(
-        explicitEmbeddedLabel: String? = nil
+        explicitEmbeddedLabel: String? = nil,
+        forceReferenceRetry: Bool = false
     ) {
         subtitleSyncTask?.cancel()
         let generation = playbackGeneration
@@ -7358,7 +7597,8 @@ struct PlayerView: View {
                 generation: generation) else { return }
             await syncSubtitles(
                 explicitEmbeddedLabel: explicitEmbeddedLabel,
-                generation: generation)
+                generation: generation,
+                forceReferenceRetry: forceReferenceRetry)
         }
     }
 
@@ -7375,7 +7615,8 @@ struct PlayerView: View {
 
     private func syncSubtitles(
         explicitEmbeddedLabel: String? = nil,
-        generation: Int? = nil
+        generation: Int? = nil,
+        forceReferenceRetry: Bool = false
     ) async {
         let generation = generation ?? playbackGeneration
         guard !request.isTrailer, !Task.isCancelled,
@@ -7385,6 +7626,12 @@ struct PlayerView: View {
         // explicit embedded pick clears the flag first.
         if explicitEmbeddedLabel == nil,
            subtitleManuallyOff { return }
+        // A fresh sync supersedes any ranking still in
+        // flight: its late toast/retime must not land
+        // after this sync's verdict (build 64). The
+        // ranking this sync starts replaces it below.
+        subtitleRankingTask?.cancel()
+        subtitleRankingToken += 1
         persistOffsets()
         let language = preferredSubtitleLanguage
 
@@ -7417,7 +7664,9 @@ struct PlayerView: View {
                 startRankingAndRetime(
                     provisional: chosen, manual: true,
                     hadSavedEntry: hadSavedEntry,
-                    generation: generation)
+                    generation: generation,
+                    forceReferenceRetry:
+                        forceReferenceRetry)
             } else {
                 showSubtitleToast(.failed)
                 startPickerRanking(generation: generation)
@@ -7513,7 +7762,8 @@ struct PlayerView: View {
         startRankingAndRetime(
             provisional: provisional, manual: false,
             hadSavedEntry: hadSavedEntry,
-            generation: generation)
+            generation: generation,
+            forceReferenceRetry: forceReferenceRetry)
     }
 
     /// Give embedded track labels a brief window to
@@ -7636,7 +7886,8 @@ struct PlayerView: View {
 
     private func startRankingAndRetime(
         provisional: AddonSubtitle, manual: Bool,
-        hadSavedEntry: Bool, generation: Int
+        hadSavedEntry: Bool, generation: Int,
+        forceReferenceRetry: Bool = false
     ) {
         subtitleRankingTask?.cancel()
         subtitleRankingToken += 1
@@ -7646,6 +7897,7 @@ struct PlayerView: View {
                 provisional: provisional, manual: manual,
                 hadSavedEntry: hadSavedEntry,
                 pickerOnly: false, generation: generation,
+                forceReferenceRetry: forceReferenceRetry,
                 token: token)
         }
     }
@@ -7665,17 +7917,21 @@ struct PlayerView: View {
         }
     }
 
-    /// Picker open: give background ranking a bounded
+    /// Picker open: give background ranking a brief
     /// chance to land so the best 8 are evidence-ranked;
-    /// after the bound the snapshot uses release scores
-    /// and ranking continues for the next open.
+    /// after the bound the snapshot uses the scores
+    /// already published and ranking continues for the
+    /// next open. Build 64: the bound was 4 s, and
+    /// ranking routinely runs longer (reference harvest
+    /// wait), so «من الإضافات» looked hung/dead on
+    /// every first open. Half a second, then it opens.
     private func ensureSubtitleRankingForPicker() async {
         if book.subtitleRankingCompleted { return }
         if subtitleRankingTask == nil {
             startPickerRanking(
                 generation: playbackGeneration)
         }
-        for _ in 0..<40 {
+        for _ in 0..<5 {
             if book.subtitleRankingCompleted
                 || subtitleRankingTask == nil {
                 return
@@ -7693,7 +7949,9 @@ struct PlayerView: View {
     private func rankAndRetime(
         provisional: AddonSubtitle?, manual: Bool,
         hadSavedEntry: Bool, pickerOnly: Bool,
-        generation: Int, token: Int
+        generation: Int,
+        forceReferenceRetry: Bool = false,
+        token: Int
     ) async {
         defer {
             if token == subtitleRankingToken {
@@ -7723,7 +7981,8 @@ struct PlayerView: View {
         // Reference fetch and candidate downloads run
         // beside each other; display already happened.
         async let referenceFetch = fetchReferenceTimings(
-            generation: generation)
+            generation: generation,
+            forceRetry: forceReferenceRetry)
         var documents: [String: AppSubtitleDocument] = [:]
         var failedURLs = Set<String>()
         let urls = candidates.map(\.subtitle.url)
@@ -7833,7 +8092,7 @@ struct PlayerView: View {
             let strongBest = candidates
                 .filter {
                     $0.document != nil
-                        && ($0.measurement?.isStrong ?? false)
+                        && ($0.measurement?.isSynced ?? false)
                 }
                 .max {
                     $0.finalScore(
@@ -7847,7 +8106,7 @@ struct PlayerView: View {
                strongBest.subtitle.url != provisional.url {
                 let provisionalStrong =
                     provisionalCandidate?.measurement?
-                        .isStrong ?? false
+                        .isSynced ?? false
                 let provisionalScore = provisionalCandidate?
                     .finalScore(duration: durationSeconds,
                                 language: language) ?? 0
@@ -7895,21 +8154,28 @@ struct PlayerView: View {
         }
     }
 
-    /// Apply a strong retime fit (offset + drift) or keep
+    /// Apply a synced retime fit (offset + drift) or keep
     /// the manual/saved offset on a weak/missing one.
-    /// Returns true only when sync may be claimed.
+    /// Returns true only when sync may be claimed:
+    /// a proven measurement, OR the offset already on
+    /// screen is the viewer's manual balance / a
+    /// previously verified saved entry for this exact
+    /// source — that timing was already right, and
+    /// calling it «فشلت المزامنة» because today's
+    /// measurement came back weak was the device bug.
     private func applyRetime(
         measurement: SubtitleRetimeMeasurement?,
         hadSavedEntry: Bool
     ) -> Bool {
-        guard let measurement, measurement.isStrong else {
+        guard let measurement, measurement.isSynced else {
             if !hadSavedEntry,
                !manualSubtitleOffsetAdjusted {
                 subtitleOffsetMs = 0
                 subtitleDriftRate = 0
                 persistOffsets()
+                return false
             }
-            return false
+            return true
         }
         subtitleDriftRate =
             abs(measurement.slope - 1) < 0.0005
@@ -7945,10 +8211,21 @@ struct PlayerView: View {
     /// cues from the secondary track, speech-activity
     /// provider. Cached per presentation; a grown harvest
     /// is re-checked even after an earlier failure.
+    ///
+    /// Build 64 `forceRetry` («مزامنة الآن»): the first
+    /// attempt used to be final — if the index read
+    /// failed or only a short harvest window landed,
+    /// every later manual sync re-measured against the
+    /// same weak/nil reference and said «فشلت» forever,
+    /// however good the timing on screen was. A manual
+    /// press now re-reads the Matroska index once
+    /// (bounded, no 40 s harvest wait) and falls back
+    /// to the current harvest / cached window.
     private func fetchReferenceTimings(
-        generation: Int
+        generation: Int, forceRetry: Bool = false
     ) async -> SubtitleReferenceTimings? {
-        if let cached = book.subtitleReference {
+        if let cached = book.subtitleReference,
+           !forceRetry || !cached.isWindow {
             return cached
         }
         func harvestedReference()
@@ -7967,7 +8244,7 @@ struct PlayerView: View {
         // first, harvested embedded cues second. A
         // ready harvest is only used once the index
         // attempt has already been made (and failed).
-        if book.subtitleReferenceAttempted {
+        if book.subtitleReferenceAttempted, !forceRetry {
             if let harvested = harvestedReference() {
                 book.subtitleReference = harvested
                 return harvested
@@ -7987,6 +8264,19 @@ struct PlayerView: View {
         if Task.isCancelled
             || generation != playbackGeneration {
             return nil
+        }
+        if forceRetry {
+            // Manual press: report in seconds, not after
+            // the long harvest wait. Current harvest if
+            // it is ready, else whatever window was
+            // already cached, else honestly nil.
+            if let harvested = harvestedReference(),
+               harvested.span
+                   > (book.subtitleReference?.span ?? 0) {
+                book.subtitleReference = harvested
+                return harvested
+            }
+            return book.subtitleReference
         }
         // Harvest fallback: secondary-track cues accumulate
         // in real time. Bounded wait while playing; a
@@ -8097,17 +8387,49 @@ struct PlayerView: View {
 
     private func showSubtitleToast(
         _ state: SubtitleSyncToast) {
+        // Build 64: EVERY toast carries a hard expiry,
+        // scheduled on the main queue under a generation
+        // token. The old shape cancelled the dismiss
+        // task whenever a new toast arrived and gave
+        // «جاري الموازنة» no expiry at all, so a sync
+        // that then returned early (selection changed,
+        // picker wait cancelled, ranking superseded)
+        // stranded its message on screen; a failure
+        // toast re-shown/cancelled the same way stuck
+        // too. Final states go after a few seconds;
+        // checking gets a generous bound and the final
+        // toast still replaces it whenever it lands.
+        book.subtitleToastGeneration += 1
+        let generation = book.subtitleToastGeneration
         subtitleToastTask?.cancel()
-        withAnimation { subtitleToast = state }
-        // Checking stays until verification reports;
-        // final states dismiss themselves.
-        guard state != .checking else { return }
-        subtitleToastTask = Task {
-            try? await Task.sleep(
-                nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled else { return }
+        subtitleToastTask = nil
+        let show = {
+            withAnimation { subtitleToast = state }
+        }
+        if Thread.isMainThread {
+            show()
+        } else {
+            DispatchQueue.main.async(execute: show)
+        }
+        let lifetime: TimeInterval =
+            state == .checking ? 25 : 4
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + lifetime) {
+            guard generation
+                    == book.subtitleToastGeneration
+            else { return }
             withAnimation { subtitleToast = nil }
         }
+    }
+
+    /// Clear the toast now and invalidate its pending
+    /// expiry (subtitles turned off / exit paths that
+    /// used to cancel the dismiss task directly).
+    private func clearSubtitleToast() {
+        book.subtitleToastGeneration += 1
+        subtitleToastTask?.cancel()
+        subtitleToastTask = nil
+        subtitleToast = nil
     }
 
     @ViewBuilder
@@ -8411,7 +8733,7 @@ struct PlayerView: View {
             .foregroundColor(.white)
             .disabled(!hasArabicEmbeddedSubtitle)
             .opacity(hasArabicEmbeddedSubtitle ? 1 : 0.45)
-            .focused($subtitleFileMenuFocused)
+            .focused($subtitlePanelFocus, equals: .embedded)
             Button {
                 openSubtitlePicker(returnTo: .panel,
                                    section: .addon)
@@ -8421,7 +8743,10 @@ struct PlayerView: View {
                         Text(store.tr(
                             "من الإضافات",
                             "From add-ons"))
-                        Text(chosenSubtitleMenuLabel)
+                        Text(subtitlePickerPending
+                             ? store.tr("جاري الفتح…",
+                                        "Opening…")
+                             : chosenSubtitleMenuLabel)
                             .font(.readex(size: 21))
                             .foregroundColor(
                                 .white.opacity(0.65))
@@ -8457,11 +8782,9 @@ struct PlayerView: View {
             .buttonStyle(PlayerFocusButtonStyle(
                 cornerRadius: 16, scale: 1.03))
             .foregroundColor(.white)
-            .focused($subtitleAddonMenuFocused)
+            .focused($subtitlePanelFocus, equals: .addon)
             Button {
-                // Force a fresh measurement now, even
-                // for the already-active file.
-                startSubtitleSync()
+                syncNowFromSubtitlePanel()
             } label: {
                 Label(store.tr("مزامنة الآن", "Sync Now"),
                       systemImage:
@@ -8492,7 +8815,7 @@ struct PlayerView: View {
             }
             .buttonStyle(PlayerFocusButtonStyle(
                 cornerRadius: 16, scale: 1.03))
-            .focused($subtitleVerifyFocused)
+            .focused($subtitlePanelFocus, equals: .sync)
             .foregroundColor(.white)
         }
         .focusSection()
@@ -8516,6 +8839,29 @@ struct PlayerView: View {
 
     // MARK: Subtitle picker
 
+    /// «مزامنة الآن» (build 64): one press, one
+    /// action — a fresh measurement with a forced
+    /// reference retry, focus staying on this row.
+    /// It never opens the picker: a picker still on
+    /// its way in is cancelled first (the old shape
+    /// queued the sync behind the picker, so the
+    /// press looked like it opened the add-ons or
+    /// did nothing), and subtitles-off is turned
+    /// back on automatic instead of silently
+    /// returning.
+    private func syncNowFromSubtitlePanel() {
+        guard subtitlePickerSnapshot == nil,
+              !isExiting else { return }
+        if subtitlePickerPending {
+            subtitlePickerOpenNonce += 1
+            subtitlePickerPending = false
+            clearMenuOpen()
+            if controlsVisible { showControls() }
+        }
+        subtitleManuallyOff = false
+        startSubtitleSync(forceReferenceRetry: true)
+    }
+
     /// Open the one custom picker from either entry
     /// point. The snapshot is built once (off-main) and
     /// frozen while open; chrome is pinned via menuOpen
@@ -8529,6 +8875,12 @@ struct PlayerView: View {
         beginFocusTransition()
         playerFocus = nil
         subtitlePickerReturn = returnTo
+        subtitlePickerReturnFocus =
+            returnTo == .panel
+            ? (section == .embedded
+               ? SubtitlePanelFocus.embedded
+               : SubtitlePanelFocus.addon)
+            : nil
         subtitlePickerPending = true
         menuOpen = true
         book.controlsHideTask?.cancel()
@@ -8652,6 +9004,16 @@ struct PlayerView: View {
         if refocus, !isExiting,
            subtitlePickerReturn == .bar {
             playerFocus = 8
+            // The surface was disabled under the page;
+            // re-assert once it re-enables if the
+            // pre-unmount claim did not take.
+            DispatchQueue.main.async {
+                guard !isExiting,
+                      subtitlePickerSnapshot == nil,
+                      !showSubtitlePanel,
+                      playerFocus != 8 else { return }
+                playerFocus = 8
+            }
         }
         subtitlePickerPending = false
         subtitlePickerSnapshot = nil
@@ -8661,17 +9023,11 @@ struct PlayerView: View {
             // Panel rows mount only once the picker is
             // gone, so this claim runs next runloop;
             // the transition guard covers recording.
-            DispatchQueue.main.async {
-                guard !isExiting,
-                      subtitlePickerSnapshot == nil,
-                      showSubtitlePanel
-                else { return }
-                if hasArabicEmbeddedSubtitle {
-                    subtitleFileMenuFocused = true
-                } else {
-                    subtitleAddonMenuFocused = true
-                }
-            }
+            let target = validSubtitlePanelFocus(
+                subtitlePickerReturnFocus
+                    ?? book.lastSubtitlePanelFocus)
+            subtitlePanelFocus = nil
+            claimSubtitlePanelFocus(target)
         }
         if controlsVisible, !isExiting { showControls() }
         focusSkipButtonSoon()
@@ -8728,8 +9084,7 @@ struct PlayerView: View {
         // Auto-sync must not immediately re-pick a track.
         subtitleSyncTask?.cancel()
         subtitleRankingTask?.cancel()
-        subtitleToastTask?.cancel()
-        subtitleToast = nil
+        clearSubtitleToast()
         switch engine {
         case .remux:
             subtitleOffNonce += 1
@@ -9083,7 +9438,7 @@ struct PlayerView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 34))
                         }
-                        .focused($subtitlePanelFocused)
+                        .focused($subtitlePanelFocus, equals: .close)
                         .accessibilityLabel(store.tr(
                             "إغلاق", "Close"))
                     }
@@ -9094,13 +9449,15 @@ struct PlayerView: View {
                         valueMs: subtitleOffsetMs,
                         largeStep: 1000,
                         smallStep: 100,
-                        enabled: activeSubtitleIsAddon) { delta in
+                        enabled: activeSubtitleIsAddon,
+                        focusRow: 0) { delta in
                             adjustSubtitleOffset(delta)
                         }
                     offsetRow(
                         title: store.tr("إزاحة الصوت",
                                         "Audio Offset"),
-                        valueMs: audioOffsetMs) { delta in
+                        valueMs: audioOffsetMs,
+                        focusRow: 1) { delta in
                             audioOffsetMs = min(
                                 max(audioOffsetMs + delta,
                                     -5000), 5000)
@@ -9324,19 +9681,37 @@ struct PlayerView: View {
                            largeStep: Int = 500,
                            smallStep: Int = 50,
                            enabled: Bool = true,
+                           focusRow: Int = 0,
                            adjust: @escaping (Int) -> Void)
         -> some View {
         HStack(spacing: 16) {
             Text(title).frame(width: 260, alignment: .leading)
             Button("-\(largeStep)") { adjust(-largeStep) }
+                .focused($subtitlePanelFocus,
+                         equals: .offset(row: focusRow,
+                                         index: 0))
             Button("-\(smallStep)") { adjust(-smallStep) }
+                .focused($subtitlePanelFocus,
+                         equals: .offset(row: focusRow,
+                                         index: 1))
             Text(String(format: "%+d ms", valueMs))
                 .font(.system(size: 27, design: .monospaced))
                 .foregroundColor(Color.white)
                 .frame(width: 170)
             Button("+\(smallStep)") { adjust(smallStep) }
+                .focused($subtitlePanelFocus,
+                         equals: .offset(row: focusRow,
+                                         index: 2))
             Button("+\(largeStep)") { adjust(largeStep) }
-            Button(store.tr("تصفير", "Reset")) { adjust(-valueMs) }
+                .focused($subtitlePanelFocus,
+                         equals: .offset(row: focusRow,
+                                         index: 3))
+            Button(store.tr("تصفير", "Reset")) {
+                adjust(-valueMs)
+            }
+            .focused($subtitlePanelFocus,
+                     equals: .offset(row: focusRow,
+                                     index: 4))
         }
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)

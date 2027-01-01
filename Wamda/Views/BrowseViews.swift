@@ -218,6 +218,12 @@ struct DiscoverView: View {
                                 restoreFocusID: lastFocusedItemID,
                                 rowID: section.id,
                                 restoreRowID: lastFocusedRowID)
+                            // Build 64: row holding focus
+                            // paints above neighbouring
+                            // rows (expanded trailer card).
+                            .zIndex(lastFocusedRowID
+                                        == section.id
+                                    ? 2 : 1)
                         }
                         if isLoading {
                             ProgressView()
@@ -1964,6 +1970,11 @@ struct SearchView: View {
                                 WamdaPosterFocusButtonStyle())
                             .focused($focusedResultID,
                                      equals: meta.typeScopedID)
+                            // Build 64: expanded trailer
+                            // card fully above neighbours.
+                            .zIndex(focusedResultID
+                                        == meta.typeScopedID
+                                    ? 10 : 0)
                         }
                     }
                     // Room for the focus scale/ring so the
@@ -1971,8 +1982,13 @@ struct SearchView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 14)
                     .padding(.bottom, 40)
-                    // LTR grid geometry (RTL focus fix, see
-                    // PosterRow); card text stays RTL-aware.
+                    // Build 64: grid geometry follows the
+                    // UI direction (Arabic: first result
+                    // top-right, then right-to-left); the
+                    // keyboard panel stays LTR (intentional).
+                    .environment(\.layoutDirection,
+                                 store.settings.language
+                                    .layoutDirection)
                 }
                 .focusSection()
             }
@@ -2417,8 +2433,24 @@ struct MyListView: View {
                                     WamdaPosterFocusButtonStyle())
                                 .focused($focusedItemID,
                                          equals: meta.typeScopedID)
+                                // Build 64: expanded
+                                // trailer card fully above
+                                // its قائمتي neighbours
+                                // (cell-level zIndex).
+                                .zIndex(focusedItemID
+                                            == meta.typeScopedID
+                                        ? 10 : 0)
                             }
                         }
+                        // Build 64: grid runs in the UI
+                        // direction (Arabic: first poster
+                        // top-right, then right-to-left).
+                        // Top room so the first row's
+                        // focus scale is not clipped.
+                        .padding(.top, 16)
+                        .environment(\.layoutDirection,
+                                     store.settings.language
+                                        .layoutDirection)
                     }
                     .padding(.horizontal, WamdaMetrics.sideMargin)
                     .padding(.top, WamdaMetrics.verticalMargin)
@@ -2605,8 +2637,19 @@ struct PersonWorksView: View {
                                 WamdaPosterFocusButtonStyle())
                             .focused($focusedWorkID,
                                      equals: meta.typeScopedID)
+                            // Build 64: expanded trailer
+                            // card fully above neighbours.
+                            .zIndex(focusedWorkID
+                                        == meta.typeScopedID
+                                    ? 10 : 0)
                         }
                     }
+                    // Build 64: grid runs in the UI
+                    // direction (Arabic right-to-left).
+                    .padding(.top, 16)
+                    .environment(\.layoutDirection,
+                                 store.settings.language
+                                    .layoutDirection)
                 }
             }
             .padding(.horizontal, WamdaMetrics.sideMargin)

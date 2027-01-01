@@ -1146,6 +1146,17 @@ struct PosterCard: View {
     /// instead of clipping (Rakan: no advancing two
     /// titles to see the whole preview).
     var onPreviewExpanded: (() -> Void)? = nil
+    /// Build 64: أكمل المشاهدة cards (the CW «أعمال أكثر»
+    /// grid) get a long-press menu of EXACTLY two items —
+    /// «حذف العمل» and «صفحة العمل» — instead of the
+    /// generic قائمتي menu every other poster keeps.
+    var continueWatchingMenu: Bool = false
+    /// «صفحة العمل» target for the CW menu above.
+    var onOpenDetail: (() -> Void)? = nil
+    /// Fired after «حذف العمل» hides this title, so the
+    /// owning grid can drop the cell and move focus to a
+    /// neighbour instead of stranding it on a dead card.
+    var onContinueRemoved: ((MetaPreview) -> Void)? = nil
 
     /// Height of the title block under the poster, so
     /// callers overlaying the card's bottom edge (Home
@@ -1467,7 +1478,13 @@ struct PosterCard: View {
         // pushed — mismatched curves (0.45 card / 0.35
         // neighbours / 0.2 collapse) made borders and
         // neighbours drift apart mid-expansion.
-        .zIndex(isExpanded ? 2 : 0)
+        // Build 64: raised to match the cell-level zIndex
+        // the rows/grids now apply to the focused
+        // Button/NavigationLink itself — THIS zIndex is
+        // inside the button label, so on its own it never
+        // lifted the card above a neighbouring cell
+        // (stack order is decided by direct children).
+        .zIndex(isExpanded ? 10 : 0)
         .animation(reduceMotion ? nil
                    : .easeInOut(duration: 0.4),
                    value: isExpanded)
@@ -1484,7 +1501,30 @@ struct PosterCard: View {
             }
         }
         // Long-press / menu on any poster: قائمتي add/remove.
+        // Build 64: أكمل المشاهدة cards instead show ONLY
+        // «حذف العمل» / «صفحة العمل» (both native menu
+        // items, remote-reachable); no قائمتي toggle there.
         .contextMenu {
+            if continueWatchingMenu {
+                Button(role: .destructive) {
+                    store.hideFromContinueWatching(
+                        type: meta.type, metaID: meta.id)
+                    onContinueRemoved?(meta)
+                } label: {
+                    Label(store.tr("حذف العمل",
+                                   "Remove Title"),
+                          systemImage: "trash")
+                }
+                if let onOpenDetail {
+                    Button {
+                        onOpenDetail()
+                    } label: {
+                        Label(store.tr("صفحة العمل",
+                                       "Title Page"),
+                              systemImage: "info.circle")
+                    }
+                }
+            } else {
             if store.isInContinueWatching(type: meta.type,
                                           metaID: meta.id) {
                 Button(role: .destructive) {
@@ -1517,6 +1557,7 @@ struct PosterCard: View {
                         : store.tr("أضف لقائمتي", "Add to My List"),
                     systemImage: store.isInMyList(metaID: meta.id)
                         ? "bookmark.slash" : "bookmark")
+            }
             }
         }
         // Trailer preview dwell: focus landing starts the
@@ -1820,17 +1861,22 @@ struct PosterRow: View {
                     .padding(.trailing, WamdaMetrics.sideMargin)
                     .padding(.bottom, 8)
             } else {
-                // RTL focus fix: with the whole app in
-                // .rightToLeft, SwiftUI mirrors the horizontal
-                // ScrollView's content anchoring but tvOS focus
-                // geometry does not follow — the row anchored
-                // off-screen, focus could move LEFT only and
-                // could not come back RIGHT, and the first item
-                // was unreachable. Poster rows therefore scroll
-                // LTR (first poster at the physical left, Right =
-                // next, Left = previous, like every tvOS row);
-                // the row title above and the text inside each
-                // PosterCard stay in the UI language direction.
+                // Build 64: whole-platform Arabic RTL — the
+                // row follows the UI language direction, so
+                // in Arabic the first poster sits at the
+                // physical right and the rest run
+                // right-to-left (Left = next, Right =
+                // previous, matching the drawn order).
+                // defaultScrollAnchor(.leading) pins the
+                // initial scroll position to the leading
+                // edge (physical right in RTL) — the old
+                // forced-LTR row existed because the RTL
+                // ScrollView anchored off-screen without it.
+                // scrollClipDisabled keeps the focused /
+                // trailer-expanded card (scale overflow)
+                // from being clipped by the row bounds; the
+                // cell-level zIndex below paints it fully
+                // above its neighbours.
                 ScrollViewReader { rowProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: WamdaMetrics.itemSpacing) {
@@ -1852,6 +1898,13 @@ struct PosterRow: View {
                                     WamdaPosterFocusButtonStyle())
                                 .focused(firstItemFocus)
                                 .id(meta.typeScopedID)
+                                // Build 64: zIndex on the
+                                // direct LazyHStack child —
+                                // the expanded trailer card
+                                // paints above neighbours.
+                                .zIndex(firstItemFocus?
+                                            .wrappedValue == true
+                                        ? 10 : 0)
                             } else {
                                 NavigationLink(value: meta) {
                                     PosterCard(meta: meta,
@@ -1867,15 +1920,16 @@ struct PosterRow: View {
                                 .focused($focusedID,
                                          equals: meta.typeScopedID)
                                 .id(meta.typeScopedID)
+                                .zIndex(focusedID
+                                            == meta.typeScopedID
+                                        ? 10 : 0)
                             }
                         }
                     }
-                    // The row scrolls LTR (see below); the overlay
-                    // sidebar sits on the UI-leading side, which
-                    // is the physical right in Arabic, so the
-                    // first poster needs its clearance at the
-                    // row's trailing end in RTL and leading end
-                    // in LTR.
+                    // Build 64: the row runs in the UI
+                    // direction, so the overlay sidebar
+                    // clearance is simply on the leading
+                    // end (physical right in Arabic).
                     .padding(.leading, WamdaMetrics.sideMargin
                              + leadingChromeInset)
                     .padding(.trailing,
@@ -1885,7 +1939,11 @@ struct PosterRow: View {
                     .padding(.vertical, 16)
                 }
                 }
+                .environment(\.layoutDirection,
+                             store.settings.language
+                                .layoutDirection)
                 .defaultScrollAnchor(.leading)
+                .scrollClipDisabled()
                 .frame(maxWidth: .infinity)
                 .focusSection()
             }
@@ -1927,10 +1985,6 @@ struct PosterRow: View {
                 focusedID = target.typeScopedID
             }
         }
-    }
-
-    private var isRTL: Bool {
-        store.settings.language.layoutDirection == .rightToLeft
     }
 
     /// Warm the artwork cache for the next few posters so fast
