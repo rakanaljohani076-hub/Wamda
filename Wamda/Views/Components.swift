@@ -1902,7 +1902,7 @@ struct PosterRow: View {
                                 // direct LazyHStack child —
                                 // the expanded trailer card
                                 // paints above neighbours.
-                                .zIndex(firstItemFocus?
+                                .zIndex(firstItemFocus
                                             .wrappedValue == true
                                         ? 10 : 0)
                             } else {
