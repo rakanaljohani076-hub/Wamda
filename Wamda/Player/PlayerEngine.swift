@@ -8741,19 +8741,19 @@ struct PlayerView: View {
             let driftRate = subtitleDriftRate
             let driftAnchor = subtitleDriftAnchorSeconds
             let duration = durationSeconds
-            TimelineView(
+            TimelineView<PeriodicTimelineSchedule, AnyView>(
                 .periodic(from: anchorDate, by: 0.25)
             ) { context in
+                AnyView(Group {
                 let elapsed = paused ? 0 : min(
                     max(context.date
                         .timeIntervalSince(anchorDate), 0),
                     1.5)
-                var playhead = anchorSeconds
+                let rawPlayhead = anchorSeconds
                     + elapsed * rate
-                if duration > 0 {
-                    playhead = min(playhead, duration)
-                }
-                playhead = max(playhead, 0)
+                let playhead = max(duration > 0
+                    ? min(rawPlayhead, duration)
+                    : rawPlayhead, 0)
                 let effective = BestSubtitlePipeline
                     .fallbackEffectiveTime(
                         playhead: playhead,
@@ -8806,7 +8806,10 @@ struct PlayerView: View {
                     }
                     .padding(.horizontal, 90)
                     .allowsHitTesting(false)
+                } else {
+                    EmptyView()
                 }
+                })
             }
             .allowsHitTesting(false)
         }
@@ -9966,11 +9969,12 @@ struct NativePlayerView: UIViewControllerRepresentable {
         item.preferredMaximumResolution = .zero
         item.preferredPeakBitRate = 0
         item.preferredForwardBufferDuration = 30
-        // Host owns subtitle selection; AVKit criteria
-        // must not resurrect a track after off/manual.
-        item.appliesMediaSelectionCriteriaAutomatically = false
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         let player = AVPlayer(playerItem: item)
+        // Host owns subtitle selection; AVKit criteria
+        // must not resurrect a track after off/manual.
+        // (Property lives on AVPlayer, not AVPlayerItem.)
+        player.appliesMediaSelectionCriteriaAutomatically = false
         player.automaticallyWaitsToMinimizeStalling = true
         let controller = AVPlayerViewController()
         controller.player = player
