@@ -2759,13 +2759,24 @@ enum BestSubtitlePipeline {
             }
             return pairs
         }
+        // Build 60: a harvested window holds far fewer
+        // reference cues than a full file, and a merged
+        // translation matches only a fraction of them —
+        // 8 one-to-one pairs at a prominent peak (the
+        // prominence/background/quarter gates below)
+        // is the window floor. Simulation: aligned
+        // merged files pass, wrong-cut/wrong-episode/
+        // random files still cap at 0.34. Full external
+        // references keep the 12-pair floor here and
+        // the strict 25/240 usable gate.
+        let pairsFloor = windowReference ? 8 : 12
         var pairs = matchedPairs(at: roughOffset)
-        guard pairs.count >= 12 else { return nil }
+        guard pairs.count >= pairsFloor else { return nil }
         let matchedDiffs = pairs.map { $0.cand - $0.ref }
             .sorted()
         let medianOffset = matchedDiffs[matchedDiffs.count / 2]
         pairs = matchedPairs(at: medianOffset)
-        guard pairs.count >= 12 else { return nil }
+        guard pairs.count >= pairsFloor else { return nil }
 
         // Two-sided coverage; candidate denominator is
         // only the cues inside the reference window, so
@@ -2786,14 +2797,28 @@ enum BestSubtitlePipeline {
         // plus outer-quarter coverage — a different cut
         // matches only one side of the window and its
         // unmatched quarter caps the score.
+        // Build 60: reference coverage alone also
+        // punishes a MERGED translation (one Arabic cue
+        // covering two or three English lines matches
+        // only a fraction of the reference onsets even
+        // when perfectly aligned), so the window score
+        // is the better of reference coverage and the
+        // harmonic mean. The harmonic side only wins
+        // when candidate coverage is high — i.e. nearly
+        // every Arabic cue in the window sits on a
+        // reference onset — and prominence/background/
+        // quarter gates below still cap chance matches
+        // at 0.34, under the usable threshold.
+        let harmonicScore = candidateCoverage
+            + referenceCoverage > 0
+            ? 2 * candidateCoverage
+                * referenceCoverage
+                / (candidateCoverage
+                    + referenceCoverage)
+            : 0
         let rawScore = windowReference
-            ? referenceCoverage
-            : (candidateCoverage + referenceCoverage > 0
-                ? 2 * candidateCoverage
-                    * referenceCoverage
-                    / (candidateCoverage
-                        + referenceCoverage)
-                : 0)
+            ? max(referenceCoverage, harmonicScore)
+            : harmonicScore
         let windowSpan = refLast - refFirst
         func quarterCoverage(
             _ from: Double, _ to: Double) -> Double {
@@ -3384,6 +3409,11 @@ struct PlayerView: View {
     /// from subtitleSyncTask so the provisional pick + toast
     /// never wait on downloads.
     @State private var subtitleVerificationTask: Task<Void, Never>?
+    /// Build 60: background re-assert of a manually
+    /// chosen file until the engine reports it active
+    /// (~60 s). Display only — it never shows a toast
+    /// and never discards the viewer's choice.
+    @State private var subtitleReassertTask: Task<Void, Never>?
     /// User adjusted the subtitle offset by hand this session:
     /// pipeline auto-offset must not fight them, and the value
     /// is learned per release group (item 2d).
@@ -4204,9 +4234,25 @@ struct PlayerView: View {
                     book.lastTransportFocus)
             }
             if baseEngine == nil {
-                baseEngine = PlayerEngineSelector.select(
+                var selected = PlayerEngineSelector.select(
                     for: request.stream,
                     preference: store.settings.playerPreference)
+                // Build 60: the native engine cannot
+                // attach an add-on subtitle file at all,
+                // so a remembered/manual file choice
+                // forces remux instead of instantly
+                // failing sync with nothing displayed.
+                // An explicit native preference in
+                // Settings is still respected.
+                if selected == .native,
+                   store.settings.playerPreference != .native,
+                   let preferred = request
+                       .preferredSubtitleURL,
+                   request.subtitles.contains(
+                       where: { $0.url == preferred }) {
+                    selected = .remux
+                }
+                baseEngine = selected
             }
             showControls()
             if request.sourceChangedNotice {
@@ -4303,6 +4349,7 @@ struct PlayerView: View {
             subtitleToastTask?.cancel()
             subtitleSyncTask?.cancel()
             subtitleVerificationTask?.cancel()
+            subtitleReassertTask?.cancel()
             clearMenuOpen()
             store.isPlaybackActive = false
             store.cinemaModeActive = false
@@ -4349,6 +4396,7 @@ struct PlayerView: View {
         engineMountGeneration += 1
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
+        subtitleReassertTask?.cancel()
         clearMenuOpen()
         flushProgressWrite()
         engineOverride = failed.other
@@ -4383,6 +4431,7 @@ struct PlayerView: View {
         engineMountGeneration += 1
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
+        subtitleReassertTask?.cancel()
         clearMenuOpen()
         currentEngineProgressed = false
         subtitleSyncAttempted = false
@@ -4476,6 +4525,7 @@ struct PlayerView: View {
         book.controlsHideTask?.cancel()
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
+        subtitleReassertTask?.cancel()
         subtitleToastTask?.cancel()
         clearMenuOpen()
         flushProgressWrite()
@@ -5776,18 +5826,6 @@ struct PlayerView: View {
     // with at most one swap and auto-offset. Success is
     // never claimed for a wrong-language fallback track.
 
-    /// Verify an external subtitle file actually loads (range sample;
-    /// some servers reject HEAD, so a small ranged GET is used).
-    private func verifySubtitleFile(_ subtitle: AddonSubtitle) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        // Capped during transfer (item 9): a Range-ignoring
-        // server cannot stream a whole file into this probe.
-        let data = await BestSubtitlePipeline.downloadCapped(
-            urlString: subtitle.url, maxBytes: 65_536,
-            timeout: 6, rangeBytes: 4096)
-        return data?.isEmpty == false
-    }
-
     /// Single managed sync task: a new request cancels the old,
     /// and fallback/exit/disappear cancel it (generation guard
     /// inside syncSubtitles covers tasks already past cancel).
@@ -5796,6 +5834,7 @@ struct PlayerView: View {
     ) {
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
+        subtitleReassertTask?.cancel()
         let generation = playbackGeneration
         subtitleSyncTask = Task {
             // Auto-sync is deferred while the picker is
@@ -5907,6 +5946,17 @@ struct PlayerView: View {
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
+        // Build 60: any failed sync zeroes the AUTO
+        // offset — a stale value from an earlier source
+        // must not ride on a subtitle that just failed
+        // verification. The viewer's manual stamp is
+        // never zeroed here.
+        if outcome == .failed,
+           !manualSubtitleOffsetAdjusted {
+            subtitleOffsetMs = 0
+            subtitleDriftRate = 0
+            persistOffsets()
+        }
         if let outcome {
             showSubtitleToast(outcome)
         }
@@ -5944,26 +5994,33 @@ struct PlayerView: View {
         }
         // Manual / remembered file: the user's choice
         // outranks every automatic layer, but it is still
-        // VERIFIED (item 9) — file loads, track active,
-        // timing correlated when a reference exists.
-        if let chosenSubtitleURL,
-           let chosen = request.subtitles.first(
-               where: { $0.url == chosenSubtitleURL }) {
+        // VERIFIED (item 9) — timing correlated when a
+        // reference exists, and no sync claim until the
+        // engine reports the track active (that gate is
+        // inside verification, at verdict time).
+        // Build 60: a slow activation NEVER discards the
+        // choice and never falls through to the automatic
+        // layers over it — that discard was the display
+        // loss. Verification starts immediately and a
+        // background task re-asserts the selection to
+        // the engine for ~60 s; whenever the engine
+        // activates the track, it displays.
+        if let chosenURL = chosenSubtitleURL {
+            guard let chosen = request.subtitles.first(
+                where: { $0.url == chosenURL }) else {
+                // Remembered file is no longer offered
+                // for this title at all: only then is
+                // the stale choice cleared, so the
+                // automatic layers are not blocked by a
+                // file that does not exist here.
+                self.chosenSubtitleURL = nil
+                return await syncRemuxSubtitlesAutomatic(
+                    language: language,
+                    generation: generation)
+            }
             subtitleSelectionName = chosen.trackName
             subtitleSelectionNonce += 1
             resetSubtitleOffset(external: chosen)
-            async let fileOK = verifySubtitleFile(chosen)
-            async let activeOK = waitForActiveSubtitle(
-                matching: chosen.trackName)
-            let fileVerified = await fileOK
-            let activeVerified = await activeOK
-            // Active-track proof required before any
-            // sync claim; the range probe is only a
-            // load hint and never substitutes for it.
-            _ = fileVerified
-            if activeVerified {
-            guard generation == playbackGeneration,
-                  !Task.isCancelled else { return .failed }
             let analysis = SubtitleCandidateAnalysis(
                 subtitle: chosen, metadataScore: 0)
             subtitleVerificationTask?.cancel()
@@ -5974,13 +6031,26 @@ struct PlayerView: View {
                     generation: generation,
                     allowSwap: false)
             }
-            return nil
+            subtitleReassertTask?.cancel()
+            subtitleReassertTask = Task {
+                await reassertManualSubtitle(
+                    chosen, generation: generation)
             }
-            // Chosen file never became active: fall
-            // through to embedded priority / best
-            // add-on instead of leaving no subtitle.
-            self.chosenSubtitleURL = nil
+            return nil
         }
+        return await syncRemuxSubtitlesAutomatic(
+            language: language, generation: generation)
+    }
+
+    /// Automatic layers of the remux pipeline (embedded
+    /// preferred, then scored add-on provisional +
+    /// background verification). Split out in build 60
+    /// so the manual path above can never fall through
+    /// into it over a live manual choice.
+    private func syncRemuxSubtitlesAutomatic(
+        language: String,
+        generation: Int
+    ) async -> SubtitleSyncToast? {
 
         // Build 56: "original" no longer bails before
         // measurement — with no Arabic embedded the
@@ -6082,6 +6152,14 @@ struct PlayerView: View {
         // Best add-on first; if it never becomes
         // active, try the next ranked files instead
         // of giving up on add-on subtitles entirely.
+        // Build 60: active-track proof ALONE accepts a
+        // candidate — the range probe was only a load
+        // hint, yet requiring it too churned through
+        // files the engine was already displaying (some
+        // hosts reject the probe while the engine loads
+        // the file fine). The wait is ~10 s per
+        // candidate so a slow engine activation is not
+        // mistaken for a dead file and swapped away.
         var activeAddon: AddonSubtitle? = nil
         for candidate in candidates.prefix(3) {
             if Task.isCancelled
@@ -6093,13 +6171,9 @@ struct PlayerView: View {
             subtitleSelectionNonce += 1
             resetSubtitleOffset(
                 external: candidate.subtitle)
-            async let fileOK = verifySubtitleFile(
-                candidate.subtitle)
-            async let activeOK = waitForActiveSubtitle(
-                matching: candidate.subtitle.trackName)
-            let fileVerified = await fileOK
-            let activeVerified = await activeOK
-            if fileVerified, activeVerified {
+            if await waitForActiveSubtitle(
+                matching: candidate.subtitle.trackName,
+                polls: 40) {
                 activeAddon = candidate.subtitle
                 break
             }
@@ -6172,25 +6246,82 @@ struct PlayerView: View {
                 outcome == .failed ? reason : nil
             showSubtitleToast(outcome)
         }
+        // Build 60: EVERY verification failure zeroes
+        // the auto offset (current value, drift, and the
+        // stored auto entry for this source), including
+        // REF0 where nothing could be measured — a stale
+        // offset must never ride on an unverified file.
+        // The viewer's manual stamp is never touched.
+        // `record: false` zeroes only the live value
+        // (used when the failure was another file's
+        // activation, not this source's timing).
+        func zeroAutoOffsetOnFailure(record: Bool = true) {
+            guard !manualSubtitleOffsetAdjusted else { return }
+            subtitleOffsetMs = 0
+            subtitleDriftRate = 0
+            persistOffsets()
+            if record {
+                SubtitleOffsetStore.record(
+                    key: currentSubtitleSourceKey(),
+                    offsetMs: 0, manual: false)
+            }
+        }
         let duration = durationSeconds
         let playhead = currentSeconds
 
+        // External English references first (build 60):
+        // from the list already fetched, and — only
+        // when that list has no English at all, the
+        // Arabic-only-addon case — one best-effort
+        // re-query of the same subtitle endpoint with
+        // an English-preferring client. Add-ons whose
+        // config bakes Arabic in still answer Arabic
+        // only; then the embedded harvest below is the
+        // reference, exactly as before. Knowing whether
+        // external references exist also decides how
+        // long the harvest wait below needs to be.
+        var references = await BestSubtitlePipeline
+            .bestReferences(subtitles: request.subtitles,
+                            stream: request.stream)
+        if references.isEmpty {
+            let fetched = await fetchEnglishReferences()
+            if !fetched.isEmpty {
+                references = await BestSubtitlePipeline
+                    .bestReferences(subtitles: fetched,
+                                    stream: request.stream)
+            }
+        }
+        guard !Task.isCancelled,
+              generation == playbackGeneration, !isExiting
+        else { return }
+
         // References (build 55): embedded English
-        // first — harvested on the secondary track,
-        // same release as the video. Build 54 demanded
-        // a 240 s harvest span after an 8 s wait, which
-        // no real-time harvest can reach, so every
-        // add-on file failed before measurement. Now
-        // the wait polls while playback advances until
-        // a measurable window exists (20+ cues over
-        // 120+ s), bounded by playhead advance and
-        // wall clock; the provisional file keeps
-        // playing and the toast stays «جاري الموازنة».
+        // harvested on the secondary track, same
+        // release as the video. The wait polls while
+        // playback advances until a measurable window
+        // exists; the chosen/provisional file keeps
+        // displaying and the toast stays «جاري الموازنة».
+        // Build 60: the manual path no longer breaks
+        // out of this wait into a guaranteed REF0 —
+        // while paused with too little harvest it
+        // simply keeps waiting for playback to resume
+        // (no failure is reported while paused), and
+        // while playing it harvests toward the ready
+        // tier (20+ cues over 120+ s; the 12/50
+        // measurable tier suffices only with external
+        // references to corroborate), bounded by
+        // playhead advance (240 s) and playing time
+        // (300 s). Paused time counts against neither
+        // bound.
         func embeddedSpan() -> Double {
             guard let first = embeddedEnglishCues.first,
                   let last = embeddedEnglishCues.last
             else { return 0 }
             return last.start - first.start
+        }
+        func embeddedMeasurable() -> Bool {
+            embeddedEnglishCues.count >= 12
+                && embeddedSpan() >= 50
         }
         func embeddedReferenceReady() -> Bool {
             embeddedEnglishCues.count >= 20
@@ -6209,64 +6340,80 @@ struct PlayerView: View {
             }
         }
         let waitStartedAt = Date()
+        var playingSeconds = 0.0
         var lastHarvestCount = embeddedEnglishCues.count
-        var lastHarvestGrowthAt = Date()
+        var lastGrowthPlayingSeconds = 0.0
         while !embeddedReferenceReady() {
             if Task.isCancelled
                 || generation != playbackGeneration
                 || isExiting {
                 return
             }
+            // The measurable tier (12+ cues / 50+ s) is
+            // enough only when external references can
+            // corroborate it or the episode is ending.
+            // Otherwise keep harvesting toward the ready
+            // tier (20+ / 120+): simulation shows a
+            // 12-cue window cannot pass a merged-cue
+            // translation however aligned it is, and
+            // measuring early would report a false
+            // failure — including while paused, where
+            // the wait simply continues until playback
+            // resumes. Display is unaffected either way.
+            if embeddedMeasurable(),
+               !references.isEmpty
+                || (duration > 0
+                    && currentSeconds >= duration - 3) {
+                break
+            }
             let wall = Date()
                 .timeIntervalSince(waitStartedAt)
-            let advanced = currentSeconds - playhead
             // No embedded English and none harvested:
-            // a short grace for labels to publish, then
             // external references are the only hope.
+            // A short grace lets track labels publish
+            // before deciding there is no embedded
+            // English; with references in hand there is
+            // nothing to wait for at all.
             if !hasEmbeddedEnglish(),
-               embeddedEnglishCues.isEmpty, wall > 15 {
+               embeddedEnglishCues.isEmpty,
+               !references.isEmpty
+                || (!isPaused && wall > 15) {
                 break
             }
-            // Manual sync must not wait minutes for a
-            // harvest, especially while paused (it cannot
-            // grow). Measure existing/external refs now.
-            if !allowSwap, isPaused { break }
-            if !allowSwap, wall > 25 { break }
-            if wall > 360 || advanced > 300 { break }
-            // Dead harvest (secondary track dropped):
-            // no new cues for 45 s while playing means
-            // waiting longer proves nothing — measure
-            // what exists and report the reason code.
-            if embeddedEnglishCues.count
-                != lastHarvestCount {
-                lastHarvestCount =
-                    embeddedEnglishCues.count
-                lastHarvestGrowthAt = Date()
-            } else if !isPaused, wall > 45,
-                      Date().timeIntervalSince(
-                          lastHarvestGrowthAt) > 45 {
-                break
-            }
-            // Harvest already measurable at the lower
-            // tier and playback is paused (it cannot
-            // grow): measure what exists.
-            if isPaused,
-               embeddedEnglishCues.count >= 12,
-               embeddedSpan() >= 50 {
-                break
+            if !isPaused {
+                if playingSeconds > 300
+                    || currentSeconds - playhead > 240 {
+                    break
+                }
+                // Dead harvest (secondary track
+                // dropped): no new cues for 45 s of
+                // PLAYING time means waiting longer
+                // proves nothing — measure what exists
+                // and report the reason code.
+                if embeddedEnglishCues.count
+                    != lastHarvestCount {
+                    lastHarvestCount =
+                        embeddedEnglishCues.count
+                    lastGrowthPlayingSeconds =
+                        playingSeconds
+                } else if playingSeconds > 45,
+                          playingSeconds
+                            - lastGrowthPlayingSeconds
+                            > 45 {
+                    break
+                }
+                // Episode ending: measure what exists
+                // (external refs may still verdict)
+                // instead of waiting into the credits.
+                if duration > 0,
+                   currentSeconds >= duration - 3 {
+                    break
+                }
             }
             try? await Task.sleep(
                 nanoseconds: 500_000_000)
+            if !isPaused { playingSeconds += 0.5 }
         }
-        let fetchStartedAt = Date()
-        // External English fallback from the full list
-        // already fetched. Re-asking the same add-ons
-        // with the same config cannot create English
-        // files an Arabic-only config filters out —
-        // that re-query only burned the time cap.
-        var references = await BestSubtitlePipeline
-            .bestReferences(subtitles: request.subtitles,
-                            stream: request.stream)
 
         var downloads: [String: [SubtitleCueTiming]?] = [:]
         let urls = candidates.map(\.subtitle.url)
@@ -6287,12 +6434,11 @@ struct PlayerView: View {
         guard !Task.isCancelled,
               generation == playbackGeneration, !isExiting
         else { return }
-        // Separate fetch budget: reference/candidate
-        // fetching does not eat the measurement cap,
-        // but a fetch that drags past 30 s reports
-        // failure instead of swapping mid-scene.
-        guard Date().timeIntervalSince(fetchStartedAt)
-            <= 30 else { finish(.failed, reason: "TIMEOUT"); return }
+        // Build 60: no collective fetch budget killing
+        // the verdict — each file already has its own
+        // capped timeout in downloadCues, references
+        // are best-effort, and a slow-but-successful
+        // download is a measurement, not a TIMEOUT.
         // Promote references that actually downloaded
         // and parsed; dead picks waste no slot.
         references.sort { a, b in
@@ -6337,7 +6483,11 @@ struct PlayerView: View {
         else { return }
         guard let best = analysed.max(
             by: { $0.finalScore < $1.finalScore })
-        else { finish(.failed, reason: "DL0"); return }
+        else {
+            zeroAutoOffsetOnFailure()
+            finish(.failed, reason: "DL0")
+            return
+        }
         let provisionalAnalysis = analysed.first {
             $0.subtitle.url == provisional.url
         }
@@ -6360,19 +6510,29 @@ struct PlayerView: View {
                 _ result: SubtitleReferenceResult
             ) -> Bool {
                 // Build 55 tiered gates: a harvested
-                // embedded window measures at 12+ pairs
+                // embedded window measures at 8+ pairs
                 // over 50+ s (prominence/background/
                 // quarter gates already inside the
                 // score); a full external file keeps
                 // the strict 25/240 gate. A weak
                 // embedded result no longer vetoes a
                 // strong external agreement.
+                // Build 60: the embedded-window score
+                // floor is 0.38, not 0.45 — coverage
+                // alone was rejecting split/merged
+                // translations that are truly aligned,
+                // while chance matches are already
+                // capped at 0.34 by the prominence/
+                // background/quarter gates inside the
+                // score. External files stay strict.
+                let scoreFloor = result.isEmbedded
+                    ? 0.38 : 0.45
                 guard result.offset.isFinite,
-                      result.score >= 0.45 else {
+                      result.score >= scoreFloor else {
                     return false
                 }
                 return result.isEmbedded
-                    ? result.pairs >= 12
+                    ? result.pairs >= 8
                         && result.span >= 50
                     : result.pairs >= 25
                         && result.span >= 240
@@ -6492,7 +6652,8 @@ struct PlayerView: View {
             subtitleSelectionName = winner.subtitle.trackName
             subtitleSelectionNonce += 1
             swapActive = await waitForActiveSubtitle(
-                matching: winner.subtitle.trackName)
+                matching: winner.subtitle.trackName,
+                polls: 40)
             guard generation == playbackGeneration,
                   !isExiting else { return }
         }
@@ -6508,32 +6669,64 @@ struct PlayerView: View {
                 subtitleSelectionNonce += 1
                 resetSubtitleOffset(external: provisional)
             }
+            // Zero the live auto offset; the restored
+            // provisional's stored entry is not this
+            // failure's to erase.
+            zeroAutoOffsetOnFailure(record: false)
             finish(.failed, reason: "ACTIVE0")
             return
+        }
+        // Build 60 manual gate: no sync claim for a
+        // chosen file the engine has not actually made
+        // active. Re-assert the selection for up to
+        // ~60 s more; if it still never activates the
+        // verdict is an honest failure, but the choice
+        // itself STAYS — the viewer can re-pick, and
+        // if the engine activates it later it displays
+        // with the (zeroed) auto offset.
+        if !allowSwap,
+           !subtitleTrackIsActive(
+               matching: provisional.trackName) {
+            var activated = false
+            for _ in 0..<24 {
+                if Task.isCancelled
+                    || generation != playbackGeneration
+                    || isExiting || subtitleManuallyOff {
+                    return
+                }
+                guard chosenSubtitleURL == provisional.url
+                else {
+                    finish(.failed, reason: "MANUAL")
+                    return
+                }
+                if subtitleSelectionName
+                    == provisional.trackName {
+                    subtitleSelectionNonce += 1
+                }
+                if await waitForActiveSubtitle(
+                    matching: provisional.trackName,
+                    polls: 10) {
+                    activated = true
+                    break
+                }
+            }
+            guard activated else {
+                zeroAutoOffsetOnFailure()
+                finish(.failed, reason: "ACTIVE0")
+                return
+            }
         }
         resetSubtitleOffset(external: winner.subtitle)
 
         let info = strongInfo(winner)
         guard info.strong else {
-            if manualSubtitleOffsetAdjusted {
-                // The viewer's manual stamp stands; it is
-                // never zeroed by a failed verification.
-            } else if info.measured {
-                // Measured weak/disagreeing: zero now and
-                // clear the stale auto entry so the bad
-                // offset is not inherited next session.
-                subtitleOffsetMs = 0
-                subtitleDriftRate = 0
-                persistOffsets()
-                SubtitleOffsetStore.record(
-                    key: currentSubtitleSourceKey(),
-                    offsetMs: 0, manual: false)
-            } else {
-                // No reference to measure against: the
-                // offset already is this exact source's
-                // entry or zero — nothing inherited.
-                subtitleDriftRate = 0
-            }
+            // Weak/disagreeing measurement AND the
+            // unmeasured REF0 case alike: zero the auto
+            // offset and clear its stored entry so a
+            // stale value is not inherited next session
+            // (build 60 — REF0 previously kept it). The
+            // viewer's manual stamp stands.
+            zeroAutoOffsetOnFailure()
             finish(.failed, reason: info.reason)
             return
         }
@@ -6585,24 +6778,92 @@ struct PlayerView: View {
             && !isExiting
     }
 
-    /// Poll (up to ~3 s) for the remux engine to report
-    /// the wanted track as active. Track labels are
-    /// "name · language · codec", so containment matches.
+    /// True when the engine currently reports the
+    /// wanted track as active. Track labels are
+    /// "name · language · codec", so whole-trackName
+    /// identity matching applies.
+    private func subtitleTrackIsActive(
+        matching wanted: String) -> Bool {
+        guard let activeSubtitleLabel else { return false }
+        return activeSubtitleLabel == wanted
+            || BestSubtitlePipeline
+                .labelMatchesTrackName(
+                    activeSubtitleLabel, wanted)
+    }
+
+    /// Poll for the remux engine to report the wanted
+    /// track as active (default ~5 s; build 60 passes
+    /// longer waits where a slow activation must not
+    /// be mistaken for a dead file).
     private func waitForActiveSubtitle(
-        matching wanted: String
+        matching wanted: String,
+        polls: Int = 20
     ) async -> Bool {
-        for _ in 0..<20 {
+        for _ in 0..<max(polls, 1) {
             if Task.isCancelled { return false }
-            if let activeSubtitleLabel,
-               activeSubtitleLabel == wanted
-                || BestSubtitlePipeline
-                    .labelMatchesTrackName(
-                        activeSubtitleLabel, wanted) {
+            if subtitleTrackIsActive(matching: wanted) {
                 return true
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        return false
+        return subtitleTrackIsActive(matching: wanted)
+    }
+
+    /// Build 60: keep re-asserting a manually chosen
+    /// file to the engine until it reports active or
+    /// ~60 s pass. Display only — no toast (the
+    /// verification verdict owns that), and the choice
+    /// is never discarded here: if the engine
+    /// activates the track after this loop ends, it
+    /// still displays. Stops the moment the viewer
+    /// picks something else or turns subtitles off.
+    private func reassertManualSubtitle(
+        _ chosen: AddonSubtitle,
+        generation: Int
+    ) async {
+        for step in 0..<24 {
+            if Task.isCancelled
+                || generation != playbackGeneration
+                || isExiting || subtitleManuallyOff {
+                return
+            }
+            guard chosenSubtitleURL == chosen.url
+            else { return }
+            if subtitleTrackIsActive(
+                matching: chosen.trackName) {
+                return
+            }
+            if step > 0, step % 2 == 0,
+               subtitleSelectionName == chosen.trackName {
+                subtitleSelectionNonce += 1
+            }
+            try? await Task.sleep(
+                nanoseconds: 2_500_000_000)
+        }
+    }
+
+    /// Build 60 best-effort English references: when
+    /// the fetched subtitle list contains no English
+    /// file at all (Arabic-only add-on answers), ask
+    /// the same subtitle endpoint once more with an
+    /// English-preferring client. This is the existing
+    /// protocol route with a different
+    /// Accept-Language — no invented endpoint.
+    /// Add-ons whose manifest config bakes Arabic in
+    /// will simply answer Arabic again; those files
+    /// are filtered out by the caller and the embedded
+    /// harvest remains the reference. Files already
+    /// in the request are excluded (they were already
+    /// judged to contain no usable English).
+    private func fetchEnglishReferences() async
+        -> [AddonSubtitle] {
+        let client = AddonClient(preferredLanguage: "en")
+        let fetched = await client.allSubtitles(
+            addons: store.enabledAddons,
+            type: request.type,
+            videoID: request.videoID)
+        let known = Set(request.subtitles.map(\.url))
+        return fetched.filter { !known.contains($0.url) }
     }
 
     @ViewBuilder
@@ -7260,6 +7521,7 @@ struct PlayerView: View {
         // Auto-sync must not immediately re-pick a track.
         subtitleSyncTask?.cancel()
         subtitleVerificationTask?.cancel()
+        subtitleReassertTask?.cancel()
         subtitleToastTask?.cancel()
         subtitleToast = nil
         switch engine {
@@ -7295,7 +7557,44 @@ struct PlayerView: View {
             store.rememberSubtitleChoice(metaID: key,
                                          subtitle: subtitle)
         }
+        // Build 60: the native engine cannot attach an
+        // add-on file — picking one there used to fail
+        // sync instantly with nothing displayed. Switch
+        // to remux (resuming at the live position)
+        // unless the viewer explicitly forced native
+        // in Settings.
+        if engine == .native,
+           store.settings.playerPreference != .native {
+            switchToRemuxForSubtitleFile()
+        }
         startSubtitleSync()
+    }
+
+    /// Engine switch for a manual add-on file pick on
+    /// the native engine, mirroring handleFailure's
+    /// per-engine state resets. book.resumeSeconds is
+    /// kept live by recordProgress, so remux resumes
+    /// at (near) the current position.
+    private func switchToRemuxForSubtitleFile() {
+        guard engine == .native else { return }
+        playbackGeneration += 1
+        engineMountGeneration += 1
+        subtitleSyncTask?.cancel()
+        subtitleVerificationTask?.cancel()
+        subtitleReassertTask?.cancel()
+        clearMenuOpen()
+        flushProgressWrite()
+        engineOverride = .remux
+        currentEngineProgressed = false
+        subtitleSyncAttempted = false
+        embeddedSubtitleLabels = []
+        activeSubtitleLabel = nil
+        embeddedEnglishCues = []
+        stats = PlaybackStats()
+        isPaused = false
+        didHandleEnd = false
+        cancelSkipSeekVerification()
+        book.pendingSeekTarget = nil
     }
 
     private func chooseEmbeddedSubtitle(_ label: String) {

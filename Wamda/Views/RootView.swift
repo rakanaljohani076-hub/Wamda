@@ -1124,6 +1124,19 @@ struct RootView: View {
     /// Picker selection needed a PIN: land on Home once the
     /// PIN sheet resolves instead of stranding focus.
     @State private var pendingHomeFocusAfterPIN = false
+    /// Build 59: Home's launch landing (banner, or the
+    /// settled no-banner fallback) is ready. Selecting a
+    /// profile during the accounts slide used to start
+    /// Home's deferred load and reveal it 1.3 s later,
+    /// before the banner existed; the focus engine then
+    /// parked on the first local row (Continue Watching)
+    /// and scrolled there, with the banner arriving
+    /// above it afterwards. Reveal waits for readiness
+    /// (bounded by a watchdog) instead.
+    @State private var homeLaunchReady = false
+    @State private var pendingPickerDismissFocusHome: Bool?
+    @State private var pickerDismissWatchdog = 0
+    @State private var pendingFocusHomeAfterReveal = false
     /// Home scrolled past the banner: the top bar, logo and
     /// clock fade OUT instead of covering posters mid-scroll
     /// (they return at the top of Home, and instantly when
@@ -1146,6 +1159,8 @@ struct RootView: View {
     private var diagTrailerCode = ""
     @AppStorage("wamdaDiagContinue")
     private var diagContinueCode = ""
+    @AppStorage("wamdaDiagAwards")
+    private var diagAwardsCode = ""
     /// Title/detail page on screen: the clock hides there and
     /// ONLY there. A COUNT, not a Bool: similar titles stack
     /// a second DetailView over the first, and appear/
@@ -1523,6 +1538,9 @@ struct RootView: View {
                     Text("continue: "
                         + (diagContinueCode.isEmpty
                             ? "-" : diagContinueCode))
+                    Text("awards: "
+                        + (diagAwardsCode.isEmpty
+                            ? "-" : diagAwardsCode))
                 }
                 .font(.system(size: 20, design: .monospaced))
                 .foregroundColor(.white)
@@ -1652,6 +1670,15 @@ struct RootView: View {
         .onChange(of: splashDone) { _, done in
             if done, !showLaunchProfilePicker {
                 homeRevealOpacity = 1
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: Notification.Name("wamda.homeLaunchReady"))) { _ in
+            homeLaunchReady = true
+            if let focusHome = pendingPickerDismissFocusHome {
+                pendingPickerDismissFocusHome = nil
+                performDismissLaunchProfilePicker(
+                    focusHome: focusHome)
             }
         }
         .onChange(of: store.myListPulseCount) { _, _ in
@@ -3038,6 +3065,34 @@ struct RootView: View {
 
     private func dismissLaunchProfilePicker(
         focusHome: Bool = true) {
+        // Start Home's deferred load now, but do not
+        // reveal it until its launch landing exists.
+        // Waiting on the picker normally covers this;
+        // skip + immediate selection did not.
+        pickerSlideSettled = true
+        if section == .home, !homeLaunchReady,
+           pendingPickerDismissFocusHome == nil {
+            pendingPickerDismissFocusHome = focusHome
+            pickerDismissWatchdog += 1
+            let watchdog = pickerDismissWatchdog
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 4) {
+                guard watchdog == pickerDismissWatchdog,
+                      let pending =
+                        pendingPickerDismissFocusHome
+                else { return }
+                pendingPickerDismissFocusHome = nil
+                performDismissLaunchProfilePicker(
+                    focusHome: pending)
+            }
+            return
+        }
+        performDismissLaunchProfilePicker(
+            focusHome: focusHome)
+    }
+
+    private func performDismissLaunchProfilePicker(
+        focusHome: Bool) {
         pickerSlideSettled = true
         launchProfileFocus = nil
         pickerFirePlayer?.setVolume(0, fadeDuration: 1.1)
@@ -3077,7 +3132,8 @@ struct RootView: View {
             }
         }
         idle.note()
-        if focusHome {
+        if focusHome || pendingFocusHomeAfterReveal {
+            pendingFocusHomeAfterReveal = false
             focusHomeAfterLaunchPicker()
         }
     }
@@ -3085,6 +3141,10 @@ struct RootView: View {
     /// Dismissal lands on the Home banner (Home claims it
     /// now or as soon as one loads), never in the nav pill.
     private func focusHomeAfterLaunchPicker() {
+        if pendingPickerDismissFocusHome != nil {
+            pendingFocusHomeAfterReveal = true
+            return
+        }
         guard !showLaunchProfilePicker || pickerOpacity == 0 else { return }
         if section == .home {
             // After the picker fade + disabled-flip settle;
