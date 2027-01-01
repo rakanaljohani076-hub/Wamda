@@ -3241,7 +3241,6 @@ struct HomeView: View {
                 .padding(.trailing, 90)
                 .padding(.vertical, 18)
             }
-            .defaultScrollAnchor(.leading)
             .frame(maxWidth: .infinity)
             .focusSection()
         }
@@ -6695,7 +6694,6 @@ private struct HomePosterRow: View {
                 .padding(.trailing, 90)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            ScrollViewReader { rowProxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 // Spacing/padding sized for the round-8
                 // larger posters (standard 320x480 via
@@ -6715,14 +6713,12 @@ private struct HomePosterRow: View {
                                     onSelect(meta)
                                 } label: {
                                     rowCard(index: index,
-                                            meta: meta,
-                                            rowProxy: rowProxy)
+                                            meta: meta)
                                 }
                             } else {
                                 NavigationLink(value: meta) {
                                     rowCard(index: index,
-                                            meta: meta,
-                                            rowProxy: rowProxy)
+                                            meta: meta)
                                 }
                             }
                         }
@@ -6786,36 +6782,30 @@ private struct HomePosterRow: View {
                             "أعمال أكثر", "More titles"))
                     }
                 }
-                // Row scrolls LTR; the overlay sidebar sits on
-                // the UI-leading side (physical right in
-                // Arabic), so its clearance goes on the row's
-                // trailing end in RTL, leading end in LTR.
+                // RTL row: first poster at the physical
+                // right, «أعمال أكثر» after the last poster
+                // at the physical left. The overlay sidebar
+                // sits on the UI-leading side, so its
+                // clearance goes on the leading end.
                 .padding(.leading, 90 + leadingChromeInset)
                 .padding(.trailing, 90)
                 // Room for the focus scale so the focused
                 // poster is never clipped by the row.
                 .padding(.vertical, 28)
             }
-            .onChange(of: focus) { _, newFocus in
-                // Detail/more-page return restores focus
-                // to «أعمال أكثر» at the row's far end;
-                // make sure the row scrolls it into
-                // existence/view.
-                if newFocus == .more(rowID: rowID) {
-                    withAnimation(.easeOut(
-                        duration: 0.25)) {
-                        rowProxy.scrollTo(
-                            "more|" + rowID,
-                            anchor: .center)
-                    }
-                }
-            }
-            }
-            .defaultScrollAnchor(.leading)
+            // Native tvOS focus scrolling is the row's only
+            // scroll owner. A leading default anchor also
+            // governs content-size changes: as the last
+            // lazy posters/«أعمال أكثر» materialised (and
+            // as a trailer card expanded/collapsed), it
+            // repositioned the RTL row toward its start,
+            // snapping back several posters and recycling
+            // the focused view (diag S1 nofocus).
+            // Programmatic scrollTo(.center) on
+            // «أعمال أكثر»/trailer expansion fought the
+            // same native focus scroll. Both are gone;
+            // the focus section stays for up/down memory.
             .frame(maxWidth: .infinity)
-            // One focus section per row: up/down between rows
-            // lands on the nearest poster first, then remembers
-            // the column you left each row at.
             .focusSection()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -6848,8 +6838,7 @@ private struct HomePosterRow: View {
     /// Card body shared by NavigationLink rows and the
     /// «السلاسل» Button row (build 54).
     @ViewBuilder
-    private func rowCard(index: Int, meta: MetaPreview,
-                         rowProxy: ScrollViewProxy)
+    private func rowCard(index: Int, meta: MetaPreview)
         -> some View {
         if wideCards {
             ContinueWideCard(
@@ -6860,15 +6849,7 @@ private struct HomePosterRow: View {
                     meta.typeScopedID])
         } else {
             portraitCard(meta,
-                         rank: ranked ? index + 1 : nil,
-                         onPreviewExpanded: {
-                             withAnimation(
-                                 .easeInOut(duration: 0.4)) {
-                                 rowProxy.scrollTo(
-                                     meta.typeScopedID,
-                                     anchor: .center)
-                             }
-                         })
+                         rank: ranked ? index + 1 : nil)
         }
     }
 
@@ -6879,11 +6860,9 @@ private struct HomePosterRow: View {
     /// poster-shape setting.
     @ViewBuilder
     private func portraitCard(_ meta: MetaPreview,
-                              rank: Int?,
-                              onPreviewExpanded: (() -> Void)? = nil) -> some View {
+                              rank: Int?) -> some View {
         PosterCard(meta: meta, showsTitleBelow: false,
-                   shapeOverride: .portrait,
-                   onPreviewExpanded: onPreviewExpanded)
+                   shapeOverride: .portrait)
             .overlay(alignment: .bottomLeading) {
                 if let rank {
                     Text(rankLabel(rank))
