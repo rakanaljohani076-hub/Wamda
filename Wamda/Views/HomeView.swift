@@ -5890,64 +5890,134 @@ struct HomeView: View {
         return items
     }
 
-    /// «أفلام أوسكارية»: Best Picture winners only,
-    /// 30 best-rated, refreshed daily (24 h stamp
-    /// only on a >=10 result; see refresh).
+    // Fixed winners lists, newest first. TMDB only
+    // supplies posters and localized details, so the
+    // rows no longer depend on award keywords. Add
+    // new winners at the top after each ceremony.
+    private static let oscarWinners: [(String, Int)] = [
+        ("One Battle After Another", 2025),
+        ("Anora", 2024),
+        ("Oppenheimer", 2023),
+        ("Everything Everywhere All at Once", 2022),
+        ("CODA", 2021),
+        ("Nomadland", 2020),
+        ("Parasite", 2019),
+        ("Green Book", 2018),
+        ("The Shape of Water", 2017),
+        ("Moonlight", 2016),
+        ("Spotlight", 2015),
+        ("Birdman", 2014),
+        ("12 Years a Slave", 2013),
+        ("Argo", 2012),
+        ("The Artist", 2011),
+        ("The King's Speech", 2010),
+        ("The Hurt Locker", 2008),
+        ("Slumdog Millionaire", 2008),
+        ("No Country for Old Men", 2007),
+        ("The Departed", 2006),
+        ("Crash", 2005),
+        ("Million Dollar Baby", 2004),
+        ("The Lord of the Rings: The Return of the King", 2003),
+        ("Chicago", 2002),
+        ("A Beautiful Mind", 2001),
+        ("Gladiator", 2000),
+        ("American Beauty", 1999),
+        ("Shakespeare in Love", 1998),
+        ("Titanic", 1997),
+        ("The English Patient", 1996),
+    ]
+
+    private static let emmyWinners: [(String, Int)] = [
+        ("The Pitt", 2025),
+        ("Widow's Bay", 2026),
+        ("DTF St. Louis", 2026),
+        ("The Studio", 2025),
+        ("Adolescence", 2025),
+        ("Shōgun", 2024),
+        ("Baby Reindeer", 2024),
+        ("Hacks", 2021),
+        ("Beef", 2023),
+        ("The Bear", 2022),
+        ("Succession", 2018),
+        ("The White Lotus", 2021),
+        ("Ted Lasso", 2020),
+        ("The Queen's Gambit", 2020),
+        ("The Crown", 2016),
+        ("Schitt's Creek", 2015),
+        ("Watchmen", 2019),
+        ("Chernobyl", 2019),
+        ("Fleabag", 2016),
+        ("Game of Thrones", 2011),
+        ("The Marvelous Mrs. Maisel", 2017),
+        ("Big Little Lies", 2017),
+        ("The Handmaid's Tale", 2017),
+        ("American Crime Story", 2016),
+        ("Veep", 2012),
+        ("Homeland", 2011),
+        ("Modern Family", 2009),
+        ("Breaking Bad", 2008),
+        ("Mad Men", 2007),
+    ]
+
+    private static func fetchWinners(
+        _ winners: [(String, Int)],
+        kind: String, type: String,
+        token: String, language: String, arabic: Bool)
+        async -> AwardFetch {
+        let yearKey = kind == "movie"
+            ? "primary_release_year" : "first_air_date_year"
+        var items: [MetaPreview] = []
+        var anyResponse = false
+        for (title, year) in winners {
+            if Task.isCancelled { break }
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            let query = title.addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? title
+            let path = "/search/\(kind)?query=\(query)"
+                + "&\(yearKey)=\(year)&include_adult=false"
+            guard let json = await DiscoveryService
+                    .tmdbGET(path: path, token: token,
+                             language: language),
+                  let results = json["results"]
+                    as? [[String: Any]] else { continue }
+            anyResponse = true
+            // Most-voted match, not a same-named short.
+            let best = results.max { a, b in
+                ((a["vote_count"] as? NSNumber)?.intValue ?? 0)
+                    < ((b["vote_count"] as? NSNumber)?.intValue ?? 0)
+            }
+            if let best,
+               let preview = tmdbPreview(
+                    best, type: type, arabic: arabic),
+               preview.poster != nil {
+                items.append(preview)
+            }
+        }
+        items = items.deduplicatedByTypeScopedID()
+        return AwardFetch(
+            items: items,
+            diag: items.count >= 10
+                ? "OK n=\(items.count)"
+                : (anyResponse ? "N=\(items.count)" : "NET-ERR"))
+    }
+
     private static func fetchTMDBOscarMovies(
         token: String, language: String, arabic: Bool)
         async -> AwardFetch {
-        let resolved = await resolveOscarKeywordIDs(
-            token: token)
-        guard resolved.ids.count == 1 else {
-            return AwardFetch(
-                diag: resolved.anyResponse
-                    ? "KW0" : "KW-ERR")
-        }
-        let items = await fetchAwardItems(
-            kind: "movie", type: "movie",
-            keywordIDs: resolved.ids, voteFloor: 500,
-            target: 30, maxPages: 6,
-            noFloorThreshold: 10,
+        await fetchWinners(
+            oscarWinners, kind: "movie", type: "movie",
             token: token, language: language,
             arabic: arabic)
-        return AwardFetch(
-            items: items,
-            diag: items.count >= 10
-                ? "OK n=\(items.count)"
-                    + (resolved.viaProbe ? " probe" : "")
-                : "N=\(items.count)",
-            keywordIDs: resolved.ids)
     }
 
-    /// «مسلسلات إيمي»: Outstanding Drama / Comedy /
-    /// Limited Series winners only, 30 best-rated,
-    /// refreshed daily like Oscar. If no candidate
-    /// keyword resolves exactly the row stays
-    /// hidden with a KW0 diagnostic — honest, no
-    /// substitute data.
     private static func fetchTMDBEmmySeries(
         token: String, language: String, arabic: Bool)
         async -> AwardFetch {
-        let resolved = await resolveExactKeywords(
-            names: emmyKeywordNames, token: token)
-        guard !resolved.ids.isEmpty else {
-            return AwardFetch(
-                diag: resolved.anyResponse
-                    ? "KW0" : "KW-ERR")
-        }
-        let items = await fetchAwardItems(
-            kind: "tv", type: "series",
-            keywordIDs: resolved.ids, voteFloor: 200,
-            target: 30, maxPages: 6,
-            noFloorThreshold: 10,
+        await fetchWinners(
+            emmyWinners, kind: "tv", type: "series",
             token: token, language: language,
             arabic: arabic)
-        return AwardFetch(
-            items: items,
-            diag: items.count >= 10
-                ? "OK n=\(items.count)"
-                : "N=\(items.count)",
-            keywordIDs: resolved.ids)
     }
 
     private func publishTrending(
@@ -6706,7 +6776,9 @@ private struct HomePosterRow: View {
                                 cornerRadius: wideCards
                                     ? 20
                                     : store.palette
-                                        .cardCornerRadius))
+                                        .cardCornerRadius,
+                                // Text only: no ring.
+                                glassBorder: false))
                         .focused($focus, equals: .more(
                             rowID: rowID))
                         .id("more|" + rowID)
@@ -6758,18 +6830,7 @@ private struct HomePosterRow: View {
             ? 292
             : WamdaMetrics.portraitWidth(store.settings)
                 * 1.5
-        return ZStack {
-            RoundedRectangle(
-                cornerRadius: wideCards
-                    ? 20 : store.palette.cardCornerRadius,
-                style: .continuous)
-                .fill(store.palette.surface)
-            RoundedRectangle(
-                cornerRadius: wideCards
-                    ? 20 : store.palette.cardCornerRadius,
-                style: .continuous)
-                .stroke(Color.white.opacity(0.14),
-                        lineWidth: 1)
+        return MoreTitlesFocusText {
             Text(store.tr("أعمال أكثر", "More titles"))
                 .font(WamdaTypography.font(
                     store.settings, size: 34,
@@ -7973,5 +8034,19 @@ final class FocusTrailerPreviewUIView: UIView {
         segmentStart = nil
         segmentEnd = nil
         seeking = false
+    }
+}
+
+/// Word-only «أعمال أكثر»: no box or ring. Focus shows
+/// as full brightness (plus the button style's scale).
+private struct MoreTitlesFocusText<Content: View>: View {
+    @Environment(\.isFocused) private var isFocused
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .opacity(isFocused ? 1 : 0.45)
+            .animation(.easeOut(duration: 0.15),
+                       value: isFocused)
     }
 }
