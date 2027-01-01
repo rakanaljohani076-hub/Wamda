@@ -2390,12 +2390,10 @@ enum AppSubtitles {
                   let secondClose = line[secondOpen...]
                       .firstIndex(of: "}")
             else { continue }
-            let startFrame = Double(
-                line[line.index(after: line.startIndex)
-                     ..<firstClose])
-            let endFrame = Double(
-                line[line.index(after: secondOpen)
-                     ..<secondClose])
+            let startRange = line.index(after: line.startIndex)..<firstClose
+            let endRange = line.index(after: secondOpen)..<secondClose
+            let startFrame = Double(String(line[startRange]))
+            let endFrame = Double(String(line[endRange]))
             guard let startFrame, let endFrame else { continue }
             let rawText = String(
                 line[line.index(after: secondClose)...])
@@ -4181,7 +4179,7 @@ struct AppSubtitleOverlayView: View {
             }
             index -= 1
         }
-        return active.reversed()
+        return Array(active.reversed())
     }
 
     var body: some View {
@@ -5299,10 +5297,10 @@ struct PlayerView: View {
                     },
                     subtitleSelectionName: subtitleSelectionName,
                     subtitleSelectionNonce: subtitleSelectionNonce,
-                    subtitleOffNonce: subtitleOffNonce,
-                    subtitlesExplicitlyOff: subtitleManuallyOff,
                     engineSubtitlesSuppressed:
                         addonSubtitleSelected,
+                    subtitleOffNonce: subtitleOffNonce,
+                    subtitlesExplicitlyOff: subtitleManuallyOff,
                     onSubtitleTracks: { labels, active in
                         if embeddedSubtitleLabels != labels {
                             embeddedSubtitleLabels = labels
