@@ -438,25 +438,9 @@ final class AppStore: ObservableObject {
     private static let addonRefsKeychainKey = "addons.refs"
 
     /// Durable add-on identity (see Keys.addonRefs).
-    /// `origin` is optional so pre-build-62 refs decode
-    /// as unknown (preserved by Stremio sync deletion).
     private struct AddonRef: Codable {
         var manifestURL: String
         var isEnabled: Bool
-        var origin: AddonOrigin? = nil
-    }
-
-    /// Refs are written as a timestamped envelope to ONE
-    /// authoritative store (Keychain, or defaults when
-    /// oversized). The old bare-array copies in both
-    /// stores were merged on load, which could resurrect
-    /// a deleted add-on from the stale copy — fatal to
-    /// sync deletion. Legacy bare arrays still merge
-    /// once (nothing was deletable by sync then); the
-    /// first envelope flush removes the other copy.
-    private struct AddonRefsEnvelope: Codable {
-        var savedAt: Double
-        var refs: [AddonRef]
     }
 
     init() {
@@ -531,30 +515,14 @@ final class AppStore: ObservableObject {
             loadedAddons.append(InstalledAddon(
                 manifestURL: ref.manifestURL,
                 manifest: AddonManifest(id: "", name: "Add-on"),
-                isEnabled: ref.isEnabled,
-                origin: ref.origin ?? .legacyUnknown))
+                isEnabled: ref.isEnabled))
         }
         // A ref also carries the newest enabled flag.
-        // Origin: manual wins permanently — if EITHER
-        // copy records a manual import, the add-on is
-        // manual, so a stale blob/ref pair can never
-        // demote it to sync-deletable. Otherwise a known
-        // origin in the full blob wins over a possibly
-        // stale merged legacy ref; the ref only fills
-        // in a legacy-unknown blob.
         for index in loadedAddons.indices {
             if let ref = refs.first(where: {
                 $0.manifestURL == loadedAddons[index].manifestURL
             }) {
                 loadedAddons[index].isEnabled = ref.isEnabled
-                if loadedAddons[index].origin == .manual
-                    || ref.origin == .manual {
-                    loadedAddons[index].origin = .manual
-                } else if loadedAddons[index].origin
-                    == .legacyUnknown,
-                   let refOrigin = ref.origin {
-                    loadedAddons[index].origin = refOrigin
-                }
             }
         }
         self.addons = Array(loadedAddons.prefix(100))
@@ -2156,11 +2124,6 @@ final class AppStore: ObservableObject {
 
     // MARK: Per-title offsets & viewing history
 
-    /// Legacy per-video reader, neutralized: ONLY a
-    /// value stored for this exact video counts. The
-    /// dead global `settings.subtitleOffsetMs` is never
-    /// a fallback — inheriting one offset into every
-    /// source was the inherited-delay bug.
     func subtitleOffsetMs(videoID: String) -> Int {
         activeProfile.subtitleOffsetsMs[videoID] ?? 0
     }
@@ -2508,13 +2471,9 @@ final class AppStore: ObservableObject {
 
     // MARK: Add-ons
 
-    /// Import an add-on by manifest URL. `origin` records
-    /// who owns its lifecycle: Stremio sync passes
-    /// `.stremio`; every in-Wamda paste/link path keeps
-    /// the `.manual` default and is sync-deletion-proof.
-    func importAddon(manifestURL rawURL: String,
-                     origin: AddonOrigin = .manual)
-        async throws {
+    /// Import an add-on by manifest URL. This is the working path until
+    /// Stremio/Nuvio account sync is verified and implemented.
+    func importAddon(manifestURL rawURL: String) async throws {
         let url = Self.normalizedManifestURL(rawURL)
         // Scheme/host validation: only http(s) manifest URLs
         // with a real host and no embedded credentials are
@@ -2542,21 +2501,8 @@ final class AppStore: ObservableObject {
         }) {
             // Re-import refreshes the manifest but keeps the
             // user's enabled flag (it used to silently
-            // re-enable a disabled add-on). Origin is
-            // manual-wins and permanent: a manual add-on
-            // stays manual even when Stremio sync returns
-            // its exact URL (sync adoption must not flip
-            // it to sync-deletable), and a manual re-import
-            // protects a managed/legacy add-on forever.
-            // Only a never-manual legacy/managed entry is
-            // adopted as `.stremio` by sync.
+            // re-enable a disabled add-on).
             addons[index].manifest = manifest
-            if addons[index].origin == .manual
-                || origin == .manual {
-                addons[index].origin = .manual
-            } else {
-                addons[index].origin = origin
-            }
             ensureCatalogRows(for: addons[index])
         } else {
             guard addons.count < 100 else {
@@ -2564,8 +2510,7 @@ final class AppStore: ObservableObject {
                     "وصلت حد الإضافات (100) — احذف إضافة قبل إضافة جديدة.")
             }
             let addon = InstalledAddon(
-                manifestURL: url, manifest: manifest,
-                origin: origin)
+                manifestURL: url, manifest: manifest)
             addons.append(addon)
             ensureCatalogRows(for: addon)
         }
@@ -2576,145 +2521,6 @@ final class AppStore: ObservableObject {
         // persist left a window where installing an update
         // right after adding an add-on lost the add-on.
         flushPersistence(forceRotation: true)
-    }
-
-    struct StremioSyncResult {
-        var imported = 0
-        var failed = 0
-        var removed = 0
-        /// Stale managed add-ons kept because a current
-        /// import failed: the failed URL may be the
-        /// changed-config replacement for one of them,
-        /// and deleting the working old config before
-        /// its replacement installs would strand the
-        /// viewer. They delete on the next clean sync.
-        var deletionDeferred = 0
-        var importedURLs: Set<String> = []
-    }
-
-    /// Pure reconciliation decision (simulated): which
-    /// installed add-ons a successful Stremio collection
-    /// fetch deletes. Only `.stremio`-managed entries
-    /// whose exact normalized URL Stremio no longer
-    /// returns; manual and legacy-unknown entries are
-    /// always preserved. Any failed current import
-    /// defers the post-import deletion (see
-    /// StremioSyncResult); the one exception is the
-    /// bounded cap-freeing deletion in
-    /// `syncStremioAddons`, which runs before importing
-    /// precisely so the cap cannot deadlock sync.
-    static func staleStremioAddonURLs(
-        addons: [InstalledAddon],
-        currentURLs: Set<String>,
-        failedImports: Int
-    ) -> [String] {
-        guard failedImports == 0 else { return [] }
-        return addons.filter {
-            $0.origin == .stremio
-                && !currentURLs.contains($0.manifestURL)
-        }.map(\.manifestURL)
-    }
-
-    /// Full Stremio add-on sync: import/adopt everything
-    /// the account currently returns, then delete
-    /// Stremio-managed add-ons it no longer returns
-    /// (removed there, or superseded by a changed
-    /// config URL). Call ONLY with a successfully
-    /// fetched collection — a fetch failure must never
-    /// reach here, or an outage would read as "user
-    /// removed everything". An empty successful
-    /// collection legitimately deletes every managed
-    /// add-on; manual/legacy add-ons survive either way.
-    /// Disconnecting Stremio does not call this and
-    /// deletes nothing.
-    func syncStremioAddons(
-        manifestURLs rawURLs: [String],
-        skippedCollectionEntries: Int = 0,
-        refreshStoredManifests: Bool = false
-    ) async -> StremioSyncResult {
-        var result = StremioSyncResult()
-        var seen = Set<String>()
-        let currentURLs = rawURLs
-            .map { Self.normalizedManifestURL($0) }
-            .filter { seen.insert($0).inserted }
-        let currentURLSet = Set(currentURLs)
-        // 100-cap deadlock: at the cap, importing a
-        // changed-config replacement failed (cap), the
-        // failure deferred deletion of the stale managed
-        // add-on it replaces, and every later sync hit
-        // the same wall forever. Break it BEFORE
-        // importing: this method is only called with a
-        // successfully fetched collection, so a
-        // `.stremio`-managed add-on absent from it is
-        // already known-stale — deleting just enough of
-        // those to free the needed slots does not depend
-        // on the replacement import succeeding. Safety
-        // bounds: only when no collection entry was
-        // skipped (a skipped entry might be a managed
-        // add-on's current form, so the stale set would
-        // be unproven), only `.stremio` origin (manual
-        // and legacy-unknown are never deleted here),
-        // and only as many as the cap actually blocks.
-        if skippedCollectionEntries <= 0 {
-            let installedURLs = Set(
-                addons.map { $0.manifestURL })
-            let newCount = currentURLs.filter {
-                !installedURLs.contains($0)
-            }.count
-            let freeSlots = max(0, 100 - addons.count)
-            if newCount > freeSlots {
-                let stale = Self.staleStremioAddonURLs(
-                    addons: addons,
-                    currentURLs: currentURLSet,
-                    failedImports: 0)
-                let freeing = Array(stale.prefix(
-                    newCount - freeSlots))
-                if !freeing.isEmpty {
-                    removeAddons(manifestURLs: freeing)
-                    result.removed += freeing.count
-                }
-            }
-        }
-        for url in currentURLs {
-            do {
-                try await importAddon(manifestURL: url,
-                                      origin: .stremio)
-                result.imported += 1
-                result.importedURLs.insert(url)
-            } catch {
-                result.failed += 1
-            }
-        }
-        // Skipped collection entries defer deletion
-        // exactly like failed imports: either may be
-        // the current form of a managed add-on.
-        let deletionBlockers = result.failed
-            + max(0, skippedCollectionEntries)
-        let stale = Self.staleStremioAddonURLs(
-            addons: addons,
-            currentURLs: currentURLSet,
-            failedImports: deletionBlockers)
-        if deletionBlockers > 0 {
-            result.deletionDeferred = addons.filter {
-                $0.origin == .stremio
-                    && !currentURLSet
-                        .contains($0.manifestURL)
-            }.count
-        } else if !stale.isEmpty {
-            removeAddons(manifestURLs: stale)
-            // Accumulate: cap-freeing deletions above
-            // already counted into `removed`.
-            result.removed += stale.count
-        }
-        if refreshStoredManifests {
-            // Add-ons the account did not return (manual/
-            // legacy survivors) and failed imports retry
-            // their manifest now instead of keeping a
-            // stale stored copy until next launch.
-            await refreshStoredAddonManifests(
-                excluding: result.importedURLs)
-        }
-        return result
     }
 
     /// Accept the shapes users actually paste: `stremio://…`
@@ -2754,39 +2560,21 @@ final class AppStore: ObservableObject {
     }
 
     func removeAddon(manifestURL: String) {
-        removeAddons(manifestURLs: [manifestURL])
-    }
-
-    /// Batch removal (manual delete and Stremio sync
-    /// deletion share it): add-ons, their catalog items
-    /// and Home rows in EVERY profile go together, and
-    /// one structural flush lands the deletion —
-    /// including the refs envelope that stops a stale
-    /// refs copy resurrecting them next launch.
-    private func removeAddons(manifestURLs: [String]) {
-        let removed = Set(manifestURLs)
-        guard !removed.isEmpty,
-              addons.contains(where: {
-                  removed.contains($0.manifestURL)
-              }) else { return }
-        addons.removeAll {
-            removed.contains($0.manifestURL)
-        }
+        addons.removeAll { $0.manifestURL == manifestURL }
         homeCatalogItems.removeAll {
-            $0.sourceManifestURL.map(removed.contains)
-                ?? false
+            $0.sourceManifestURL == manifestURL
         }
         tonightCatalogItems.removeAll {
-            $0.sourceManifestURL.map(removed.contains)
-                ?? false
+            $0.sourceManifestURL == manifestURL
         }
+        // Rows go from EVERY profile, not just the active one —
+        // dead rows in other profiles rendered as empty/missing
+        // Home sections (item 18).
         mutateAllProfiles { profile in
             profile.settings.homeRows.removeAll {
-                $0.addonManifestURL.map(removed.contains)
-                    ?? false
+                $0.addonManifestURL == manifestURL
             }
         }
-        AddonResponseCache.shared.clear()
         flushPersistence(forceRotation: true)
     }
 
@@ -3101,14 +2889,9 @@ final class AppStore: ObservableObject {
         settings.maxStreamSizeGB = settings.maxStreamSizeGB
             .isFinite
             ? min(max(settings.maxStreamSizeGB, 0), 500) : 0
-        // Dead legacy fields, neutralized on every
-        // sanitize (load/import/export): the global
-        // subtitle offset must never resurrect into a
-        // reader, and the legacy active provider
-        // controls nothing. Fields stay in the model
-        // only so old saves/exports still decode.
+        // Legacy global subtitle offset is intentionally
+        // neutralized: offsets are per title/file only.
         settings.subtitleOffsetMs = 0
-        settings.activeProvider = .stremio
         settings.audioOffsetMs = min(
             max(settings.audioOffsetMs, -60_000), 60_000)
         settings.defaultPlaybackSpeed = settings
@@ -3339,17 +3122,13 @@ final class AppStore: ObservableObject {
         // Account-affecting keys never import: a settings
         // file must not silently enable Trakt sync, switch
         // the debrid provider, or change the active account
-        // provider on this device. The dead legacy keys
-        // (`activeProvider`, global `subtitleOffsetMs`)
-        // likewise never import, so an old export cannot
-        // resurrect them.
+        // provider on this device.
         let accountKeys: Set<String> = [
             "traktSyncEnabled", "traktScrobbleEnabled",
             "traktPullEnabled", "traktPushWatchedEnabled",
             "traktWatchlistEnabled", "tmdbSyncEnabled",
             "debridProvider", "debridAutoResolve",
-            "activeProvider", "subtitleOffsetMs",
-            "episodeNotificationsEnabled"
+            "activeProvider", "episodeNotificationsEnabled"
         ]
         // Enum-typed string fields: an unknown raw value
         // would decode through the tolerant decoder as the
@@ -3738,26 +3517,14 @@ final class AppStore: ObservableObject {
         // URLs) fall back to defaults rather than failing.
         var refsOK = true
         var refsChanged = false
-        // Content signature (bare refs) decides "changed";
-        // the stored payload is a timestamped envelope in
-        // ONE authoritative store. Writing defaults must
-        // also drop the Keychain copy (and vice versa):
-        // merging two stores on load resurrected deleted
-        // add-ons from whichever copy was stale.
-        let refsContent = addons.prefix(100).map {
-            AddonRef(manifestURL: $0.manifestURL,
-                     isEnabled: $0.isEnabled,
-                     origin: $0.origin)
-        }
-        if let signature = try? JSONEncoder()
-            .encode(refsContent),
-           let refsData = try? JSONEncoder().encode(
-            AddonRefsEnvelope(
-                savedAt: Date().timeIntervalSince1970,
-                refs: refsContent)),
+        if let refsData = try? JSONEncoder().encode(
+            addons.prefix(100).map {
+                AddonRef(manifestURL: $0.manifestURL,
+                         isEnabled: $0.isEnabled)
+            }),
            let refsText = String(data: refsData,
                                  encoding: .utf8) {
-            if signature == lastFlushedRefsData,
+            if refsData == lastFlushedRefsData,
                !forceRotation {
                 // Refs already verified in the Keychain /
                 // defaults by an earlier flush; rewriting
@@ -3770,20 +3537,14 @@ final class AppStore: ObservableObject {
                 defaults.removeObject(forKey: Keys.addonRefs)
                 refsOK = true
                 refsChanged = true
-                lastFlushedRefsData = signature
+                lastFlushedRefsData = refsData
             } else {
                 defaults.set(refsData, forKey: Keys.addonRefs)
                 refsOK = defaults.data(forKey: Keys.addonRefs)
                     == refsData
                 if refsOK {
-                    // Defaults is authoritative now; the
-                    // stale Keychain copy must not merge
-                    // back. (Load also prefers the newest
-                    // envelope if this delete fails.)
-                    _ = KeychainStore.delete(
-                        Self.addonRefsKeychainKey)
                     refsChanged = true
-                    lastFlushedRefsData = signature
+                    lastFlushedRefsData = refsData
                 }
             }
         } else {
@@ -3874,17 +3635,6 @@ final class AppStore: ObservableObject {
         updateActiveProfile { profile in
             profile.hiddenContinue[type.lowercased() + "|" + metaID]
                 = Date().timeIntervalSince1970
-        }
-        publishTopShelf(force: true)
-    }
-
-    func hideFromContinueWatching(aliases: [String]) {
-        guard !isGuestMode, !aliases.isEmpty else { return }
-        let now = Date().timeIntervalSince1970
-        updateActiveProfile { profile in
-            for key in aliases {
-                profile.hiddenContinue[key] = now
-            }
         }
         publishTopShelf(force: true)
     }
@@ -4283,32 +4033,20 @@ final class AppStore: ObservableObject {
     }
 
     private static func loadAddonRefs() -> [AddonRef] {
-        // Envelope copies (build 62+): the NEWEST one is
-        // authoritative and the other store is ignored —
-        // merging resurrected sync-deleted add-ons from
-        // the stale copy. Legacy bare arrays (pre-62,
-        // when sync never deleted) still merge once so
-        // no add-on is lost in migration; the first
-        // envelope flush then removes the other copy.
-        // Each source decodes per-entry: one malformed
-        // ref must not lose the rest.
-        func decodeRefs(_ data: Data?)
-            -> (savedAt: Double?, refs: [AddonRef]) {
+        // Keychain copy first (current home), defaults copy
+        // merged after (legacy / oversized fallback). Each
+        // source decodes per-entry: one malformed ref must
+        // not lose the rest.
+        func decodeRefs(_ data: Data?) -> [AddonRef] {
             guard let data, data.count <= 512_000 else {
-                return (nil, [])
-            }
-            if let envelope = try? JSONDecoder().decode(
-                AddonRefsEnvelope.self, from: data) {
-                return (envelope.savedAt, envelope.refs)
+                return []
             }
             if let refs = try? JSONDecoder().decode(
                 [AddonRef].self, from: data) {
-                return (nil, refs)
+                return refs
             }
             guard let array = try? JSONSerialization.jsonObject(
-                    with: data) as? [Any] else {
-                return (nil, [])
-            }
+                    with: data) as? [Any] else { return [] }
             var result: [AddonRef] = []
             for entry in array.prefix(200) {
                 guard let object = entry as? [String: Any],
@@ -4317,31 +4055,17 @@ final class AppStore: ObservableObject {
                 result.append(AddonRef(
                     manifestURL: url,
                     isEnabled: object["isEnabled"] as? Bool
-                        ?? true,
-                    origin: (object["origin"] as? String)
-                        .flatMap(AddonOrigin.init(rawValue:))))
+                        ?? true))
             }
-            return (nil, result)
+            return result
         }
-        let keychain = decodeRefs(KeychainStore.load(
-            addonRefsKeychainKey).map { Data($0.utf8) })
-        let defaultsCopy = decodeRefs(
-            UserDefaults.standard.data(
-                forKey: Keys.addonRefs))
-        let chosen: [AddonRef]
-        switch (keychain.savedAt, defaultsCopy.savedAt) {
-        case let (.some(k), .some(d)):
-            chosen = k >= d ? keychain.refs
-                : defaultsCopy.refs
-        case (.some, .none):
-            chosen = keychain.refs
-        case (.none, .some):
-            chosen = defaultsCopy.refs
-        case (.none, .none):
-            chosen = keychain.refs + defaultsCopy.refs
-        }
+        let keychainData = KeychainStore.load(
+            addonRefsKeychainKey).map { Data($0.utf8) }
+        let defaultsData = UserDefaults.standard.data(
+            forKey: Keys.addonRefs)
         var seen = Set<String>()
-        return Array(chosen.filter {
+        return Array((decodeRefs(keychainData)
+            + decodeRefs(defaultsData)).filter {
             SecretRedactor.isAcceptableWebURL($0.manifestURL)
                 && seen.insert($0.manifestURL).inserted
         }.prefix(100))
@@ -4566,10 +4290,7 @@ final class AppStore: ObservableObject {
     }
 
     func rememberServer(metaID: String, addonName: String,
-                        info: StreamInfo, subtitleLanguage: String?,
-                        stream: AddonStream? = nil,
-                        seasonEpisode: String? = nil,
-                        alternateMetaID: String? = nil) {
+                        info: StreamInfo, subtitleLanguage: String?) {
         guard !isGuestMode else { return }
         updateActiveProfile { profile in
             if profile.serverMemory[metaID] == nil,
@@ -4579,14 +4300,8 @@ final class AppStore: ObservableObject {
                })?.key {
                 profile.serverMemory.removeValue(forKey: oldest)
             }
-            // Alias key may hold the subtitle choice when
-            // the primary key does not (preview id vs IMDb
-            // id forms) — never overwrite it with empty.
             let previous = profile.serverMemory[metaID]
-                ?? alternateMetaID.flatMap {
-                    profile.serverMemory[$0]
-                }
-            let memory = ServerMemory(
+            profile.serverMemory[metaID] = ServerMemory(
                 signature: StreamRanker.signature(
                     addonName: addonName, info: info),
                 addonName: addonName,
@@ -4595,27 +4310,7 @@ final class AppStore: ObservableObject {
                 subtitleLanguage: subtitleLanguage
                     ?? previous?.subtitleLanguage,
                 subtitleURL: previous?.subtitleURL,
-                subtitleLabel: previous?.subtitleLabel,
-                lastBingeGroup: stream?.behaviorHints?
-                    .bingeGroup,
-                lastInfoHash: stream?.infoHash?.lowercased(),
-                lastFileIdx: stream?.fileIdx,
-                lastStreamName: stream.map {
-                    [$0.name, $0.title, $0.description]
-                        .compactMap { $0 }
-                        .joined(separator: "|")
-                        .lowercased()
-                },
-                lastSizeGB: info.sizeGB,
-                lastSeasonEpisode: seasonEpisode,
-                subtitleMode: previous?.subtitleMode,
-                subtitleEmbeddedLabel:
-                    previous?.subtitleEmbeddedLabel)
-            profile.serverMemory[metaID] = memory
-            if let alternateMetaID,
-               alternateMetaID != metaID {
-                profile.serverMemory[alternateMetaID] = memory
-            }
+                subtitleLabel: previous?.subtitleLabel)
         }
     }
 
@@ -4668,162 +4363,43 @@ final class AppStore: ObservableObject {
 
     /// Remember the chosen subtitle file for a title (server memory),
     /// preserving any remembered server signature.
-    ///
-    /// Build 62 state rules:
-    /// - A file choice writes URL/label/language/mode to
-    ///   the exact (per-episode) key AND every alias form
-    ///   of it (preview-id vs IMDb-id), and the LANGUAGE
-    ///   to the show key too, so the next episode and the
-    ///   other ID form restore the same choice.
-    /// - `mode` "embedded"/"off" (subtitle nil) persists
-    ///   the explicit state instead of looking automatic.
-    /// - Automatic (subtitle nil, no mode) clears the
-    ///   manual file from show + per-episode + alias keys
-    ///   and marks existing entries "automatic"; it never
-    ///   creates an empty ServerMemory just to clear.
-    func rememberSubtitleChoice(
-        metaID: String,
-        subtitle: AddonSubtitle?,
-        mode: String? = nil,
-        embeddedLabel: String? = nil,
-        language: String? = nil,
-        alternateMetaIDs: [String] = []
-    ) {
+    func rememberSubtitleChoice(metaID: String,
+                                subtitle: AddonSubtitle?) {
         guard !isGuestMode else { return }
-        // Exact keys: primary + alias forms, deduped.
-        var exactKeys: [String] = []
-        for key in [metaID] + alternateMetaIDs
-        where !key.isEmpty && !exactKeys.contains(key) {
-            exactKeys.append(key)
-        }
-        // Show keys: the part before "|" of each exact key.
-        var showKeys: [String] = []
-        for key in exactKeys {
-            let base = key.split(separator: "|")
-                .first.map(String.init) ?? key
-            if !showKeys.contains(base) {
-                showKeys.append(base)
-            }
-        }
-        let now = Date().timeIntervalSince1970
-        // Keys that may need a fresh entry, per branch;
-        // automatic creates none.
-        let showOnlyKeys = showKeys.filter {
-            !exactKeys.contains($0)
-        }
-        let keysToEnsure: [String]
-        if subtitle != nil {
-            keysToEnsure = exactKeys + showOnlyKeys
-        } else if mode == "embedded" || mode == "off" {
-            keysToEnsure = exactKeys
-                + ((language?.isEmpty == false)
-                    ? showOnlyKeys : [])
-        } else {
-            keysToEnsure = []
-        }
         updateActiveProfile { profile in
-            for key in keysToEnsure
-            where profile.serverMemory[key] == nil {
-                if profile.serverMemory.count >= 500,
-                   let oldest = profile.serverMemory
-                       .filter({ !exactKeys.contains($0.key) })
-                       .min(by: {
-                           $0.value.updatedAt
-                               < $1.value.updatedAt
-                       })?.key {
-                    profile.serverMemory.removeValue(
-                        forKey: oldest)
-                }
-                profile.serverMemory[key] = ServerMemory(
-                    signature: "", addonName: "")
-            }
-            if let subtitle {
-                for key in exactKeys {
-                    profile.serverMemory[key]?.subtitleURL =
-                        subtitle.url
-                    profile.serverMemory[key]?.subtitleLabel =
-                        subtitle.pickerLabel
-                    profile.serverMemory[key]?
-                        .subtitleLanguage = subtitle.lang
-                    profile.serverMemory[key]?.subtitleMode =
-                        "file"
-                    profile.serverMemory[key]?
-                        .subtitleEmbeddedLabel = nil
-                    profile.serverMemory[key]?.updatedAt = now
-                }
-                // Language also on the show key: the next
-                // episode's automatic pick reads it there.
-                for key in showOnlyKeys {
-                    profile.serverMemory[key]?
-                        .subtitleLanguage = subtitle.lang
-                    profile.serverMemory[key]?.updatedAt = now
-                }
-                return
-            }
-            if mode == "embedded" || mode == "off" {
-                for key in exactKeys {
+            // Build 48: «تلقائي» clears the manual file
+            // from BOTH keys — the show key the player
+            // wrote and every per-episode key the sources
+            // page wrote (and vice versa) — so returning
+            // to the episode never resurrects the manual
+            // file after automatic was chosen anywhere.
+            if subtitle == nil {
+                let base = metaID.split(separator: "|")
+                    .first.map(String.init) ?? metaID
+                for key in Array(profile.serverMemory.keys)
+                where key == base
+                    || key.hasPrefix(base + "|") {
                     profile.serverMemory[key]?.subtitleURL = nil
-                    profile.serverMemory[key]?
-                        .subtitleLabel = nil
-                    profile.serverMemory[key]?.subtitleMode =
-                        mode
-                    profile.serverMemory[key]?
-                        .subtitleEmbeddedLabel =
-                        mode == "embedded"
-                            ? embeddedLabel : nil
-                    if let language, !language.isEmpty {
-                        profile.serverMemory[key]?
-                            .subtitleLanguage = language
-                    }
-                    profile.serverMemory[key]?.updatedAt = now
+                    profile.serverMemory[key]?.subtitleLabel = nil
+                    profile.serverMemory[key]?.subtitleLanguage = nil
                 }
-                if let language, !language.isEmpty {
-                    for key in showOnlyKeys {
-                        profile.serverMemory[key]?
-                            .subtitleLanguage = language
-                        profile.serverMemory[key]?
-                            .updatedAt = now
-                    }
-                }
-                return
             }
-            // Automatic: clear existing entries only —
-            // show key, every per-episode key under it,
-            // and the same for each alias base. No entry
-            // is created for a title that had none.
-            for key in Array(profile.serverMemory.keys)
-            where showKeys.contains(key)
-                || showKeys.contains(where: {
-                    key.hasPrefix($0 + "|")
-                }) {
-                profile.serverMemory[key]?.subtitleURL = nil
-                profile.serverMemory[key]?.subtitleLabel = nil
-                profile.serverMemory[key]?
-                    .subtitleLanguage = nil
-                profile.serverMemory[key]?.subtitleMode =
-                    "automatic"
-                profile.serverMemory[key]?
-                    .subtitleEmbeddedLabel = nil
-                profile.serverMemory[key]?.updatedAt = now
+            if profile.serverMemory[metaID] == nil,
+               profile.serverMemory.count >= 500,
+               let oldest = profile.serverMemory.min(by: {
+                   $0.value.updatedAt < $1.value.updatedAt
+               })?.key {
+                profile.serverMemory.removeValue(forKey: oldest)
             }
+            var memory = profile.serverMemory[metaID]
+                ?? ServerMemory(signature: "", addonName: "")
+            memory.subtitleURL = subtitle?.url
+            memory.subtitleLabel = subtitle?.pickerLabel
+            memory.subtitleLanguage = subtitle?.lang
+                ?? memory.subtitleLanguage
+            memory.updatedAt = Date().timeIntervalSince1970
+            profile.serverMemory[metaID] = memory
         }
-    }
-
-    /// Persist an explicit embedded/off subtitle state
-    /// (player wiring): same memory rules as a file
-    /// choice, without a file URL to resurrect.
-    func rememberSubtitleMode(
-        metaID: String,
-        mode: String,
-        embeddedLabel: String? = nil,
-        language: String? = nil,
-        alternateMetaIDs: [String] = []
-    ) {
-        rememberSubtitleChoice(
-            metaID: metaID, subtitle: nil, mode: mode,
-            embeddedLabel: embeddedLabel,
-            language: language,
-            alternateMetaIDs: alternateMetaIDs)
     }
 
     /// Averaged mark update: first sample sets the mark, later

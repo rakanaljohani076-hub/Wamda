@@ -1007,8 +1007,7 @@ struct SettingsView: View {
         "profiles.newProfileName", "addons.manifestField",
         "sync.traktClientID", "sync.tmdbField",
         "extras.currentPinField", "extras.pinField",
-        "appearance.customAccentField",
-        "accounts.stremioEmail"
+        "appearance.customAccentField"
     ]
 
     @MainActor
@@ -1047,19 +1046,6 @@ struct SettingsView: View {
             return store.settings.skipRecapEnabled
         case "extras.popup.skipOutroMode":
             return store.settings.skipOutroEnabled
-        // Rows removed in build 62 (dead settings): a
-        // remembered ID from an older build must fall
-        // back to the section's first row, not claim
-        // focus on a row that no longer mounts.
-        case "accounts.popup.activeProvider",
-             "extras.popup.subtitleOffset":
-            return false
-        case "accounts.stremioEmail":
-            if case .connected = StremioAccountService()
-                .state {
-                return false
-            }
-            return true
         default:
             return true
         }
@@ -1153,13 +1139,7 @@ struct SettingsView: View {
         case .playback: return "playback.popup.player"
         case .extras: return "extras.popup.streamSort"
         case .sync: return "sync.row.Trakt Sync"
-        case .accounts:
-            // Sync/Connect button: always mounted and
-            // focusable in both states (Connect validates
-            // on press instead of disabling, so entry
-            // focus never lands on the email field and
-            // pops the keyboard unasked).
-            return "accounts.stremioPrimary"
+        case .accounts: return "accounts.popup.activeProvider"
         // First add-on's toggle, never the manifest text
         // field; no add-ons = stay on the sidebar.
         case .addons:
@@ -2227,38 +2207,35 @@ struct SettingsView: View {
             let _ = accountRefreshTick
             sectionTitle("تسجيل الدخول والحسابات", "Sign-In & Accounts")
 
-            // No "active account" picker (build 62): it
-            // controlled nothing — Stremio syncs from its
-            // own section below and Nuvio has no account
-            // API — so the dead choice is removed rather
-            // than left pretending to switch sync.
+            popupRow("الحساب النشط", "Active Account",
+                     value: store.settings.activeProvider.label,
+                     description: ("الحساب اللي تُزامَن إضافاته مع Wamda.",
+                                   "The account whose add-ons sync with Wamda."),
+                     popup: .activeProvider)
 
             // MARK: Stremio — real login (official api.strem.io)
             subheader("حساب Stremio", "Stremio Account")
             let stremioState = StremioAccountService().state
             switch stremioState {
             case .connected(let label):
-                note("مرتبط بحساب \(label). المزامنة تستورد إضافات حسابك الحالية وتحذف الإضافات اللي حذفتها أو غيّرت إعدادها في Stremio؛ الإضافات اللي أضفتها يدوياً في ومضة تبقى، وإضافات ما قبل ذا التحديث (مصدرها غير مسجل) تبقى لين تحذفها يدوياً.",
-                     "Connected as \(label). Sync imports your current account add-ons and removes add-ons you deleted or reconfigured in Stremio; add-ons you added manually in Wamda stay, and pre-update add-ons (origin unrecorded) stay until you remove them manually.")
+                note("مرتبط بحساب \(label). تقدر تستورد مجموعة إضافات حسابك الآن، وكل إضافة تنضاف برابط manifest الخاص فيها.",
+                     "Connected as \(label). Import your account add-on collection now; each add-on is added by its manifest URL.")
                 HStack(spacing: 24) {
                     Button(isStremioBusy
-                           ? store.tr("جارٍ المزامنة…", "Syncing…")
-                           : store.tr("مزامنة إضافات حسابي", "Sync My Add-ons")) {
+                           ? store.tr("جارٍ الاستيراد…", "Importing…")
+                           : store.tr("استيراد إضافات حسابي", "Import My Add-ons")) {
                         guard !isStremioBusy else { return }
                         Task { await importStremioAddons() }
                     }
-                    .focused($contentFocus,
-                             equals: "accounts.stremioPrimary")
-                    .id("accounts.stremioPrimary")
                     Button(store.tr("فصل الحساب", "Disconnect"),
                            role: .destructive) {
                         Task {
                             await StremioAccountService().logout()
                             accountRefreshTick += 1
-                            claimContentFocus("accounts.stremioPrimary")
+                            claimContentFocus("accounts.popup.activeProvider")
                             statusMessage = store.tr(
-                                "تم فصل حساب Stremio — إضافاتك تبقى كما هي",
-                                "Stremio disconnected — your add-ons stay as they are")
+                                "تم فصل حساب Stremio",
+                                "Stremio account disconnected")
                         }
                     }
                 }
@@ -2271,9 +2248,6 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity)
                         .textContentType(.emailAddress)
                         .autocorrectionDisabled()
-                        .focused($contentFocus,
-                                 equals: "accounts.stremioEmail")
-                        .id("accounts.stremioEmail")
                     SecureField(store.tr("كلمة المرور", "Password"),
                                 text: $stremioPasswordInput)
                         .frame(maxWidth: .infinity)
@@ -2283,9 +2257,9 @@ struct SettingsView: View {
                        : store.tr("ربط حساب Stremio", "Connect Stremio")) {
                     Task { await connectStremio() }
                 }
-                .focused($contentFocus,
-                         equals: "accounts.stremioPrimary")
-                .id("accounts.stremioPrimary")
+                .disabled(stremioEmailInput.trimmingCharacters(
+                              in: .whitespaces).isEmpty
+                          || stremioPasswordInput.isEmpty)
             }
 
             // MARK: Nuvio — honest explanation, never a dead button
@@ -2333,15 +2307,6 @@ struct SettingsView: View {
     @MainActor
     private func connectStremio() async {
         guard !isStremioBusy else { return }
-        guard !stremioEmailInput.trimmingCharacters(
-                in: .whitespaces).isEmpty,
-              !stremioPasswordInput.isEmpty else {
-            statusMessage = store.tr(
-                "عبّي البريد الإلكتروني وكلمة المرور أولاً",
-                "Enter your email and password first")
-            claimContentFocus("accounts.stremioEmail")
-            return
-        }
         isStremioBusy = true
         defer { isStremioBusy = false }
         do {
@@ -2349,7 +2314,7 @@ struct SettingsView: View {
                 email: stremioEmailInput, password: stremioPasswordInput)
             stremioPasswordInput = ""
             accountRefreshTick += 1
-            claimContentFocus("accounts.stremioPrimary")
+            claimContentFocus("accounts.popup.activeProvider")
             statusMessage = store.tr(
                 "تم ربط Stremio: \(label) — جارٍ استيراد إضافاتك…",
                 "Stremio connected: \(label) — importing your add-ons…")
@@ -2365,35 +2330,35 @@ struct SettingsView: View {
         isStremioBusy = true
         defer { isStremioBusy = false }
         do {
-            // Fetch first, reconcile only on success:
-            // a failed fetch throws before this point and
-            // deletes nothing. Sync imports/adopts the
-            // current collection, deletes Stremio-managed
-            // add-ons removed/reconfigured there, keeps
-            // manual/legacy add-ons, and refreshes the
-            // survivors' stored manifests (build 47).
-            let collection = try await StremioAccountService()
-                .fetchAddonCollection()
-            let result = await store.syncStremioAddons(
-                manifestURLs: collection.manifestURLs,
-                skippedCollectionEntries:
-                    collection.skippedEntries,
-                refreshStoredManifests: true)
+            let urls = try await StremioAccountService()
+                .fetchAddonManifestURLs()
+            var imported = 0
+            var failed = 0
+            var importedURLs: Set<String> = []
+            for url in urls {
+                do {
+                    try await store.importAddon(manifestURL: url)
+                    imported += 1
+                    importedURLs.insert(
+                        AppStore.normalizedManifestURL(url))
+                } catch {
+                    failed += 1
+                }
+            }
+            // Build 47: sync refreshes stored manifests
+            // too — add-ons the account did not return,
+            // and ones whose import fetch just failed,
+            // re-fetch their manifest now instead of
+            // keeping a stale stored copy (types/
+            // idPrefixes/resources) until next launch.
+            // Just-imported add-ons are already fresh.
+            await store.refreshStoredAddonManifests(
+                excluding: importedURLs)
             statusMessage = store.tr(
-                "زامنّا \(result.imported) إضافة من حساب Stremio" +
-                    (result.removed > 0
-                        ? "، وحذفنا \(result.removed) ما عادت في حسابك" : "") +
-                    (result.failed > 0
-                        ? "، وتعذّر استيراد \(result.failed)" : "") +
-                    (result.deletionDeferred > 0
-                        ? "، وتأجل حذف \(result.deletionDeferred) لين تنجح كل الاستيرادات" : ""),
-                "Synced \(result.imported) add-ons from Stremio" +
-                    (result.removed > 0
-                        ? ", removed \(result.removed) no longer in your account" : "") +
-                    (result.failed > 0
-                        ? ", \(result.failed) failed" : "") +
-                    (result.deletionDeferred > 0
-                        ? ", deletion of \(result.deletionDeferred) deferred until every import succeeds" : ""))
+                "استوردنا \(imported) إضافة من حساب Stremio" +
+                    (failed > 0 ? "، وتعذّر استيراد \(failed)" : ""),
+                "Imported \(imported) add-ons from Stremio" +
+                    (failed > 0 ? ", \(failed) failed" : ""))
         } catch {
             statusMessage = error.localizedDescription
         }
@@ -2732,13 +2697,13 @@ struct SettingsView: View {
             syncStatusRow(
                 title: "Stremio",
                 detail: store.tr(
-                    "مزامنة الإضافات فقط (المكتبة ما تتزامن): \(accountStateText(AccountServices.service(for: .stremio).state))",
-                    "Add-on sync only (library does not sync): \(accountStateText(AccountServices.service(for: .stremio).state))"))
+                    "مزامنة الإضافات والمكتبة: \(accountStateText(AccountServices.service(for: .stremio).state))",
+                    "Add-on & library sync: \(accountStateText(AccountServices.service(for: .stremio).state))"))
             syncStatusRow(
                 title: "Nuvio",
                 detail: store.tr(
-                    "ما له واجهة حسابات عامة — الإضافات تنضاف برابط manifest من قسم الإضافات",
-                    "No public account API — add-ons are added by manifest link in the Add-ons section"))
+                    "مزامنة الإضافات والمكتبة: \(accountStateText(AccountServices.service(for: .nuvio).state))",
+                    "Add-on & library sync: \(accountStateText(AccountServices.service(for: .nuvio).state))"))
             syncStatusRow(
                 title: store.tr("آخر مزامنة Trakt", "Last Trakt Sync"),
                 detail: trakt.lastSyncDate.map {
@@ -2756,6 +2721,10 @@ struct SettingsView: View {
                 if trakt.isSyncing {
                     ProgressView()
                 }
+                Text(store.tr(
+                    "الحساب النشط للمزامنة: \(store.settings.activeProvider.label) (يُبدَّل من قسم تسجيل الدخول تحت)",
+                    "Active sync account: \(store.settings.activeProvider.label) (switch it in the sign-in section below)"))
+                    .foregroundColor(store.palette.secondaryText)
             }
 
             row("مزامنة Trakt", "Trakt Sync") {
@@ -2979,18 +2948,12 @@ struct SettingsView: View {
                 "Smart Play on the detail page picks the best stream by these preferences plus preferred audio language and quality, with badges explaining the pick."))
                 .foregroundColor(store.palette.secondaryText)
 
-            // No default subtitle offset (build 62): a
-            // global value seeding every source was the
-            // inherited-delay bug, so the dead setting is
-            // removed. Offsets live per exact subtitle
-            // source in the player; embedded tracks are
-            // never offset.
             popupRow("إزاحة الصوت الافتراضية", "Default Audio Offset",
                      value: offsetLabel(store.settings.audioOffsetMs),
                      popup: .audioOffset)
             Text(store.tr(
-                "إزاحة الترجمة تُضبط من أدوات المشغّل وتُحفظ لنفس مصدر الترجمة بالضبط، والمدمجة ما تنزاح أبداً. إزاحة الصوت الافتراضية تشتغل في مشغّل الريمكس؛ المشغّل السريع (Apple) ما يدعم تأخير الصوت.",
-                "Subtitle offset is set in the player tools and saved for that exact subtitle source; embedded tracks are never offset. The default audio offset works in the remux player; the fast Apple player cannot delay audio."))
+                "الإزاحة لكل عنوان تُضبط من أدوات المشغّل وتُحفظ له. إزاحة الصوت والترجمة المدمجة تشتغل في مشغّل الريمكس؛ المشغّل السريع (Apple) ما يدعم تأخير الصوت.",
+                "Per-title offsets are set in the player tools and saved per title. Audio and embedded-subtitle offsets work in the remux player; the fast Apple player cannot delay audio."))
                 .foregroundColor(store.palette.secondaryText)
 
             row("إظهار إحصائيات التشغيل", "Playback Stats Overlay") {
@@ -3808,6 +3771,7 @@ enum SettingsPopup: String, Identifiable {
     case detailLayout, subtitleColor, subtitlePosition
     case player, quality, contentQuality, contentHDR, audioLanguage, subtitleLanguage
     case buffer, audioOutput, audioCodec, subtitleFormat
+    case activeProvider
     case streamSort, maxStreamSize, audioOffset
     case playbackSpeed, skipIntroMode, skipRecapMode, skipOutroMode
     case autoMinQuality, autoMaxQuality, autoHDR, kidsCertification
@@ -4709,6 +4673,18 @@ extension SettingsView {
                             selected: store.settings.subtitleFormat
                                 == format) {
                             store.settings.subtitleFormat = format
+                        }
+                    })
+            })
+        case .activeProvider:
+            return AnyView(Group {
+                choicePopup("الحساب النشط", "Active Account",
+                    AccountProvider.allCases.map { provider in
+                        SettingsChoice(
+                            title: provider.label,
+                            selected: store.settings.activeProvider
+                                == provider) {
+                            store.settings.activeProvider = provider
                         }
                     })
             })

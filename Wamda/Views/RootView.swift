@@ -1159,8 +1159,6 @@ struct RootView: View {
     private var diagTrailerCode = ""
     @AppStorage("wamdaDiagContinue")
     private var diagContinueCode = ""
-    @AppStorage("wamdaDiagAwards")
-    private var diagAwardsCode = ""
     /// Title/detail page on screen: the clock hides there and
     /// ONLY there. A COUNT, not a Bool: similar titles stack
     /// a second DetailView over the first, and appear/
@@ -1538,9 +1536,6 @@ struct RootView: View {
                     Text("continue: "
                         + (diagContinueCode.isEmpty
                             ? "-" : diagContinueCode))
-                    Text("awards: "
-                        + (diagAwardsCode.isEmpty
-                            ? "-" : diagAwardsCode))
                 }
                 .font(.system(size: 20, design: .monospaced))
                 .foregroundColor(.white)
