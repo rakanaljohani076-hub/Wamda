@@ -946,26 +946,162 @@ struct AddonClient {
         return "error"
     }
 
+    /// Canonical subtitle language family: "ar" / "en" /
+    /// the lowercased base code. ar/ara/arabic and
+    /// en/eng/english are one family; regional variants
+    /// (ar-SA, en_US) reduce to their base.
+    static func subtitleLanguageFamily(
+        _ lang: String) -> String {
+        let base = lang.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+            .split(whereSeparator: { $0 == "-" || $0 == "_" })
+            .first.map(String.init) ?? ""
+        switch base {
+        case "ar", "ara", "arabic", "العربية", "عربي":
+            return "ar"
+        case "en", "eng", "english":
+            return "en"
+        default:
+            return base
+        }
+    }
+
+    /// Per-language quotas before the cap, Arabic first:
+    /// a plain ar+en prefix let a flood of English (or
+    /// other-language) files listed first crowd every
+    /// Arabic file past the cap, and a flood of Arabic
+    /// could likewise starve the English reference.
+    /// Arabic is guaranteed two thirds of the cap and
+    /// English the remaining third; whichever quota goes
+    /// unused flows first to extra Arabic, then extra
+    /// English, then other languages. Input order is
+    /// kept inside each language group, and the result
+    /// is grouped Arabic, English, others.
+    static func cappedSubtitles(
+        _ subs: [AddonSubtitle], cap: Int
+    ) -> [AddonSubtitle] {
+        guard cap > 0 else { return [] }
+        var arabic: [AddonSubtitle] = []
+        var english: [AddonSubtitle] = []
+        var others: [AddonSubtitle] = []
+        for sub in subs {
+            switch subtitleLanguageFamily(sub.lang) {
+            case "ar": arabic.append(sub)
+            case "en": english.append(sub)
+            default: others.append(sub)
+            }
+        }
+        // cap 1: the single slot is Arabic's (English
+        // still fills it when no Arabic exists, via the
+        // leftover flow below).
+        var arabicQuota = max(1, cap * 2 / 3)
+        if cap >= 2 {
+            arabicQuota = min(arabicQuota, cap - 1)
+        }
+        let englishQuota = cap - arabicQuota
+        var result: [AddonSubtitle] = []
+        result.append(contentsOf: arabic.prefix(arabicQuota))
+        result.append(contentsOf: english.prefix(englishQuota))
+        // Unused quota: extra Arabic first, then extra
+        // English, then other languages.
+        if result.count < cap {
+            result.append(contentsOf: arabic
+                .dropFirst(arabicQuota)
+                .prefix(cap - result.count))
+        }
+        if result.count < cap {
+            result.append(contentsOf: english
+                .dropFirst(englishQuota)
+                .prefix(cap - result.count))
+        }
+        if result.count < cap {
+            result.append(contentsOf: others
+                .prefix(cap - result.count))
+        }
+        return result
+    }
+
+    /// Resolve a subtitle URL against the add-on base:
+    /// protocol-relative and relative URLs (dropped
+    /// outright before) resolve, spaces percent-encode,
+    /// and only absolute http(s) with a host survives.
+    static func resolvedSubtitleURL(
+        _ raw: String, baseURL: String) -> String? {
+        let trimmed = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "%20")
+        guard !trimmed.isEmpty else { return nil }
+        let base = baseURL.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let candidate: String
+        if trimmed.hasPrefix("//") {
+            let baseScheme = URL(string: base)?
+                .scheme?.lowercased()
+            let scheme = (baseScheme == "http"
+                || baseScheme == "https")
+                ? baseScheme! : "https"
+            candidate = scheme + ":" + trimmed
+        } else if let parsed = URL(string: trimmed),
+                  let scheme = parsed.scheme?.lowercased(),
+                  !scheme.isEmpty {
+            // Absolute URL: http(s) only, checked below.
+            candidate = trimmed
+        } else {
+            // Relative: resolve against the base as a
+            // directory (trailing slash), so "subs/a.srt"
+            // lands under the config path and "/subs/a.srt"
+            // at the host root.
+            let directoryBase = base.hasSuffix("/")
+                ? base : base + "/"
+            guard let baseParsed = URL(string: directoryBase),
+                  let resolved = URL(
+                      string: trimmed,
+                      relativeTo: baseParsed)?.absoluteString
+            else { return nil }
+            candidate = resolved
+        }
+        // Embedded credentials (user[:password]@host) are
+        // rejected outright: a subtitle URL is fetched,
+        // cached, persisted in choices/diagnostics and
+        // handed to the player, none of which may carry
+        // or leak a credential. This also covers
+        // protocol-relative and relative forms resolving
+        // against a credential-bearing base.
+        guard let parsed = URL(string: candidate),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host, !host.isEmpty,
+              parsed.user == nil, parsed.password == nil
+        else { return nil }
+        return candidate
+    }
+
     func subtitles(
         addon: InstalledAddon,
         type: String,
         id: String,
-        extra: [String: String] = [:]
+        extra: [String: String] = [:],
+        manifestLanguageOverride: String? = nil
     ) async throws -> [AddonSubtitle] {
         let url = resourceURL(
             addon: addon, resource: "subtitles",
-            type: type, id: id, extra: extra)
+            type: AddonResource.canonicalType(type),
+            id: id, extra: extra,
+            manifestLanguageOverride:
+                manifestLanguageOverride)
         let response: SubtitlesResponse = try await get(
             url, timeout: 12, maxBytes: 4_000_000)
-        return Array(response.subtitles.lazy.filter { sub in
-            guard let parsed = URL(string: sub.url
-                    .trimmingCharacters(in: .whitespaces)),
-                  let scheme = parsed.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = parsed.host, !host.isEmpty
-            else { return false }
-            return true
-        }.prefix(300))
+        let resolved: [AddonSubtitle] =
+            response.subtitles.compactMap { sub in
+                guard let resolvedURL = Self
+                    .resolvedSubtitleURL(
+                        sub.url, baseURL: addon.baseURL)
+                else { return nil }
+                var copy = sub
+                copy.url = resolvedURL
+                return copy
+            }
+        return Self.cappedSubtitles(resolved, cap: 300)
     }
 
     // MARK: Aggregation helpers
@@ -1321,45 +1457,179 @@ struct AddonClient {
         }
     }
 
+    /// `englishReference` is the ONLY switch for
+    /// English-reference mode (the player's explicit
+    /// re-query for a sync reference). It is never
+    /// inferred from `preferredLanguage` or the UI
+    /// language: an English-UI viewer fetching the main
+    /// subtitle list must get the same un-narrowed
+    /// answer as an Arabic-UI viewer, or add-ons that
+    /// honour the language extra answer English-only
+    /// and Arabic files vanish from the picker. The
+    /// default (false) main fetch sends no language
+    /// extra, so it cannot be narrowed server-side.
     func allSubtitles(
         addons: [InstalledAddon],
         type: String,
-        videoID: String
+        videoID: String,
+        englishReference: Bool = false
     ) async -> [AddonSubtitle] {
+        let canonicalType = AddonResource.canonicalType(type)
+        let englishReferenceMode = englishReference
+        // Build 62: ANY subtitles resource may match, not
+        // just the first declared one (manifests listing a
+        // second subtitles entry for other types/prefixes
+        // were silently skipped), and the type is
+        // canonicalised (tv -> series) as streams does.
         let candidates = addons.enumerated().filter { _, addon in
             addon.isEnabled
-                && (addon.manifest.resource(named: "subtitles")?
-                    .matches(type: type, id: videoID) ?? false)
+                && addon.manifest.hasResource(
+                    named: "subtitles",
+                    matchingType: canonicalType,
+                    id: videoID)
         }
+        // Duplicate add-on instances (same manifest name,
+        // different config) must stay distinguishable in
+        // the picker/grouping: source gains host + a short
+        // config hash (hash only, never the URL/key).
+        let nameCounts: [String: Int] = candidates.reduce(
+            into: [:]) { counts, entry in
+            counts[entry.1.manifest.name, default: 0] += 1
+        }
+        var sourceByAddonID: [String: String] = [:]
+        for entry in candidates {
+            let addon = entry.1
+            let name = addon.manifest.name
+            if (nameCounts[name] ?? 0) > 1 {
+                let host = URL(string: addon.baseURL)?.host
+                    ?? "addon"
+                var hash: UInt64 = 1469598103934665603
+                for byte in addon.manifestURL.utf8 {
+                    hash ^= UInt64(byte)
+                    hash &*= 1099511628211
+                }
+                let shortHash = String(
+                    String(hash, radix: 16).prefix(6))
+                sourceByAddonID[addon.id] =
+                    name + " (" + host + " #" + shortHash + ")"
+            } else {
+                sourceByAddonID[addon.id] = name
+            }
+        }
+        let sourceNames = sourceByAddonID
         let perAddon = await boundedResults(
             items: candidates, limit: 8
-        ) { entry -> [AddonSubtitle] in
+        ) { entry -> (subs: [AddonSubtitle],
+                      englishRequeries: Int) in
             let addon = entry.1
-            // Some subtitle add-ons require the videoID
-            // extra, others 404 on unknown extras: try
-            // with, fall back to plain on failure/empty.
+            var firstExtra = ["videoID": videoID]
+            var declaredEnglish: String? = nil
+            if englishReferenceMode,
+               let declared = addon.manifest
+                   .declaredLanguageValue(
+                       preferred: "en") {
+                declaredEnglish = declared
+                firstExtra["language"] = declared
+            }
+            // In English-reference mode every attempt also
+            // replaces a baked manifest-query language, or
+            // the query re-narrows the answer to Arabic.
             var subs = (try? await self.subtitles(
-                addon: addon, type: type, id: videoID,
-                extra: ["videoID": videoID])) ?? []
+                addon: addon, type: canonicalType,
+                id: videoID, extra: firstExtra,
+                manifestLanguageOverride:
+                    englishReferenceMode
+                        ? (declaredEnglish ?? "en") : nil)) ?? []
+            if subs.isEmpty, firstExtra["language"] != nil {
+                subs = (try? await self.subtitles(
+                    addon: addon, type: canonicalType,
+                    id: videoID,
+                    extra: ["videoID": videoID],
+                    manifestLanguageOverride:
+                        englishReferenceMode ? "en" : nil)) ?? []
+            }
             if subs.isEmpty {
                 subs = (try? await self.subtitles(
-                    addon: addon, type: type,
-                    id: videoID)) ?? []
+                    addon: addon, type: canonicalType,
+                    id: videoID,
+                    manifestLanguageOverride:
+                        englishReferenceMode ? "en" : nil)) ?? []
             }
+            // Build 62 (REF0): a non-empty answer with NO
+            // English-language file is not a reference.
+            // Even when the manifest declared no language
+            // surface, try the language extra explicitly
+            // (en, then eng) and MERGE — Arabic files
+            // already found are kept, never replaced.
+            var englishRequeries = 0
+            if englishReferenceMode {
+                func hasEnglish(
+                    _ list: [AddonSubtitle]) -> Bool {
+                    list.contains {
+                        Self.subtitleLanguageFamily($0.lang)
+                            == "en"
+                    }
+                }
+                for value in ["en", "eng"]
+                where !hasEnglish(subs)
+                    && declaredEnglish != value {
+                    englishRequeries += 1
+                    let extraSubs = (try? await self.subtitles(
+                        addon: addon, type: canonicalType,
+                        id: videoID,
+                        extra: ["videoID": videoID,
+                                "language": value],
+                        manifestLanguageOverride: value)) ?? []
+                    var seen = Set(subs.map {
+                        $0.url + "|" + $0.lang.lowercased()
+                    })
+                    for sub in extraSubs
+                    where seen.insert(
+                        sub.url + "|"
+                            + sub.lang.lowercased()).inserted {
+                        subs.append(sub)
+                    }
+                }
+                subs = Self.cappedSubtitles(subs, cap: 300)
+            }
+            let source = sourceNames[addon.id]
+                ?? addon.manifest.name
             for subIndex in subs.indices {
-                subs[subIndex].source = addon.manifest.name
+                subs[subIndex].source = source
             }
-            return subs
+            return (subs: subs,
+                    englishRequeries: englishRequeries)
         }
         // Dedupe identical files offered by several
         // add-ons (same URL+language), first source wins.
-        // Total cap after dedupe.
+        // Per-language quotas before the total cap
+        // (Arabic cannot be crowded out).
         var seen = Set<String>()
-        return Array(perAddon.flatMap { $0 }.filter {
+        let deduped = perAddon.flatMap { $0.subs }.filter {
             seen.insert(
                 $0.url + "|" + $0.lang.lowercased()
             ).inserted
-        }.prefix(600))
+        }
+        let result = Self.cappedSubtitles(deduped, cap: 600)
+        if englishReferenceMode {
+            // Secret-free diagnostic (counts only): did the
+            // re-query actually produce an English file?
+            let englishCount = result.filter {
+                Self.subtitleLanguageFamily($0.lang) == "en"
+            }.count
+            let arabicCount = result.filter {
+                Self.subtitleLanguageFamily($0.lang) == "ar"
+            }.count
+            let requeries = perAddon.reduce(0) {
+                $0 + $1.englishRequeries
+            }
+            CrashBreadcrumb.mark(
+                "subs:en-ref addons=\(candidates.count)"
+                + " en=\(englishCount) ar=\(arabicCount)"
+                + " total=\(result.count)"
+                + " requeries=\(requeries)")
+        }
+        return result
     }
 
     /// Parallel search across every search-capable catalog of the
@@ -1486,14 +1756,42 @@ struct AddonClient {
         resource: String,
         type: String,
         id: String,
-        extra: [String: String] = [:]
+        extra: [String: String] = [:],
+        manifestLanguageOverride: String? = nil
     ) -> String {
         var url = resourceURL(
             base: addon.baseURL, resource: resource,
             type: type, id: id, extra: extra)
         // Config query baked into the manifest URL rides at
         // the end of every resource URL (see InstalledAddon).
-        if let query = addon.urlQuery {
+        // Build 62: an English-reference re-query must not
+        // inherit a baked `language=ar`/`lang=ar` query —
+        // it silently re-narrowed the answer to Arabic and
+        // starved sync of any English file (REF0). Strip
+        // those pairs and append the override instead;
+        // every other pair (keys/tokens) rides unchanged.
+        // A language baked into the PATH config segment
+        // cannot be rewritten safely and is left alone.
+        if let manifestLanguageOverride {
+            var pairs: [String] = []
+            if let query = addon.urlQuery {
+                pairs = query.split(
+                    separator: "&",
+                    omittingEmptySubsequences: true
+                ).map(String.init).filter { pair in
+                    let key = pair.split(
+                        separator: "=",
+                        maxSplits: 1).first
+                        .map(String.init)?
+                        .lowercased() ?? ""
+                    return key != "language" && key != "lang"
+                }
+            }
+            pairs.append(
+                "language=" + encodePathComponent(
+                    manifestLanguageOverride))
+            url += "?" + pairs.joined(separator: "&")
+        } else if let query = addon.urlQuery {
             url += "?" + query
         }
         return url

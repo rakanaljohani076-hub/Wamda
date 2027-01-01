@@ -880,6 +880,9 @@ struct CustomizationSettings: Codable, Hashable {
     var enableRemoteTouch: Bool = false
 
     // Accounts & sync
+    /// Legacy (pre-build-62) "active account" choice.
+    /// It controlled nothing and its picker is removed;
+    /// the field stays only so old saves/exports decode.
     var activeProvider: AccountProvider = .stremio
     var traktSyncEnabled: Bool = false
     /// Scrobble internal playback (start/pause/stop) to Trakt.
@@ -903,8 +906,12 @@ struct CustomizationSettings: Codable, Hashable {
     var maxStreamSizeGB: Double = 0
 
     // Player extras
-    /// Global default subtitle offset in ms (+ = subtitles later).
-    /// Per-title values stored on the profile override this.
+    /// Legacy global subtitle offset. Deliberately NOT
+    /// applied and neutralized to 0 on decode/sanitize/
+    /// import: seeding every source from one value was
+    /// the inherited-delay bug. Kept only so old
+    /// saves/exports still decode; offsets are per
+    /// exact source in the player (SubtitleOffsetStore).
     var subtitleOffsetMs: Int = 0
     /// Global default audio offset in ms (+ = audio later; remux engine).
     var audioOffsetMs: Int = 0
@@ -1077,7 +1084,11 @@ struct CustomizationSettings: Codable, Hashable {
         dialogueBoost = c.tolerant(Bool.self, forKey: .dialogueBoost, default: d.dialogueBoost)
         loudnessNormalization = c.tolerant(Bool.self, forKey: .loudnessNormalization, default: d.loudnessNormalization)
         enableRemoteTouch = c.tolerant(Bool.self, forKey: .enableRemoteTouch, default: d.enableRemoteTouch)
-        activeProvider = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)
+        // Dead legacy field: decoded only so old saves
+        // still parse, then discarded — never resurrected
+        // into a reader or re-exported as a live choice.
+        _ = c.tolerant(AccountProvider.self, forKey: .activeProvider, default: d.activeProvider)
+        activeProvider = d.activeProvider
         traktSyncEnabled = c.tolerant(Bool.self, forKey: .traktSyncEnabled, default: d.traktSyncEnabled)
         traktScrobbleEnabled = c.tolerant(Bool.self, forKey: .traktScrobbleEnabled, default: d.traktScrobbleEnabled)
         traktPullEnabled = c.tolerant(Bool.self, forKey: .traktPullEnabled, default: d.traktPullEnabled)
@@ -1088,7 +1099,10 @@ struct CustomizationSettings: Codable, Hashable {
         preferRemuxStreams = c.tolerant(Bool.self, forKey: .preferRemuxStreams, default: d.preferRemuxStreams)
         preferDolbyVision = c.tolerant(Bool.self, forKey: .preferDolbyVision, default: d.preferDolbyVision)
         maxStreamSizeGB = c.tolerant(Double.self, forKey: .maxStreamSizeGB, default: d.maxStreamSizeGB)
-        subtitleOffsetMs = c.tolerant(Int.self, forKey: .subtitleOffsetMs, default: d.subtitleOffsetMs)
+        // Dead legacy global offset: decoded only so old
+        // saves still parse, then discarded (see field).
+        _ = c.tolerant(Int.self, forKey: .subtitleOffsetMs, default: d.subtitleOffsetMs)
+        subtitleOffsetMs = 0
         audioOffsetMs = c.tolerant(Int.self, forKey: .audioOffsetMs, default: d.audioOffsetMs)
         showPlaybackStats = c.tolerant(Bool.self, forKey: .showPlaybackStats, default: d.showPlaybackStats)
         defaultPlaybackSpeed = c.tolerant(Double.self, forKey: .defaultPlaybackSpeed, default: d.defaultPlaybackSpeed)
@@ -1198,7 +1212,9 @@ struct CustomizationSettings: Codable, Hashable {
         // layout/player math an absurd magnitude.
         oledBlackIntensity = min(max(oledBlackIntensity, 0), 1)
         maxStreamSizeGB = min(max(maxStreamSizeGB, 0), 500)
-        subtitleOffsetMs = min(max(subtitleOffsetMs, -60_000), 60_000)
+        // (Global subtitleOffsetMs stays 0: dead field,
+        // neutralized above, deliberately not clamped
+        // back into a usable value.)
         audioOffsetMs = min(max(audioOffsetMs, -60_000), 60_000)
         defaultPlaybackSpeed = min(max(defaultPlaybackSpeed, 0.25), 4)
         screensaverMinutes = min(max(screensaverMinutes, 0), 240)
@@ -1427,6 +1443,15 @@ struct ServerMemory: Codable, Hashable {
     var lastStreamName: String?
     var lastSizeGB: Double?
     var lastSeasonEpisode: String?
+    /// Build 62: explicit subtitle state —
+    /// "file" / "automatic" / "embedded" / "off".
+    /// Nil = never chosen (older saves). Without it an
+    /// embedded/off pick was indistinguishable from
+    /// automatic and the next play re-picked a file.
+    var subtitleMode: String?
+    /// Embedded track label when subtitleMode is
+    /// "embedded" (display/restore hint only).
+    var subtitleEmbeddedLabel: String?
 }
 
 /// Learned segment marks per show (smart skip). Recap/intro ends are
@@ -1839,6 +1864,13 @@ extension ServerMemory {
     private enum CodingKeys: String, CodingKey {
         case signature, addonName, audioLabel, subtitleLanguage
         case subtitleURL, subtitleLabel, updatedAt
+        // Build 62: the exact-source fields existed on the
+        // struct but not here, so every save silently
+        // dropped them and exact-source restore never
+        // survived a relaunch.
+        case lastBingeGroup, lastInfoHash, lastFileIdx
+        case lastStreamName, lastSizeGB, lastSeasonEpisode
+        case subtitleMode, subtitleEmbeddedLabel
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1856,6 +1888,22 @@ extension ServerMemory {
                                            forKey: .subtitleLabel)
         updatedAt = c.tolerant(Double.self, forKey: .updatedAt,
                                default: 0)
+        lastBingeGroup = c.tolerantOptional(
+            String.self, forKey: .lastBingeGroup)
+        lastInfoHash = c.tolerantOptional(
+            String.self, forKey: .lastInfoHash)
+        lastFileIdx = c.tolerantOptional(
+            Int.self, forKey: .lastFileIdx)
+        lastStreamName = c.tolerantOptional(
+            String.self, forKey: .lastStreamName)
+        lastSizeGB = c.tolerantOptional(
+            Double.self, forKey: .lastSizeGB)
+        lastSeasonEpisode = c.tolerantOptional(
+            String.self, forKey: .lastSeasonEpisode)
+        subtitleMode = c.tolerantOptional(
+            String.self, forKey: .subtitleMode)
+        subtitleEmbeddedLabel = c.tolerantOptional(
+            String.self, forKey: .subtitleEmbeddedLabel)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1867,6 +1915,21 @@ extension ServerMemory {
         try c.encodeIfPresent(subtitleURL, forKey: .subtitleURL)
         try c.encodeIfPresent(subtitleLabel, forKey: .subtitleLabel)
         try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(lastBingeGroup,
+                              forKey: .lastBingeGroup)
+        try c.encodeIfPresent(lastInfoHash,
+                              forKey: .lastInfoHash)
+        try c.encodeIfPresent(lastFileIdx,
+                              forKey: .lastFileIdx)
+        try c.encodeIfPresent(lastStreamName,
+                              forKey: .lastStreamName)
+        try c.encodeIfPresent(lastSizeGB, forKey: .lastSizeGB)
+        try c.encodeIfPresent(lastSeasonEpisode,
+                              forKey: .lastSeasonEpisode)
+        try c.encodeIfPresent(subtitleMode,
+                              forKey: .subtitleMode)
+        try c.encodeIfPresent(subtitleEmbeddedLabel,
+                              forKey: .subtitleEmbeddedLabel)
     }
 }
 

@@ -263,12 +263,31 @@ struct AddonManifest: Codable, Hashable {
     }
 }
 
+/// Who owns an installed add-on's lifecycle (build 62).
+/// Stremio sync may delete only `.stremio` entries it no
+/// longer returns; `.manual` entries (manifest link pasted
+/// in Wamda, incl. the Nuvio link path) are never sync-
+/// deleted. Manual wins permanently: sync returning a
+/// manual add-on's exact URL does NOT adopt/flip it to
+/// `.stremio`, and a manual re-import protects a managed
+/// or legacy entry forever. `.legacyUnknown` is every
+/// add-on stored before build 62 recorded an origin: it
+/// cannot be proven manual or Stremio-managed, so sync
+/// preserves it and adopts it as `.stremio` only if
+/// Stremio currently returns its exact URL.
+enum AddonOrigin: String, Codable, Hashable {
+    case manual
+    case stremio
+    case legacyUnknown
+}
+
 /// An add-on the user installed by importing its manifest URL.
 /// The manifest is cached so the UI works before the first refresh.
 struct InstalledAddon: Codable, Identifiable, Hashable {
     var manifestURL: String
     var manifest: AddonManifest
     var isEnabled: Bool = true
+    var origin: AddonOrigin = .legacyUnknown
 
     var id: String { manifestURL }
 
@@ -812,12 +831,26 @@ fileprivate extension AddonStream.BehaviorHints {
 }
 
 struct AddonSubtitle: Codable, Identifiable, Hashable {
-    var id: String?
+    var id: String? = nil
     var url: String
     var lang: String
     /// Add-on that provided this file (filled in by AddonClient;
     /// not part of the wire protocol, absent in older payloads).
-    var source: String?
+    var source: String? = nil
+    /// Build 62: wire alternates some add-ons send instead of
+    /// (or beside) the spec fields — `label`/`title`/`name`
+    /// for the display label, `forced`/`sdh` flags. Decoded
+    /// tolerantly below; absent in older payloads.
+    var label: String? = nil
+    var forced: Bool? = nil
+    var sdh: Bool? = nil
+
+    /// List identity: the same URL can be offered in two
+    /// languages, so URL alone collided in pickers/dedupe.
+    var listID: String {
+        url + "|" + lang.lowercased()
+            + "|" + (source ?? "")
+    }
 
     // The protocol's subtitle objects carry their own `id`; SwiftUI needs one.
     // (Synthesized Codable would clash, so identity is derived below instead.)
@@ -832,10 +865,23 @@ struct AddonSubtitle: Codable, Identifiable, Hashable {
         URL(string: url)?.lastPathComponent ?? url
     }
 
-    /// Picker label: language · format · source add-on.
+    /// Picker label: language · format · label · flags ·
+    /// source add-on.
     var pickerLabel: String {
-        [lang, formatLabel, source]
-            .compactMap { $0 }
+        let cleanLabel = label?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = [lang, formatLabel]
+        // A label repeating the language/source adds noise.
+        if let cleanLabel, !cleanLabel.isEmpty,
+           cleanLabel != lang, cleanLabel != source {
+            parts.append(String(cleanLabel.prefix(60)))
+        }
+        if forced == true { parts.append("Forced") }
+        if sdh == true { parts.append("SDH") }
+        if let source, !source.isEmpty {
+            parts.append(source)
+        }
+        return parts
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }
@@ -1616,7 +1662,7 @@ extension AddonManifest.ConfigEntry {
 
 extension InstalledAddon {
     private enum CodingKeys: String, CodingKey {
-        case manifestURL, manifest, isEnabled
+        case manifestURL, manifest, isEnabled, origin
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1627,12 +1673,17 @@ extension InstalledAddon {
             default: AddonManifest(id: "", name: "Add-on"))
         isEnabled = c.tolerant(Bool.self, forKey: .isEnabled,
                                default: true)
+        // Pre-build-62 saves have no origin: unknown, and
+        // therefore preserved by Stremio sync deletion.
+        origin = c.tolerant(AddonOrigin.self, forKey: .origin,
+                            default: .legacyUnknown)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(manifestURL, forKey: .manifestURL)
         try c.encode(manifest, forKey: .manifest)
         try c.encode(isEnabled, forKey: .isEnabled)
+        try c.encode(origin, forKey: .origin)
     }
 }
 
@@ -1800,13 +1851,30 @@ extension MetaVideo {
 extension AddonSubtitle {
     private enum CodingKeys: String, CodingKey {
         case id, url, lang, source
+        // Build 62 alternates: non-spec add-ons spell the
+        // language `language` and the label
+        // `label`/`title`/`name`; ignoring them dropped the
+        // language entirely (file unmatchable as ar/en).
+        case language, label, title, name, forced, sdh
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.tolerantOptional(String.self, forKey: .id)
         url = c.tolerant(String.self, forKey: .url, default: "")
-        lang = c.tolerant(String.self, forKey: .lang, default: "")
+        let specLang = c.tolerantOptional(
+            String.self, forKey: .lang)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let altLang = c.tolerantOptional(
+            String.self, forKey: .language)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        lang = (specLang?.isEmpty == false)
+            ? specLang! : (altLang ?? "")
         source = c.tolerantOptional(String.self, forKey: .source)
+        label = c.tolerantOptional(String.self, forKey: .label)
+            ?? c.tolerantOptional(String.self, forKey: .title)
+            ?? c.tolerantOptional(String.self, forKey: .name)
+        forced = c.tolerantOptional(Bool.self, forKey: .forced)
+        sdh = c.tolerantOptional(Bool.self, forKey: .sdh)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1814,6 +1882,9 @@ extension AddonSubtitle {
         try c.encode(url, forKey: .url)
         try c.encode(lang, forKey: .lang)
         try c.encodeIfPresent(source, forKey: .source)
+        try c.encodeIfPresent(label, forKey: .label)
+        try c.encodeIfPresent(forced, forKey: .forced)
+        try c.encodeIfPresent(sdh, forKey: .sdh)
     }
 }
 

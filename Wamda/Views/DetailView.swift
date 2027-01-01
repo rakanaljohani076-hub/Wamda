@@ -215,6 +215,18 @@ struct DetailView: View {
     /// Chosen subtitle file URL (اختيار ملف الترجمة); nil = automatic
     /// preferred-language sync. Restored from per-title memory.
     @State private var selectedSubtitleURL: String?
+    /// Language of the chosen file: the same URL can be
+    /// offered in two languages, URL alone is ambiguous.
+    @State private var selectedSubtitleLanguage: String?
+    /// Candidate ID the current subtitle list actually
+    /// answered for (build 62): the player's English
+    /// re-query must reuse THIS id, not a form add-ons
+    /// answered empty for.
+    @State private var subtitleAnsweringID: String?
+    /// False while the subtitle fetch is in flight, so
+    /// play can wait for it (bounded) instead of handing
+    /// the player an empty list.
+    @State private var subtitleLoadFinished = true
     @State private var subtitleChoiceLoaded = false
     /// Memory key the current selection was restored for, so
     /// a late detail load cannot overwrite a choice the user
@@ -1248,6 +1260,10 @@ struct DetailView: View {
         _ rankedID: String, seconds: Double) {
         guard let ranked = displayedStreams.first(
             where: { $0.id == rankedID }) else { return }
+        // The player may have changed the subtitle choice
+        // (file/automatic/embedded/off): re-read memory
+        // before replaying, never the stale selection.
+        restoreSubtitleChoice(force: true)
         sourceSwitchInFlight = true
         playback = nil
         playInFlight = false
@@ -1365,6 +1381,7 @@ struct DetailView: View {
             cachedMySettings = nil
             rankedSignature = 0
             subtitles = []
+            subtitleAnsweringID = nil
             isLoadingStreams = true
         }
         // Intents belong to the press that created them: a
@@ -1398,12 +1415,98 @@ struct DetailView: View {
         isSeries ? preview.id + "|" + activeVideoID : preview.id
     }
 
-    private func restoreSubtitleChoice() {
+    /// Alias forms of the memory key (IMDb-id and detail-id
+    /// bases): a choice written under one form must
+    /// restore under the other, and writes/clears cover
+    /// both (build 62).
+    private var subtitleAliasMemoryKeys: [String] {
+        var bases: [String] = []
+        for base in [detail?.resolvedIMDbID,
+                     preview.resolvedIMDbID,
+                     detail?.id] {
+            guard let base, !base.isEmpty,
+                  base != preview.id,
+                  !bases.contains(base) else { continue }
+            bases.append(base)
+        }
+        return bases.map {
+            isSeries ? $0 + "|" + activeVideoID : $0
+        }
+    }
+
+    /// Memory for the exact episode key, alias forms as
+    /// fallback (first entry carrying any subtitle state).
+    private var subtitleMemory: ServerMemory? {
+        let keys = [subtitleMemoryKey]
+            + subtitleAliasMemoryKeys
+        for key in keys {
+            if let memory = store.serverMemory(metaID: key),
+               memory.subtitleURL != nil
+                   || memory.subtitleMode != nil {
+                return memory
+            }
+        }
+        return keys.lazy.compactMap {
+            store.serverMemory(metaID: $0)
+        }.first
+    }
+
+    /// Candidate IDs for subtitle fetches, in try order,
+    /// with the same series S:E suffix rule streams use:
+    /// a bare show ID gets this episode's suffix, a form
+    /// already carrying a different suffix is dropped.
+    private var subtitleCandidateIDs: [String] {
+        var ids = candidateStreamIDs
+        if canonicalStreamType == "series",
+           let primary = streamRequestID {
+            let parts = primary.split(separator: ":")
+            if parts.count >= 3,
+               let season = Int(parts[parts.count - 2]),
+               let episode = Int(parts[parts.count - 1]) {
+                let suffix = ":\(season):\(episode)"
+                var fixed: [String] = []
+                for id in ids {
+                    let fields = id.split(separator: ":")
+                    let bare = fields.count == 1
+                        || (fields.count == 2
+                            && Int(fields[0]) == nil)
+                    let full = bare ? id + suffix : id
+                    if full.hasSuffix(suffix),
+                       !fixed.contains(full) {
+                        fixed.append(full)
+                    }
+                }
+                ids = fixed
+            }
+        }
+        return ids
+    }
+
+    private func restoreSubtitleChoice(force: Bool = false) {
         let key = subtitleMemoryKey
-        guard subtitleRestoredKey != key else { return }
+        // Guest picks are never persisted; a force-restore
+        // for the same episode must not wipe the in-session
+        // selection memory never stored.
+        if force, store.isGuestMode,
+           subtitleRestoredKey == key {
+            return
+        }
+        guard force || subtitleRestoredKey != key else {
+            return
+        }
         subtitleRestoredKey = key
-        selectedSubtitleURL = store
-            .serverMemory(metaID: key)?.subtitleURL
+        let memory = subtitleMemory
+        // Explicit embedded/off/automatic state must not
+        // resurrect a stale file URL.
+        if let mode = memory?.subtitleMode,
+           mode != "file" {
+            selectedSubtitleURL = nil
+            selectedSubtitleLanguage = nil
+            return
+        }
+        selectedSubtitleURL = memory?.subtitleURL
+        selectedSubtitleLanguage =
+            memory?.subtitleLanguage
     }
 
     // MARK: Global stream filters
@@ -1749,6 +1852,7 @@ struct DetailView: View {
             expandedTrailerTask = nil
             speedTask?.cancel()
             subtitleTask?.cancel()
+            subtitleLoadFinished = true
             extrasTasks.forEach { $0.cancel() }
             extrasTasks = []
             playInFlight = false
@@ -1767,6 +1871,10 @@ struct DetailView: View {
                 // Player dismissed: next press may play again,
                 // and watched/progress/default refresh.
                 playInFlight = false
+                // Subtitle choice may have changed inside
+                // the player: force-restore from memory so
+                // the picker/next play are not stale.
+                restoreSubtitleChoice(force: true)
                 refreshDefaultEpisode()
                 // Build 57: entered from أكمل المشاهدة —
                 // leaving the player goes back Home,
@@ -4585,23 +4693,32 @@ struct DetailView: View {
         Menu {
             Button {
                 selectedSubtitleURL = nil
+                selectedSubtitleLanguage = nil
                 store.rememberSubtitleChoice(
-                    metaID: subtitleMemoryKey, subtitle: nil)
+                    metaID: subtitleMemoryKey, subtitle: nil,
+                    alternateMetaIDs:
+                        subtitleAliasMemoryKeys)
             } label: {
                 Label(store.tr("تلقائي (اللغة المفضلة)",
                                "Automatic (preferred language)"),
                       systemImage: selectedSubtitleURL == nil
                           ? "checkmark.circle.fill" : "circle")
             }
-            ForEach(subtitles, id: \.url) { subtitle in
+            ForEach(subtitles, id: \.listID) { subtitle in
                 Button {
                     selectedSubtitleURL = subtitle.url
+                    selectedSubtitleLanguage = subtitle.lang
                     store.rememberSubtitleChoice(
                         metaID: subtitleMemoryKey,
-                        subtitle: subtitle)
+                        subtitle: subtitle,
+                        alternateMetaIDs:
+                            subtitleAliasMemoryKeys)
                 } label: {
                     Label(subtitle.pickerLabel,
                           systemImage: selectedSubtitleURL == subtitle.url
+                              && (selectedSubtitleLanguage == nil
+                                  || selectedSubtitleLanguage
+                                      == subtitle.lang)
                               ? "checkmark.circle.fill" : "captions.bubble")
                 }
             }
@@ -4619,9 +4736,7 @@ struct DetailView: View {
     }
 
     private var chosenSubtitleLabel: String {
-        if let selectedSubtitleURL,
-           let chosen = subtitles.first(
-               where: { $0.url == selectedSubtitleURL }) {
+        if let chosen = chosenSubtitle {
             return store.tr("الترجمة: \(chosen.pickerLabel)",
                             "Subtitles: \(chosen.pickerLabel)")
         }
@@ -4631,11 +4746,26 @@ struct DetailView: View {
     private var chosenSubtitle: AddonSubtitle? {
         // Only a file from THIS episode's subtitle list: a
         // remembered URL from another episode must never be
-        // handed to the player for this one.
+        // handed to the player for this one. URL+language:
+        // the same URL in two languages is two choices.
         if let selectedSubtitleURL {
-            return subtitles.first { $0.url == selectedSubtitleURL }
+            return subtitles.first {
+                $0.url == selectedSubtitleURL
+                    && (selectedSubtitleLanguage == nil
+                        || $0.lang.lowercased()
+                            == selectedSubtitleLanguage!
+                                .lowercased())
+            }
         }
         return nil
+    }
+
+    /// Explicit embedded/off state for this episode: no
+    /// addon file may be auto-picked over it.
+    private var subtitleExplicitNonFileMode: Bool {
+        guard let mode = subtitleMemory?.subtitleMode
+        else { return false }
+        return mode == "embedded" || mode == "off"
     }
 
     /// Subtitle to actually play with (item 38): the chosen file,
@@ -4663,9 +4793,12 @@ struct DetailView: View {
     }
 
     private var effectiveSubtitle: AddonSubtitle? {
+        if subtitleExplicitNonFileMode { return nil }
         if let chosenSubtitle { return chosenSubtitle }
-        if let language = store.serverMemory(metaID: preview.id)?
-            .subtitleLanguage, !language.isEmpty {
+        if let language = (store.serverMemory(
+                metaID: preview.id)?.subtitleLanguage
+                ?? subtitleMemory?.subtitleLanguage),
+           !language.isEmpty {
             return subtitles.first {
                 Self.subtitleLanguageMatches($0.lang, language)
             }
@@ -5198,15 +5331,65 @@ struct DetailView: View {
         // awaits, so switching episode mid-resolve played the
         // stream as the wrong episode with the wrong subtitle
         // file and resume position.
+        // Re-read the subtitle choice from memory first:
+        // the player/picker may have changed it since the
+        // last restore, and a stale selection must never
+        // be snapshotted into playback.
+        restoreSubtitleChoice(force: true)
         let videoID = activeVideoID
         let episode = activeVideo
+        // Build 62: snapshot the subtitle request identity
+        // beside the list, BEFORE any await. These used to
+        // be read after Debrid/Trakt awaits, so an episode
+        // switch mid-resolve handed the player the new
+        // episode's request ID/memory key with the old
+        // episode's list (English re-query asked for the
+        // wrong episode; picks wrote the wrong key).
+        var subtitleRequestIDSnapshot =
+            subtitleAnsweringID ?? streamRequestID
+        let subtitleRequestTypeSnapshot =
+            canonicalStreamType
+        let subtitleMemoryKeySnapshot = subtitleMemoryKey
+        let rememberedSubtitleURL = selectedSubtitleURL
+        let rememberedSubtitleLanguage =
+            selectedSubtitleLanguage
+        // Build 62: explicit embedded/off choice is
+        // snapshotted with the rest of the subtitle state
+        // (before any await) and handed to the player, so
+        // it cannot auto-pick an add-on file over it.
+        // Only embedded/off travel: file/automatic/nil
+        // keep the player's normal file handling, and the
+        // embedded label only means anything for embedded.
+        let subtitleMemorySnapshot = subtitleMemory
+        let rememberedSubtitleMode =
+            subtitleMemorySnapshot?.subtitleMode
+        let preferredSubtitleModeSnapshot: String? =
+            (rememberedSubtitleMode == "embedded"
+                || rememberedSubtitleMode == "off")
+            ? rememberedSubtitleMode : nil
+        let preferredEmbeddedLabelSnapshot: String? =
+            preferredSubtitleModeSnapshot == "embedded"
+            ? subtitleMemorySnapshot?
+                .subtitleEmbeddedLabel
+            : nil
         let subtitleList = subtitles
-        let preferredSubtitle = chosenSubtitle
+        var preferredSubtitle = chosenSubtitle
+        // Remembered file not (yet) in the fetched list:
+        // still hand its URL to the player instead of
+        // silently dropping the manual choice.
+        if preferredSubtitle == nil,
+           let rememberedSubtitleURL {
+            preferredSubtitle = AddonSubtitle(
+                url: rememberedSubtitleURL,
+                lang: rememberedSubtitleLanguage ?? "")
+        }
         // Only an actually-chosen/remembered language is
         // written back; folding in the Settings default here
         // froze it into server memory, so later Settings
         // changes were ignored for this title forever.
-let subtitleLanguage = chosenSubtitle?.lang
+        let subtitleLanguage = preferredSubtitle?.lang
+            .isEmpty == false
+            ? preferredSubtitle?.lang : nil
         let title = meta.name
         let subtitleLine: String = {
             var parts: [String] = []
@@ -5261,6 +5444,14 @@ let subtitleLanguage = chosenSubtitle?.lang
                 },
                 alternateMetaID: preview.resolvedIMDbID)
         }
+        // Wait (bounded ~3 s) for the in-flight subtitle
+        // fetch only when play would otherwise start with
+        // an empty list or without the remembered file in
+        // it; a finished fetch never delays play.
+        let subtitleWaitNeeded = !subtitleLoadFinished
+            && (subtitleList.isEmpty
+                || (rememberedSubtitleURL != nil
+                    && chosenSubtitle == nil))
         playTask?.cancel()
         playTask = Task { @MainActor in
             @MainActor func stillCurrent() -> Bool {
@@ -5273,6 +5464,55 @@ let subtitleLanguage = chosenSubtitle?.lang
                     profileID == store.activeProfileID
                 return generationCurrent && profileCurrent
                     && !Task.isCancelled
+            }
+            var taskSubtitleList = subtitleList
+            var taskPreferredSubtitle = preferredSubtitle
+            if subtitleWaitNeeded {
+                for _ in 0..<30
+                where !subtitleLoadFinished
+                    && stillCurrent()
+                    && videoID == activeVideoID {
+                    try? await Task.sleep(
+                        for: .milliseconds(100))
+                }
+                // Adopt the arrived list only for the same
+                // episode/profile; otherwise the guards
+                // below abort this play attempt anyway.
+                if stillCurrent(),
+                   videoID == activeVideoID,
+                   !subtitles.isEmpty {
+                    taskSubtitleList = subtitles
+                    if let chosen = chosenSubtitle {
+                        taskPreferredSubtitle = chosen
+                    }
+                    // The fetch that just landed may have
+                    // found Arabic under a later candidate
+                    // ID than the pre-wait snapshot knew:
+                    // hand the player THAT answering ID.
+                    if let subtitleAnsweringID {
+                        subtitleRequestIDSnapshot =
+                            subtitleAnsweringID
+                    }
+                }
+            }
+            // Build 62: a remembered file synthesized above
+            // (absent from the fetched list, or dropped when
+            // the arrived list replaced the snapshot) must
+            // also be IN the list handed over: the player
+            // displays/picks from that list, so a preferred
+            // URL pointing outside it could never show.
+            // URL+language identity, as in chosenSubtitle;
+            // an empty remembered language matches any
+            // language offered for that URL.
+            if let taskPreferredSubtitle,
+               !taskSubtitleList.contains(where: {
+                   $0.url == taskPreferredSubtitle.url
+                       && (taskPreferredSubtitle.lang.isEmpty
+                           || $0.lang.lowercased()
+                               == taskPreferredSubtitle.lang
+                                   .lowercased())
+               }) {
+                taskSubtitleList.append(taskPreferredSubtitle)
             }
             guard let ready = await debridResolved(
                 stream, contextID: videoID) else {
@@ -5301,8 +5541,8 @@ let subtitleLanguage = chosenSubtitle?.lang
             if routeToInfuse {
                 let opened = await playInInfuse(
                     ready, videoID: videoID, episode: episode,
-                    subtitleList: subtitleList,
-                    preferredSubtitle: preferredSubtitle)
+                    subtitleList: taskSubtitleList,
+                    preferredSubtitle: taskPreferredSubtitle)
                 if opened, stillCurrent() {
                     if sourceChangedNotice {
                         actionNote = store.tr(
@@ -5359,23 +5599,34 @@ let subtitleLanguage = chosenSubtitle?.lang
                     poster: poster,
                     logo: logo, backdrop: backdrop,
                     resumeSeconds: resume,
-                    subtitles: subtitleList,
+                    subtitles: taskSubtitleList,
                     genres: genres,
                     hasNextEpisode: hasNext,
                     hasPreviousEpisode: hasPrevious,
                     // Never a remembered URL from another
                     // episode: only this episode's chosen file.
-                    preferredSubtitleURL: preferredSubtitle?.url,
-                    subtitleMemoryKey: subtitleMemoryKey,
+                    preferredSubtitleURL: taskPreferredSubtitle?.url,
+                    subtitleMemoryKey: subtitleMemoryKeySnapshot,
                     preferredSubtitleTrackName:
-                        preferredSubtitle?.trackName,
+                        taskPreferredSubtitle?.trackName,
                     // Build 45: the work's original
                     // language, for «صوت العمل الأصلي»
                     // auto-selection in the player.
                     originalLanguageCode:
                         originalLanguageCode,
                     sourceChangedNotice:
-                        sourceChangedNotice)
+                        sourceChangedNotice,
+                    // Build 62: the canonical ID/type
+                    // this subtitle list was fetched
+                    // with, for the player's English-
+                    // reference re-query.
+                    subtitleRequestID: subtitleRequestIDSnapshot,
+                    subtitleRequestType:
+                        subtitleRequestTypeSnapshot,
+                    preferredSubtitleMode:
+                        preferredSubtitleModeSnapshot,
+                    preferredEmbeddedLabel:
+                        preferredEmbeddedLabelSnapshot)
                 currentRankedID = rankedID
                 rememberAfterSuccess()
             }
@@ -6049,6 +6300,13 @@ let subtitleLanguage = chosenSubtitle?.lang
            let loadedAt = streamsLoadedAt,
            Date().timeIntervalSince(loadedAt) < 180 {
             isLoadingStreams = false
+            // Do NOT mark the subtitle load finished here:
+            // its fetch may still be in flight (this cache
+            // hit only proves the STREAMS are fresh), and
+            // claiming finished let play start with the
+            // empty/stale list instead of waiting for it.
+            // The fetch itself sets the flag when it lands;
+            // onDisappear already set it if it cancelled it.
             return
         }
         guard let requestedID = streamRequestID else {
@@ -6063,6 +6321,8 @@ let subtitleLanguage = chosenSubtitle?.lang
             cachedBest = nil
             cachedMySettings = nil
             subtitles = []
+            subtitleAnsweringID = nil
+            subtitleLoadFinished = true
             isLoadingStreams = false
             return
         }
@@ -6078,6 +6338,8 @@ let subtitleLanguage = chosenSubtitle?.lang
             cachedBest = nil
             cachedMySettings = nil
             subtitles = []
+            subtitleAnsweringID = nil
+            subtitleLoadFinished = true
             isLoadingStreams = false
             return
         }
@@ -6104,14 +6366,57 @@ let subtitleLanguage = chosenSubtitle?.lang
         // isLoadingStreams true and Play blocked long after
         // the streams themselves had arrived.
         subtitleTask?.cancel()
+        subtitleLoadFinished = false
+        subtitleAnsweringID = nil
+        // Snapshot candidates/type/add-ons now: the task
+        // must not read a later episode's identity.
+        let subtitleCandidates = subtitleCandidateIDs
+        let subtitleType = canonicalStreamType
+        let subtitleAddons = store.enabledAddons
         subtitleTask = Task { @MainActor in
-            let fetched = await client.allSubtitles(
-                addons: store.enabledAddons,
-                type: canonicalStreamType,
-                videoID: requestedID)
+            // Try candidate IDs (tt vs tmdb vs raw episode
+            // form, S:E suffix applied), MERGING answers
+            // until one supplies Arabic or the candidates
+            // run out. Stopping at the first non-empty
+            // answer hid Arabic files only a later ID form
+            // returns (the first form often answers with
+            // English/other languages only); merging also
+            // keeps those earlier files as the sync
+            // reference. Remember which ID supplied the
+            // Arabic for the player's English re-query,
+            // else the first ID that answered at all.
+            var fetched: [AddonSubtitle] = []
+            var firstAnsweringID: String?
+            var arabicAnsweringID: String?
+            for candidateID in subtitleCandidates {
+                if Task.isCancelled { break }
+                let answer = await client.allSubtitles(
+                    addons: subtitleAddons,
+                    type: subtitleType,
+                    videoID: candidateID)
+                if Task.isCancelled { break }
+                guard !answer.isEmpty else { continue }
+                if firstAnsweringID == nil {
+                    firstAnsweringID = candidateID
+                }
+                fetched += answer
+                if answer.contains(where: {
+                    DiscoveryService.isArabicLanguage($0.lang)
+                }) {
+                    arabicAnsweringID = candidateID
+                    break
+                }
+            }
+            let answeringID = arabicAnsweringID
+                ?? firstAnsweringID ?? requestedID
             guard stillCurrent(requestedID) else { return }
-            // Picker identity is the URL: duplicates collided.
-            subtitles = Self.deduped(fetched, by: \.url)
+            subtitleAnsweringID = answeringID
+            // Dedupe by URL+language: the same URL in two
+            // languages is two distinct choices.
+            subtitles = Self.deduped(fetched) {
+                $0.url + "|" + $0.lang.lowercased()
+            }
+            subtitleLoadFinished = true
             if fetched.contains(where: {
                 DiscoveryService.isArabicLanguage($0.lang)
             }) {

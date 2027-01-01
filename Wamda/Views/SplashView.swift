@@ -718,15 +718,17 @@ struct SplashView: View {
                 .login(email: emailInput,
                        password: passwordInput)
             passwordInput = ""
-            var imported = 0
-            let urls = try await StremioAccountService()
-                .fetchAddonManifestURLs()
-            for url in urls {
-                if (try? await store.importAddon(
-                    manifestURL: url)) != nil {
-                    imported += 1
-                }
-            }
+            let collection = try await StremioAccountService()
+                .fetchAddonCollection()
+            // Same reconciliation as Settings sync:
+            // managed add-ons removed/reconfigured in
+            // Stremio delete here; manual/legacy stay.
+            let imported = await store
+                .syncStremioAddons(
+                    manifestURLs: collection.manifestURLs,
+                    skippedCollectionEntries:
+                        collection.skippedEntries)
+                .imported
             WamdaAuthGate.record(method: .stremio,
                                  label: label,
                                  syncedAddonCount: imported)

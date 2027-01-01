@@ -724,6 +724,17 @@ enum AccountError: LocalizedError, Sendable {
     }
 }
 
+/// One fetched add-on collection. `skippedEntries`
+/// counts account entries whose transport URL was
+/// missing/invalid: sync deletion must defer while any
+/// exist, because a skipped entry may be the current
+/// form of a managed add-on that would otherwise read
+/// as "removed in Stremio" and delete.
+struct AddonCollectionFetch {
+    var manifestURLs: [String]
+    var skippedEntries: Int
+}
+
 /// A provider account that can supply the user's add-on collection.
 /// Only officially documented / verified flows are implemented.
 protocol AccountService {
@@ -732,8 +743,9 @@ protocol AccountService {
     /// False when a stored credential could not be removed.
     @discardableResult
     func disconnect() -> Bool
-    /// Manifest URLs of the account's add-on collection.
-    func fetchAddonManifestURLs() async throws -> [String]
+    /// The account's add-on collection.
+    func fetchAddonCollection() async throws
+        -> AddonCollectionFetch
 }
 
 // MARK: Stremio (official account API, api.strem.io)
@@ -839,7 +851,8 @@ struct StremioAccountService: AccountService {
         return label
     }
 
-    func fetchAddonManifestURLs() async throws -> [String] {
+    func fetchAddonCollection() async throws
+        -> AddonCollectionFetch {
         guard let authKey = KeychainStore.load(
             KeychainStore.Keys.stremioAuthKey) else {
             throw AccountError.notConnected(.stremio)
@@ -851,10 +864,22 @@ struct StremioAccountService: AccountService {
               let addons = result["addons"] as? [[String: Any]] else {
             throw AccountError.server("استجابة مجموعة الإضافات غير مفهومة")
         }
+        // A corrupt/hostile collection must not turn
+        // into an unbounded import loop — but silently
+        // truncating at the app's 100-add-on cap would
+        // make sync deletion remove managed add-ons
+        // past the cut. Over-large collections throw
+        // (no sync, no deletion) instead.
+        guard addons.count <= 500 else {
+            throw AccountError.server(
+                "مجموعة إضافات Stremio أكبر من الحد المدعوم — ما زامنّا ولا حذفنا شيء")
+        }
         var urls: [String] = []
         var seen = Set<String>()
+        var skipped = 0
         for addon in addons {
             guard let raw = addon["transportUrl"] as? String else {
+                skipped += 1
                 continue
             }
             let url = raw.trimmingCharacters(
@@ -862,16 +887,17 @@ struct StremioAccountService: AccountService {
             // Account-supplied URLs are untrusted input:
             // http(s) with a real host, no embedded
             // credentials, bounded length.
-            guard SecretRedactor.isAcceptableWebURL(url),
-                  seen.insert(url).inserted else {
+            guard SecretRedactor.isAcceptableWebURL(url)
+            else {
+                skipped += 1
                 continue
             }
-            urls.append(url)
-            // A corrupt/hostile collection must not turn into an
-            // unbounded import loop.
-            if urls.count >= 100 { break }
+            if seen.insert(url).inserted {
+                urls.append(url)
+            }
         }
-        return urls
+        return AddonCollectionFetch(
+            manifestURLs: urls, skippedEntries: skipped)
     }
 
     /// Server logout (revokes the authKey), then clear the
@@ -965,7 +991,8 @@ struct NuvioAccountService: AccountService {
         KeychainStore.delete(KeychainStore.Keys.accountToken(.nuvio))
     }
 
-    func fetchAddonManifestURLs() async throws -> [String] {
+    func fetchAddonCollection() async throws
+        -> AddonCollectionFetch {
         throw AccountError.nuvioNoPublicAPI
     }
 }
