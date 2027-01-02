@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 /// Home screen: full-screen banner + أكمل المشاهدة (Continue
 /// Watching, under the banner, only when progress exists) +
@@ -356,6 +357,30 @@ struct HomeView: View {
     enum AwardBadge: Hashable {
         case oscar
         case emmy
+        case netflix
+
+        /// Build 65: the three approved row logos only
+        /// (Oscar crown cutout, Emmy award cutout,
+        /// gold Netflix N), bundled as PNG files.
+        var logoResource: String {
+            switch self {
+            case .oscar: return "oscar-crown"
+            case .emmy: return "emmy-award"
+            case .netflix: return "netflix-n"
+            }
+        }
+    }
+
+    /// Netflix rows (addon/catalog rows named for the
+    /// platform) carry the gold N at the title's end.
+    static func awardBadge(forRowTitle title: String)
+        -> AwardBadge? {
+        let lowered = title.lowercased()
+        if lowered.contains("netflix")
+            || title.contains("نتفليكس") {
+            return .netflix
+        }
+        return nil
     }
 
     /// One rendered poster row (non-empty rows only).
@@ -2397,6 +2422,9 @@ struct HomeView: View {
                                 rowID: row.id,
                                 title: row.title,
                                 items: row.items,
+                                award: HomeView
+                                    .awardBadge(
+                                        forRowTitle: row.title),
                                 focus: $focus,
                                 onMore: {
                                     openMore(row)
@@ -2485,6 +2513,9 @@ struct HomeView: View {
                                 title: row.title,
                                 items: row.items,
                                 ranked: row.ranked,
+                                award: row.award ?? HomeView
+                                    .awardBadge(
+                                        forRowTitle: row.title),
                                 focus: $focus,
                                 onMore: {
                                     openMore(row)
@@ -6584,6 +6615,16 @@ private struct HomePosterRow: View {
     /// already hid the title; Home moves focus.
     var onContinueRemoved: ((MetaPreview) -> Void)? = nil
     @FocusState.Binding var focus: HomeView.HomeFocus?
+    /// Build 65: item whose trailer preview actually
+    /// expanded (reported by PosterCard), so its cell
+    /// paints above neighbours even if focus-state
+    /// equality lags the expansion animation.
+    @State private var expandedItemID: String?
+    /// Build 65: أكمل المشاهدة long-press menu target
+    /// + plain-press suppression window.
+    @State private var cwMenuMeta: MetaPreview?
+    @State private var cwSuppressUntil = Date.distantPast
+    @FocusState private var cwMenuFocus: String?
 
     init(rowID: String, title: String, items: [MetaPreview],
          ranked: Bool = false,
@@ -6619,35 +6660,6 @@ private struct HomePosterRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .center, spacing: 16) {
-                // Build 64: gold award logo beside the
-                // title — trophy cup for «أفلام
-                // أوسكارية», crown for «مسلسلات إيمي».
-                // First in the HStack, so in Arabic RTL it
-                // sits at the physical right of the title.
-                if let award {
-                    Image(systemName: award == .oscar
-                          ? "trophy.fill" : "crown.fill")
-                        .font(.system(
-                            size: WamdaMetrics.rowTitleSize,
-                            weight: .bold))
-                        .foregroundStyle(LinearGradient(
-                            colors: [
-                                Color(red: 1.0, green: 0.84,
-                                      blue: 0.35),
-                                Color(red: 0.83, green: 0.60,
-                                      blue: 0.16),
-                                Color(red: 0.98, green: 0.80,
-                                      blue: 0.42),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom))
-                        .shadow(color: Color(
-                                    red: 0.83, green: 0.60,
-                                    blue: 0.16)
-                                    .opacity(0.55),
-                                radius: 10, y: 2)
-                        .accessibilityHidden(true)
-                }
                 Text(title)
                     .font(WamdaTypography.font(
                         store.settings,
@@ -6661,6 +6673,27 @@ private struct HomePosterRow: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false,
                                vertical: true)
+                // Build 65: logo at the END of the title
+                // word (physical left in Arabic RTL),
+                // same height for all three logos.
+                if let award,
+                   let url = Bundle.main.url(
+                       forResource: award.logoResource,
+                       withExtension: "png"),
+                   let image = UIImage(
+                       contentsOfFile: url.path) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(height:
+                            WamdaMetrics.rowTitleSize * 1.2)
+                        .shadow(color: Color(
+                                    red: 0.83, green: 0.60,
+                                    blue: 0.16)
+                                    .opacity(0.45),
+                                radius: 8, y: 2)
+                        .accessibilityHidden(true)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.leading, 90 + leadingChromeInset)
@@ -6690,11 +6723,28 @@ private struct HomePosterRow: View {
                         Group {
                             if let onSelect {
                                 Button {
+                                    // Build 65: a long press
+                                    // that opened the CW menu
+                                    // must not also play.
+                                    guard Date()
+                                        > cwSuppressUntil
+                                    else { return }
                                     onSelect(meta)
                                 } label: {
                                     rowCard(index: index,
                                             meta: meta)
                                 }
+                                .simultaneousGesture(
+                                    LongPressGesture(
+                                        minimumDuration: 0.45)
+                                        .onEnded { _ in
+                                            guard wideCards
+                                            else { return }
+                                            cwSuppressUntil =
+                                                Date()
+                                                .addingTimeInterval(1.5)
+                                            cwMenuMeta = meta
+                                        })
                             } else {
                                 NavigationLink(value: meta) {
                                     rowCard(index: index,
@@ -6720,7 +6770,10 @@ private struct HomePosterRow: View {
                         // the card over a neighbour cell) —
                         // the trailer-expanded poster paints
                         // fully above its neighbours.
-                        .zIndex(focus == .poster(
+                        .zIndex(expandedItemID
+                                    == meta.typeScopedID
+                                ? 20
+                                : focus == .poster(
                                     rowID: rowID,
                                     itemID: meta.typeScopedID)
                                 ? 10 : 0)
@@ -6775,6 +6828,90 @@ private struct HomePosterRow: View {
             .focusSection()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: focus) { _, newValue in
+            if case .poster(_, let itemID) = newValue,
+               itemID == expandedItemID {
+                return
+            }
+            expandedItemID = nil
+        }
+        .overlay {
+            if let cwMenuMeta {
+                cwMenuOverlay(cwMenuMeta)
+            }
+        }
+    }
+
+    /// Build 65: أكمل المشاهدة long-press options —
+    /// exactly «حذف العمل» / «صفحة العمل», focusable
+    /// and remote-controllable; Back returns focus to
+    /// the card; plain press still plays the episode.
+    private func cwMenuOverlay(_ meta: MetaPreview)
+        -> some View {
+        ZStack {
+            Color.black.opacity(0.55)
+            VStack(spacing: 18) {
+                Text(meta.name)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Button {
+                    cwMenuMeta = nil
+                    store.hideFromContinueWatching(
+                        type: meta.type, metaID: meta.id)
+                    onContinueRemoved?(meta)
+                } label: {
+                    Label(store.tr("حذف العمل",
+                                   "Remove Title"),
+                          systemImage: "trash")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 16)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06, cornerRadius: 16))
+                .focused($cwMenuFocus, equals: "delete")
+                Button {
+                    cwMenuMeta = nil
+                    onOpenDetail?(meta)
+                } label: {
+                    Label(store.tr("صفحة العمل",
+                                   "Title Page"),
+                          systemImage: "info.circle")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 16)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06, cornerRadius: 16))
+                .focused($cwMenuFocus, equals: "detail")
+            }
+            .padding(36)
+            .background(
+                Color.black.opacity(0.72),
+                in: RoundedRectangle(cornerRadius: 24,
+                                     style: .continuous))
+        }
+        .onAppear { cwMenuFocus = "delete" }
+        .onExitCommand {
+            cwMenuMeta = nil
+            focus = .poster(rowID: rowID,
+                            itemID: meta.typeScopedID)
+        }
+        .onMoveCommand { direction in
+            // Trap left/right inside the menu; up/down
+            // move between the two options natively.
+            if direction == .left
+                || direction == .right {
+                return
+            }
+        }
     }
 
     /// Card body shared by NavigationLink rows and the
@@ -6796,7 +6933,11 @@ private struct HomePosterRow: View {
             // the focus engine owns row scrolling (see
             // the ScrollView comment above).
             portraitCard(meta,
-                         rank: ranked ? index + 1 : nil)
+                         rank: ranked ? index + 1 : nil,
+                         onPreviewExpanded: {
+                             expandedItemID =
+                                 meta.typeScopedID
+                         })
         }
     }
 
@@ -6983,32 +7124,7 @@ private struct ContinueWideCard: View {
         .environment(\.layoutDirection,
                      store.settings.language.layoutDirection)
         .accessibilityLabel(meta.name)
-        // Build 64: أكمل المشاهدة long-press shows ONLY
-        // «حذف العمل» and «صفحة العمل» — both native
-        // context-menu items, reachable with the remote;
-        // the old قائمتي toggle is gone from this card.
-        // (A plain press still plays the episode directly;
-        // «صفحة العمل» opens the work page, no autoplay.)
-        .contextMenu {
-            Button(role: .destructive) {
-                store.hideFromContinueWatching(
-                    type: meta.type, metaID: meta.id)
-                onContinueRemoved?(meta)
-            } label: {
-                Label(store.tr("حذف العمل",
-                               "Remove Title"),
-                      systemImage: "trash")
-            }
-            if let onOpenDetail {
-                Button {
-                    onOpenDetail(meta)
-                } label: {
-                    Label(store.tr("صفحة العمل",
-                                   "Title Page"),
-                          systemImage: "info.circle")
-                }
-            }
-        }
+
     }
 }
 
@@ -7414,6 +7530,10 @@ private struct HomeMorePageView: View {
     @State private var selectedTitle: MetaPreview?
     @State private var lastFocusedItemID: String?
     @State private var removedItemIDs: Set<String> = []
+    /// Build 65: CW grid long-press menu + suppression.
+    @State private var cwMenuMeta: MetaPreview?
+    @State private var cwSuppressUntil = Date.distantPast
+    @FocusState private var cwMenuFocus: String?
 
     private var visibleItems: [MetaPreview] {
         items.filter {
@@ -7442,6 +7562,11 @@ private struct HomeMorePageView: View {
         .navigationDestination(
             item: $selectedTitle) { meta in
             DetailView(preview: meta)
+        }
+        .overlay {
+            if let cwMenuMeta {
+                cwGridMenuOverlay(cwMenuMeta)
+            }
         }
         .onChange(of: focusedItemID) { _, newValue in
             if let newValue {
@@ -7502,6 +7627,8 @@ private struct HomeMorePageView: View {
             ForEach(visibleItems,
                     id: \.typeScopedID) { meta in
                 Button {
+                    guard Date() > cwSuppressUntil
+                    else { return }
                     if let onSelect {
                         onSelect(meta)
                     } else {
@@ -7525,6 +7652,16 @@ private struct HomeMorePageView: View {
                             : nil)
                 }
                 .buttonStyle(WamdaPosterFocusButtonStyle())
+                .simultaneousGesture(
+                    LongPressGesture(
+                        minimumDuration: 0.45)
+                        .onEnded { _ in
+                            guard isContinueWatching
+                            else { return }
+                            cwSuppressUntil = Date()
+                                .addingTimeInterval(1.5)
+                            cwMenuMeta = meta
+                        })
                 .focused($focusedItemID,
                          equals: meta.typeScopedID)
                 // Build 64: expanded trailer card fully
@@ -7541,6 +7678,74 @@ private struct HomeMorePageView: View {
                      store.settings.language
                         .layoutDirection)
         .focusSection()
+    }
+
+    /// Build 65: CW grid long-press options, same
+    /// two focusable choices as the Home row.
+    private func cwGridMenuOverlay(_ meta: MetaPreview)
+        -> some View {
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+            VStack(spacing: 18) {
+                Text(meta.name)
+                    .font(WamdaTypography.font(
+                        store.settings, size: 30,
+                        weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Button {
+                    cwMenuMeta = nil
+                    store.hideFromContinueWatching(
+                        type: meta.type, metaID: meta.id)
+                    continueRemoved(meta)
+                } label: {
+                    Label(store.tr("حذف العمل",
+                                   "Remove Title"),
+                          systemImage: "trash")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 16)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06, cornerRadius: 16))
+                .focused($cwMenuFocus, equals: "delete")
+                Button {
+                    cwMenuMeta = nil
+                    selectedTitle = meta
+                } label: {
+                    Label(store.tr("صفحة العمل",
+                                   "Title Page"),
+                          systemImage: "info.circle")
+                        .font(WamdaTypography.font(
+                            store.settings, size: 28,
+                            weight: .semibold))
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 16)
+                }
+                .buttonStyle(WamdaScaleFocusButtonStyle(
+                    scale: 1.06, cornerRadius: 16))
+                .focused($cwMenuFocus, equals: "detail")
+            }
+            .padding(36)
+            .background(
+                Color.black.opacity(0.72),
+                in: RoundedRectangle(cornerRadius: 24,
+                                     style: .continuous))
+        }
+        .onAppear { cwMenuFocus = "delete" }
+        .onExitCommand {
+            cwMenuMeta = nil
+            focusedItemID = meta.typeScopedID
+        }
+        .onMoveCommand { direction in
+            if direction == .left
+                || direction == .right {
+                return
+            }
+        }
     }
 
     /// Build 64: «حذف العمل» in the CW grid — drop the

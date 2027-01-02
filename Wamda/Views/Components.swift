@@ -1501,30 +1501,15 @@ struct PosterCard: View {
             }
         }
         // Long-press / menu on any poster: قائمتي add/remove.
-        // Build 64: أكمل المشاهدة cards instead show ONLY
-        // «حذف العمل» / «صفحة العمل» (both native menu
-        // items, remote-reachable); no قائمتي toggle there.
+        // Build 65: أكمل المشاهدة cards get NO contextMenu
+        // here — on tvOS the native menu presented while
+        // the underlying Button ALSO fired on release, so
+        // the work played and the options were not
+        // controllable. The CW row/grid own a long-press
+        // gesture + focusable two-option overlay instead,
+        // and suppress the plain-press action.
         .contextMenu {
-            if continueWatchingMenu {
-                Button(role: .destructive) {
-                    store.hideFromContinueWatching(
-                        type: meta.type, metaID: meta.id)
-                    onContinueRemoved?(meta)
-                } label: {
-                    Label(store.tr("حذف العمل",
-                                   "Remove Title"),
-                          systemImage: "trash")
-                }
-                if let onOpenDetail {
-                    Button {
-                        onOpenDetail()
-                    } label: {
-                        Label(store.tr("صفحة العمل",
-                                       "Title Page"),
-                              systemImage: "info.circle")
-                    }
-                }
-            } else {
+            if !continueWatchingMenu {
             if store.isInContinueWatching(type: meta.type,
                                           metaID: meta.id) {
                 Button(role: .destructive) {

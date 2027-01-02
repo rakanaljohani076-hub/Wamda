@@ -1301,6 +1301,12 @@ enum ProfileAvatars {
         ProfileAvatar(id: "citySilhouette", nameArabic: "مدينة الليل", nameEnglish: "Night City",
                       symbol: "building.2.fill",
                       gradientStartHex: "#111827", gradientEndHex: "#FACC15"),
+        // Build 65: Rakan's cat photo (2027-01-02),
+        // appended LAST so existing avatar indices and
+        // legacy migration never shift.
+        ProfileAvatar(id: "rakanCat", nameArabic: "القط", nameEnglish: "Cat",
+                      symbol: "cat.fill",
+                      gradientStartHex: "#1C1917", gradientEndHex: "#D6A85C"),
     ]
 
     /// Earlier avatar sets, kept only so saved profiles migrate by

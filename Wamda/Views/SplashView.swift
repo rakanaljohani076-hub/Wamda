@@ -97,6 +97,38 @@ enum WamdaAuthGate {
     }
 }
 
+/// Build 65: intro alternates every launch — Tommy,
+/// rain, Tommy, rain (Rakan approved 2027-01-02). The
+/// kind is decided ONCE per process and persisted, so
+/// the splash and the profile-picker background always
+/// show the same intro within a launch.
+enum WamdaIntroKind: String {
+    case tommy
+    case rain
+
+    private static let key = "wamda.intro.lastKind"
+
+    static let launch: WamdaIntroKind = {
+        let defaults = UserDefaults.standard
+        let last = defaults.string(forKey: key)
+            .flatMap(WamdaIntroKind.init(rawValue:))
+        let next: WamdaIntroKind =
+            last == .tommy ? .rain : .tommy
+        defaults.set(next.rawValue, forKey: key)
+        return next
+    }()
+
+    var videoResource: String {
+        self == .rain ? "rain-window-intro"
+            : "tv-background-candle-smoke"
+    }
+    var audioResource: String {
+        self == .rain ? "rain-drops"
+            : "fireplace-crackle-real"
+    }
+    var audioVolume: Float { self == .rain ? 0.16 : 0.22 }
+}
+
 // MARK: - Intro + mandatory login
 
 /// Approved launch intro (2026-12-26): the animated
@@ -268,14 +300,21 @@ struct SplashView: View {
         // from the right over it. Slight overscale so
         // the slide never exposes an edge; no blur, so
         // quality stays full.
-        let scale = 1.24 + pushIn * 0.04
-        let shiftX = size.width * 0.075
+        // Rain keeps its own still composition (only
+        // the droplets move); Tommy keeps the approved
+        // sideways slide + push-in untouched.
+        let isRain = WamdaIntroKind.launch == .rain
+        let scale = isRain ? 1.02
+            : 1.24 + pushIn * 0.04
+        let shiftX = isRain ? 0
+            : size.width * 0.075
                 - size.width * 0.15 * slideProgress
                 - size.width * 0.02 * pushIn
         let shiftY: CGFloat = 0
         Group {
             if let url = Bundle.main.url(
-                forResource: "tv-background-candle-smoke",
+                forResource:
+                    WamdaIntroKind.launch.videoResource,
                 withExtension: "mp4") {
                 IntroVideoView(url: url)
             } else {
@@ -430,10 +469,13 @@ struct SplashView: View {
                                      "Skip intro"))
     }
 
-    /// Fireplace recording only — light but audible.
+    /// Intro audio: real fireplace for Tommy, light
+    /// rain drops for rain — both fade in gradually
+    /// and out on profile choice (audioFadeOut).
     private func startFireplace() {
         guard let url = Bundle.main.url(
-            forResource: "fireplace-crackle-real",
+            forResource:
+                WamdaIntroKind.launch.audioResource,
             withExtension: "mp3"),
               let player = try? AVAudioPlayer(
                 contentsOf: url) else { return }
@@ -443,7 +485,9 @@ struct SplashView: View {
         player.play()
         // Fade IN with the cinematic background reveal
         // (same final level, gradual entrance).
-        player.setVolume(0.22, fadeDuration: 2.4)
+        player.setVolume(
+            WamdaIntroKind.launch.audioVolume,
+            fadeDuration: 2.4)
         firePlayer = player
     }
 
@@ -866,13 +910,18 @@ struct IntroBackgroundView: View {
             ZStack {
                 Color.black
                 if let url = Bundle.main.url(
-                    forResource: "tv-background-candle-smoke",
+                    forResource:
+                        WamdaIntroKind.launch.videoResource,
                     withExtension: "mp4") {
                     IntroVideoView(url: url)
                         .frame(width: geo.size.width,
                                height: geo.size.height)
-                        .scaleEffect(1.24)
-                        .offset(x: geo.size.width * 0.075
+                        .scaleEffect(
+                            WamdaIntroKind.launch == .rain
+                                ? 1.02 : 1.24)
+                        .offset(x: WamdaIntroKind.launch
+                                    == .rain ? 0
+                                : geo.size.width * 0.075
                                 - geo.size.width * 0.15 * slide)
                         .opacity(fadeIn)
                         .onAppear {

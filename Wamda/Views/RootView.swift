@@ -2800,7 +2800,8 @@ struct RootView: View {
         if splashDone, store.settings.splashSoundEnabled,
            pickerFirePlayer == nil,
            let url = Bundle.main.url(
-               forResource: "fireplace-crackle-real",
+               forResource:
+                   WamdaIntroKind.launch.audioResource,
                withExtension: "mp3"),
            let player = try? AVAudioPlayer(
                contentsOf: url) {
@@ -2810,7 +2811,9 @@ struct RootView: View {
             player.play()
             // Same 2.4 s fade-in as SplashView's
             // fireplace, same final volume/recording.
-            player.setVolume(0.22, fadeDuration: 2.4)
+            player.setVolume(
+                WamdaIntroKind.launch.audioVolume,
+                fadeDuration: 2.4)
             pickerFirePlayer = player
         }
         // Build 57: claim the far-right account from
